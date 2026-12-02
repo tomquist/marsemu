@@ -191,7 +191,7 @@ To script it from Python, see [docs/library.md](docs/library.md).
 | Device | Command | Real firmware | Modelled |
 |---|---|---|---|
 | Venus E 3.0 | `venus3 CONTROL BMS` | control, BMS | inverter board, pack |
-| Venus D | `venusd CONTROL BMS [--mppt MPPT]` | control, BMS (one per pack); MPPT with its image | inverter, packs (and MPPT without its image) |
+| Venus D | `venusd CONTROL BMS [--mppt MPPT] [--micro MICRO]` | control, BMS (one per pack); MPPT and inverter board with their images | packs (and inverter and MPPT without their images) |
 | Venus A | `venusa CONTROL BMS` | control, BMS (one per pack) | inverter with MPPT, packs |
 | Venus C/E | `venusce CONTROL BMS` | control, BMS | power stage at the control's pins |
 | Venus E Mini | `venusmini CONTROL` | control (with the battery management) | inverter, DC/DC, two-cell pack |

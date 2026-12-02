@@ -82,6 +82,43 @@ def test_fdcan_rx_fifo_and_extended_filter():
     assert can.read32(0x90) & 0x7 == 0
 
 
+def test_g4_adc_keeps_aden_when_adstart_is_set_with_modify_reg():
+    """HAL sets ADSTART with MODIFY_REG(CR, ..., ADSTART), which writes 0 to
+    ADEN: on the chip that leaves ADEN set, and a continuous conversion goes on."""
+    m = _g4()
+    adc = m.bus.get("ADC2")
+    adc.values[1] = 1234
+    adc.write32(0x30, 1 << 6)                 # SQR1: one conversion, IN1
+    adc.write32(0x0C, 1 << 13)                # CFGR: continuous, software start
+    adc.write32(0x08, 0x10000001)             # ADVREGEN | ADEN
+    adc.write32(0x08, 0x10000004)             # ADVREGEN | ADSTART (ADEN written as 0)
+    assert adc.read32(0x08) & 1, "ADEN cleared by a write of 0"
+    assert adc.read32(0x40) == 1234
+    assert adc.ev is not None, "continuous mode stopped after one sequence"
+    adc.write32(0x08, 0x10000002)             # ADDIS does disable it
+    assert not adc.read32(0x08) & 1
+
+
+def test_fdcan_rx_element_carries_the_accepting_filters_index():
+    """RxHeader.FilterIndex comes from R1 bits 30:24 (ANMF, bit 31, for frames
+    the global filter took); firmware routes frames on it."""
+    m = _g4()
+    can = m.bus.get("FDCAN1")
+    ram = can.ram
+    can.write32(0x18, 0)
+    can.write32(0x80, (3 << 24) | (0 << 2))                      # 3 extended filters, accept others into FIFO 0
+    for k, (ident, mask) in enumerate(((0x4000, 0xFF00), (0x4100, 0xFF00), (0x1801AA01, 0x1FF0FFFF))):
+        m.bus.write(ram + 0x70 + 8 * k, (1 << 29) | ident)
+        m.bus.write(ram + 0x74 + 8 * k, (2 << 30) | mask)
+    assert can.inject(0x1803AA01, bytes(8), True)
+    r1 = m.bus.read(ram + 0xB4)
+    assert (r1 >> 24) & 0x7F == 2 and not r1 >> 31 and (r1 >> 16) & 0xF == 8
+    can.write32(0x94, 0)
+    assert can.inject(0x00775500, b"\x01", True)                   # no filter: global filter
+    r1 = m.bus.read(ram + 0xB4)
+    assert r1 >> 31 and (r1 >> 16) & 0xF == 1
+
+
 class Rec(Node):
     def __init__(self, name):
         self.name = name

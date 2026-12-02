@@ -589,9 +589,13 @@ class VenusBoard:
                 nxt.set_chain_in(prev.chain_out())
                 prev.emu.machine.bus.get(port).watchers.append(
                     lambda p, lvl, pin=pin, nxt=nxt: p == pin and nxt.set_chain_in(lvl))
-        self.micro = self.bus.attach(VenusMicro(self.sim, self.pack, stage, spec=micro))
+        self.micro = self.make_micro(stage, micro)
         self.sim.tickers.append(self._tick)
         self._acc = 0.0
+
+    def make_micro(self, stage: Optional[PowerStage], spec: MicroSpec):
+        """The inverter board on the bus: by default :class:`VenusMicro`, the model."""
+        return self.bus.attach(VenusMicro(self.sim, self.pack, stage, spec=spec))
 
     def make_bms_front(self, emu, pack, index: int = 0):
         """The model of the BMS board around its MCU (front end, EEPROM, ...);

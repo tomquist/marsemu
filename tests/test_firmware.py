@@ -554,6 +554,151 @@ def test_venus_d_with_its_mppt_firmware_charges_from_pv():
         v.close()
 
 
+#: an inverter board ("micro") image to test instead of the archive's Micro 116, and the
+#: SoC (whole percent) below which it should stop discharging with the backup function off
+MICRO = os.environ.get("MARSEMU_MICRO", "")
+MICRO_FLOOR = int(os.environ.get("MARSEMU_MICRO_FLOOR", "12"))
+
+
+def _micro_image():
+    if MICRO:
+        return MICRO
+    imgs = sorted(glob.glob(f"{EXTRA}/**/VNSD-0/Micro/116/*.bin", recursive=True)) if EXTRA else []
+    if not imgs:
+        pytest.skip("Venus D Micro 116 (MARSEMU_ARCHIVE) or MARSEMU_MICRO needed")
+    return imgs[0]
+
+
+class _MicroBench:
+    """The micro firmware on its board model, with the control's and the BMS's
+    frames played to it: BMS frames 1 ms apart every 0.5 s, then the power
+    command."""
+
+    def __init__(self, **spec):
+        from marsemu.plant.micro import MicroBoardSpec, MicroPlant
+        self.emu = Emulator(open(_micro_image(), "rb").read(), profile="aux-g4")
+        self.pack = type("Pack", (), {"voltage": 52.8})()
+        self.plant = MicroPlant(self.emu, self.pack, MicroBoardSpec(**spec))
+        self.m = self.emu.machine
+        self.can = self.m.bus.get("FDCAN1")
+        self.telemetry = {}
+        self.can.tx_listeners.append(
+            lambda i, d, x: self.telemetry.__setitem__(i >> 24, d) if (i & 0xFFFF) == 0x0110 else None)
+        self.soc = 500
+        self.max_soc = 0
+        self.power = 0
+        self.backup = None
+
+    def run(self, seconds):
+        end = self.emu.time + seconds
+        while self.emu.time < end:
+            for ident, data in ((0x1801AA01, struct.pack("<HhhH", 5280, -100, 250, self.soc)),
+                                (0x1803AA01, struct.pack("<HHHBB", 568, 500, 500, 3, 0)),
+                                (0x1804AA01, struct.pack("<HHHBB", 0, 0, self.max_soc, 0, 0))):
+                self.can.inject(ident, data, True)
+                self.emu.run(0.001)
+            if self.backup is not None:
+                self.can.inject(0x00014102, bytes([self.backup]), True)
+                self.emu.run(0.002)
+            self.can.inject(0x00014101, struct.pack("<i", self.power), True)
+            self.emu.run(0.005)
+            self.can.inject(0x00014110, b"", True)
+            self.emu.run(0.49)
+
+    def block(self):
+        return b"".join(self.telemetry.get(k, bytes(8)) for k in range(1, 7))
+
+    def state(self):
+        return self.m.read(0x200002A8, 1)[0]
+
+
+@pytest.mark.firmware
+def test_venus_d_micro_firmware_feeds_the_grid_and_charges_from_it():
+    """The inverter board's firmware on its board model: it soft-starts the LLC,
+    closes both grid relays, feeds the power the control asks for and takes
+    power from the grid to charge, measuring what the model delivers."""
+    b = _MicroBench()
+    b.run(3)
+    assert b.state() == 0xCA, "standby after boot"
+    b.power = 1000
+    b.run(10)
+    st = b.plant.status()
+    assert b.state() == 0xCE and st["grid_relays"] == [1, 1], st
+    assert 420 < st["vbus"] < 460, "the LLC holds the bus at about 8.3 x the battery"
+    grid_w = struct.unpack_from("<h", b.block(), 0x18)[0]
+    assert 950 < grid_w < 1050, f"firmware's grid power {grid_w}"
+    assert 900 < st["ac_w"] < 1050, f"delivered {st['ac_w']} W"
+    grid_v, grid_hz = struct.unpack_from("<HH", b.block(), 0x10)
+    assert 2290 <= grid_v <= 2320 and grid_hz == 500, "grid voltage (0.1 V) and frequency (0.1 Hz)"
+    b.power = -800
+    b.run(8)
+    st = b.plant.status()
+    assert st["ac_w"] < -650 and st["bat_w"] > 600, st
+
+
+@pytest.mark.firmware
+def test_venus_d_micro_firmware_keeps_the_backup_output_up_without_grid():
+    """Backup on: with the grid gone the firmware opens the grid relay and runs
+    the backup output from the battery at 230 V."""
+    b = _MicroBench(eps_load_w=300.0)
+    b.backup = 1
+    b.run(3)
+    b.power = 500
+    b.run(9)
+    assert b.plant.status()["eps_relay"] == 1, "the backup port follows the grid while connected"
+    b.plant.set_grid(present=False)
+    b.run(4)
+    st = b.plant.status()
+    assert st["grid_relays"][1] == 0 and st["eps_relay"] == 1, st
+    eps_v = struct.unpack("<f", bytes(b.m.read(0x200018BC, 4)))[0]
+    assert 225 < eps_v < 236, f"backup voltage {eps_v}"
+    assert 280 < st["eps_w"] < 320 and st["bat_w"] < -290, st
+
+
+@pytest.mark.firmware
+def test_venus_d_micro_firmware_stops_at_its_discharge_floor():
+    """Backup off: the grid-connection supervisor stops discharging once the BMS's
+    SoC, cut to whole percent, falls below the floor (12 in Micro 116, from
+    its EEPROM defaults; MARSEMU_MICRO_FLOOR for other builds)."""
+    b = _MicroBench()
+    b.soc = MICRO_FLOOR * 10 + 35
+    b.run(3)
+    b.power = 500
+    b.run(9)
+    assert b.state() == 0xCE and b.block()[2] == 1
+    b.soc = MICRO_FLOOR * 10 + 5
+    b.run(3)
+    assert b.state() == 0xCE, "still above the floor"
+    b.soc = MICRO_FLOOR * 10 - 5
+    b.run(3)
+    assert b.block()[2] == 0 and b.state() == 0xCA, "the grid-connection permit is withdrawn"
+    assert abs(b.plant.status()["ac_w"]) < 1
+
+
+@pytest.mark.firmware
+def test_venus_d_with_its_micro_firmware_on_can():
+    """Venus D: control 151, BMS 118 and the inverter board's firmware on its
+    board model, each in its own process: the control reads the micro's
+    version and telemetry, and the micro the BMS's limits."""
+    from marsemu.plant.venusd import VenusD
+    if not EXTRA:
+        pytest.skip("set MARSEMU_ARCHIVE to a firmware archive")
+    ctl = sorted(glob.glob(f"{EXTRA}/**/VNSD-0/Control/151/*.bin", recursive=True))
+    bms = sorted(glob.glob(f"{EXTRA}/**/VNSD-0/BMS/118/*.bin", recursive=True))
+    if not ctl or not bms:
+        pytest.skip("Venus D control 151 / BMS 118 not in the archive")
+    v = VenusD(ctl[0], bms[0], micro=_micro_image())
+    try:
+        mi = v.micro
+        v.run(20, until=lambda: mi.version is not None and mi.telemetry_raw)
+        assert mi.version, "no version reply from the micro"
+        assert struct.unpack_from("<H", mi.telemetry_raw, 0x10)[0] in range(2290, 2320), "grid voltage"
+        assert struct.unpack_from("<h", mi.telemetry_raw, 0x24)[0] > 0, "discharge limit from the BMS"
+        assert (mi.err1, mi.err2) == (0, 0)
+    finally:
+        v.close()
+
+
 HMA_LAYOUT = {"pv_v1": ("ADC2", 5), "pv_i1": ("ADC2", 12), "out_i0": ("ADC1", 1), "out_i1": ("ADC1", 2)}
 HMJ_LAYOUT = {"pv_v1": ("ADC1", 2), "pv_i1": ("ADC1", 1), "out_i0": ("ADC2", 5), "out_i1": ("ADC2", 12)}
 B2500_LAYOUTS = {

@@ -392,6 +392,10 @@ def _add(sub, cmd: str, model: str) -> None:
         v.add_argument("--mppt", metavar="FIRMWARE",
                        help="MPPT board firmware image (Venus D: VNSD-0 MPPT 104; Jupiter C Plus: JPLS-8H 213/217), "
                             "run instead of the MPPT model")
+    if cmd == "venusd":
+        v.add_argument("--micro", metavar="FIRMWARE",
+                       help="inverter board firmware image (VNSD-0 Micro 115/116), run on a model of its board "
+                            "instead of the inverter model (about 0.25x real time)")
     if cmd in ("venusd", "venusa"):
         v.add_argument("--packs", type=int, default=1, metavar="N",
                        help="battery packs in the stack, each with its own BMS (same SOC as --soc)")
@@ -484,6 +488,10 @@ def cmd_venus3(args) -> int:
                                    for _ in range(args.packs - 1)]
     if getattr(args, "mppt", None):
         extra["mppt"] = args.mppt
+    if getattr(args, "micro", None):
+        from .micro import MicroBoardSpec
+        extra["micro"] = args.micro
+        extra["micro_kwargs"] = {"spec": MicroBoardSpec(temp_c=args.temp)}
     if args.cmd == "b2500":
         extra["inverter_w"] = [float(x) for x in args.inverter_w.split(",")]
         extra["extension_packs"] = args.extension_packs

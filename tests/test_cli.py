@@ -83,6 +83,14 @@ def test_whole_device_commands_take_an_identity_and_real_sockets():
         ("venusce", "c8:47:8c:00:00:09", "real", 10000)
 
 
+
+def test_venusd_takes_the_inverter_boards_firmware():
+    from marsemu.cli import build_parser
+    args = build_parser().parse_args(["venusd", "ctl.bin", "bms.bin", "--micro", "micro.bin"])
+    assert args.micro == "micro.bin"
+    args = build_parser().parse_args(["venusd", "ctl.bin", "bms.bin"])
+    assert args.micro is None
+
 def test_sigterm_stops_like_ctrl_c():
     previous = _stop_on_sigterm()
     try:
