@@ -552,3 +552,63 @@ def test_b2500_setup_waits_out_the_firmware_hold_after_subscribing():
     sim.run(20)
     assert [p for _, p in sent] == ["cd=27,meter=3,mac=112233445566", "cd=18,md=1"]
     assert sent[0][0] > 3.0
+
+
+def test_full_lfp_pack_rests_below_the_charge_limit_and_reaches_it_charging():
+    """A full LFP cell rests at ~3.45 V and reaches 3.6 V only under charge current."""
+    from marsemu.plant.battery import LFP_CHARGE_KNEE_V, LFP_OCV_RESTING, _interp
+    p = LfpPack(cells_n=16, capacity_ah=50, soc=1.0, ocv_curve=lambda s: _interp(LFP_OCV_RESTING, s),
+                charge_knee_v=LFP_CHARGE_KNEE_V)
+    assert abs(p.voltage - 16 * 3.45) < 0.05
+    p.step(1.0, 10.0)
+    assert p.voltage > 57.5
+    assert abs(LfpPack(soc=0.5).voltage - LfpPack(soc=0.5, ocv_curve=lambda s: _interp(LFP_OCV_RESTING, s)).voltage) < 1e-9
+
+
+def _blocked_board():
+    from types import SimpleNamespace
+    from marsemu.plant.venus3 import VenusBoard
+    board = SimpleNamespace(pack=SimpleNamespace(voltage=55.2), charge_blocked=False, _v_bus=None,
+                            micro=SimpleNamespace(bms_chg_v=57.6), CELLS=16,
+                            BUS_CAP_F=VenusBoard.BUS_CAP_F, BUS_OVP_MARGIN_V=VenusBoard.BUS_OVP_MARGIN_V)
+    board.battery_voltage = lambda: VenusBoard.battery_voltage(board)
+    board.step = lambda dc, dt=0.01: VenusBoard._blocked_bus(board, dc, dt)
+    return board
+
+
+def test_battery_terminals_rise_with_a_surplus_while_no_pack_takes_charge():
+    from marsemu.plant.venus3 import BatteryTerminals
+    board = _blocked_board()
+    t = BatteryTerminals(board)
+    assert t.voltage == 55.2
+    board.charge_blocked = True
+    assert t.voltage == 55.2                       # nothing put in yet
+    c = board.BUS_CAP_F
+    assert board.step(300.0) == 0.0                # 300 W surplus: the packs take none ...
+    e = 0.5 * c * board._v_bus ** 2 - 0.5 * c * 55.2 ** 2
+    assert abs(e - 300.0 * 0.01) < 1e-9            # ... it charges the bus
+    assert t.voltage > 55.2
+    for _ in range(1000):                          # a charger that does not back off
+        board.step(3000.0)
+    assert abs(t.voltage - (57.6 + board.BUS_OVP_MARGIN_V)) < 1e-9
+    board.micro.bms_chg_v = 0.0                    # no limit received yet: 3.6 V per cell
+    board.step(3000.0)
+    assert abs(t.voltage - (57.6 + board.BUS_OVP_MARGIN_V)) < 1e-9
+
+
+def test_battery_terminals_fall_to_the_packs_when_more_is_drawn_than_put_in():
+    board = _blocked_board()
+    board.charge_blocked = True
+    board.step(500.0)
+    v = board._v_bus
+    stored = 0.5 * board.BUS_CAP_F * (v * v - 55.2 * 55.2)
+    p = board.step(-1000.0)                        # the bus gives what it holds, the packs the rest
+    assert board.battery_voltage() == 55.2
+    assert abs(p * 0.01 - (-1000.0 * 0.01 + stored)) < 1e-9
+    assert abs(board.step(-800.0) - -800.0) < 1e-9
+
+
+def test_venus_micro_telemetry_reports_the_grid_permit_while_idle():
+    sim, bus, ctl, micro = _micro()
+    assert not micro.connected
+    assert struct.unpack_from("<H", micro.telemetry(), 0x16)[0] == 1

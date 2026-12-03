@@ -21,6 +21,14 @@ LFP_OCV = [
     (1.00, 3.600),
 ]
 
+#: The same curve as a full cell rests: an LFP cell relaxes to about 3.45 V at
+#: 100 %; it only reaches 3.6 V under charge current, which the cells' charge
+#: knee (:attr:`Cell.charge_knee_v`, see :data:`LFP_CHARGE_KNEE_V`) adds.
+LFP_OCV_RESTING = [(x, v) for x, v in LFP_OCV if x < 0.98] + [
+    (0.98, 3.370), (0.99, 3.400), (0.995, 3.420), (1.00, 3.450)]
+#: the rise from the resting voltage of a full cell to 3.6 V while it charges
+LFP_CHARGE_KNEE_V = 0.15
+
 
 def _interp(table, x):
     xs = [a for a, _ in table]
@@ -76,6 +84,9 @@ class LfpPack:
     cooling_w_per_k: float = 2.0
     spread: float = 0.0                     # +-fraction of SOC imbalance across cells
     cells: List[Cell] = field(default_factory=list)
+    #: the cells' OCV curve and charge knee (see :class:`Cell`) when the pack builds its cells
+    ocv_curve: Optional[Callable[[float], float]] = None
+    charge_knee_v: float = 0.0
     current_a: float = 0.0
     charged_ah: float = 0.0
     discharged_ah: float = 0.0
@@ -86,7 +97,8 @@ class LfpPack:
                 off = 0.0
                 if self.spread and self.cells_n > 1:
                     off = self.spread * (2 * i / (self.cells_n - 1) - 1)
-                self.cells.append(Cell(self.capacity_ah, min(1.0, max(0.0, self.soc + off))))
+                self.cells.append(Cell(self.capacity_ah, min(1.0, max(0.0, self.soc + off)),
+                                       ocv_curve=self.ocv_curve, charge_knee_v=self.charge_knee_v))
 
     # -- state
     @property

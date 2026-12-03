@@ -43,6 +43,7 @@ import struct
 from typing import List, Optional, Sequence
 
 from ..periph.i2c_gpio import GpioI2cBus
+from .battery import LFP_CHARGE_KNEE_V, LFP_OCV_RESTING, _interp
 from ..periph.n32g45x import I2cEeprom
 from .canbus import Frame, Node
 from .venus3 import AMPS_PER_COUNT, MICRO_D_116, BmsFrontEnd, VenusBoard
@@ -199,6 +200,9 @@ class VenusD(VenusBoard):
     BMS_AMPS_PER_COUNT = D_BMS_AMPS_PER_COUNT
     CAPACITY_AH = 50.0
     MAX_PACKS = 9
+    #: full cells rest at ~3.45 V and reach 3.6 V only while charging, which is what the BMS
+    #: tapers on and what decides whether a charger at its 57.6 V limit can still deliver
+    PACK_KW = {"ocv_curve": lambda soc: _interp(LFP_OCV_RESTING, soc), "charge_knee_v": LFP_CHARGE_KNEE_V}
 
     def __init__(self, control, bms, *, pv: Sequence[float] = (0, 0, 0, 0), mppt=None,
                  mppt_kwargs: Optional[dict] = None, **kw):
@@ -206,10 +210,10 @@ class VenusD(VenusBoard):
         super().__init__(control, bms, **kw)
         if mppt is not None:
             from .mppt import firmware_mppt
-            self.mppt = firmware_mppt(self.sim, self.bus, mppt, self.pack, pv, parallel=self.parallel,
+            self.mppt = firmware_mppt(self.sim, self.bus, mppt, self.terminals, pv, parallel=self.parallel,
                                       kwargs=mppt_kwargs)
         else:
-            self.mppt = self.bus.attach(MpptNode(self.sim, self.pack, pv))
+            self.mppt = self.bus.attach(MpptNode(self.sim, self.terminals, pv))
         self.dc_sources.append(self.mppt)
 
     def make_bms_front(self, emu, pack, index: int = 0):
