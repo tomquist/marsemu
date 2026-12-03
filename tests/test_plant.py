@@ -552,3 +552,20 @@ def test_b2500_setup_waits_out_the_firmware_hold_after_subscribing():
     sim.run(20)
     assert [p for _, p in sent] == ["cd=27,meter=3,mac=112233445566", "cd=18,md=1"]
     assert sent[0][0] > 3.0
+
+
+def test_stacked_packs_in_the_same_state_share_power_only_through_closed_mosfets():
+    from types import SimpleNamespace
+    from marsemu.plant.venus3 import VenusBoard
+    packs = [LfpPack(cells_n=16, capacity_ah=50, soc=0.85) for _ in range(3)]
+    mos = [{"charge": False, "discharge": False}, {"charge": False, "discharge": True},
+           {"charge": True, "discharge": True}]
+    board = SimpleNamespace(_key_press=None, fronts=[None] * 3, _acc=0.0, packs=packs, pack=packs[0],
+                            micro=SimpleNamespace(step=lambda now, dt: None, dc_power=1000.0),
+                            dc_sources=[], mos_all=lambda: mos, charge_blocked=False, _v_bus=None)
+    VenusBoard._tick(board, 0.0, 0.01)
+    assert [p.current_a > 0 for p in packs] == [False, False, True]   # equal packs are not the same pack
+    assert abs(packs[2].current_a * packs[2].voltage - 1000.0) < 5.0         # all of it, once
+    board.micro.dc_power = -1000.0
+    VenusBoard._tick(board, 0.01, 0.01)
+    assert [p.current_a < 0 for p in packs] == [False, True, True]

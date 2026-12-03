@@ -294,6 +294,36 @@ def test_venus_a_with_pv_covers_the_load():
 
 
 @pytest.mark.firmware
+def test_venus_d_coded_stack_charges_one_pack_at_a_time():
+    """``coded_stack``: the BMS key codes the stack, the first pack runs as a
+    multi-pack master (address 1, role flag 0, the others online) and charges
+    the packs one after the other at the full pack current, not all together."""
+    from marsemu import LfpPack, VenusD, House, connect_house
+    if not EXTRA:
+        pytest.skip("set MARSEMU_ARCHIVE to a firmware archive")
+    ctl = sorted(glob.glob(f"{EXTRA}/**/VNSD-0/Control/149/*.bin", recursive=True))
+    bms = sorted(glob.glob(f"{EXTRA}/**/VNSD-0/BMS/118/*.bin", recursive=True))
+    if not ctl or not bms:
+        pytest.skip("VNSD-0 control 149 / BMS 118 not in the archive")
+    packs = [LfpPack(cells_n=16, capacity_ah=50.0, soc=s) for s in (0.6, 0.5, 0.5)]
+    v = VenusD(ctl[0], bms[0], pv=[750.0] * 4, packs=packs, parallel=False, coded_stack=True)
+    connect_house(v, House({"A": 0.0}))
+    try:
+        v.run(30)
+        m = v.fronts[0].emu.machine
+        assert m.read(0x200041B6, 1)[0] == 1, "master address"
+        assert m.read(0x20002894, 1)[0] == 0, "single-pack role flag"
+        assert m.read(0x200028DB, 1)[0] == 2, "packs coded behind the master"
+        assert [f.emu.machine.read(0x200041B6, 1)[0] for f in v.fronts[1:]] == [2, 3]
+        v.run(150, until=lambda: max(p.current_a for p in packs) > 30)
+        charging = [p.current_a > 1.0 for p in packs]
+        assert charging.count(True) == 1, [round(p.current_a, 1) for p in packs]
+        assert max(p.current_a for p in packs) > 30
+    finally:
+        v.close()
+
+
+@pytest.mark.firmware
 @pytest.mark.parametrize("model,bms_version", [("VNSD-0", "118"), ("VNSA-0", "115")], ids=["venus-d", "venus-a"])
 def test_venus_stack_of_two_packs(model, bms_version):
     """Two packs, each with its own BMS: the first claims master and codes the

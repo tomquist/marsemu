@@ -34,7 +34,12 @@ The BMS board (:class:`DBmsFrontEnd`) has the KA49503 front end and a 24C512
 EEPROM on bit-banged I2C (PB10/PB11).  Several packs form a stack (see
 :class:`~marsemu.plant.venus3.CodingLine`): a pack whose EEPROM byte 0x202 is
 not 1 claims the master role at boot; the others carry 1 there, announce
-themselves on CAN and are coded by the master.
+themselves on CAN and are coded by the master.  Such a master stays in the
+firmware's single-pack branch, so it never rotates the packs.  With
+``coded_stack=True`` every pack carries 1 (as after a BMS factory reset) and the
+first pack's BMS key is held 7 s at start: that pack then takes address 1 as a
+multi-pack master, codes the others and rotates them (charge in 10 % steps,
+discharge, full packs).
 """
 from __future__ import annotations
 
@@ -200,9 +205,18 @@ class VenusD(VenusBoard):
     CAPACITY_AH = 50.0
     MAX_PACKS = 9
 
+    #: BMS key press that codes a stack (see :meth:`~.venus3.VenusBoard.press_bms_key`): after, for, s
+    CODING_KEY_PRESS = (2.0, 7.0)
+
     def __init__(self, control, bms, *, pv: Sequence[float] = (0, 0, 0, 0), mppt=None,
-                 mppt_kwargs: Optional[dict] = None, **kw):
-        """``mppt``: the MPPT board's firmware image, run instead of the model."""
+                 mppt_kwargs: Optional[dict] = None, coded_stack: bool = False, **kw):
+        """``mppt``: the MPPT board's firmware image, run instead of the model.
+
+        ``coded_stack``: every pack's EEPROM carries 1 at
+        :data:`D_BMS_SLAVE_FLAG` and the first pack's BMS key is held for
+        :attr:`CODING_KEY_PRESS`, so the stack runs as on units in the field:
+        a multi-pack master that rotates the packs.  It is coded about 10 s in."""
+        self.coded_stack = coded_stack
         super().__init__(control, bms, **kw)
         if mppt is not None:
             from .mppt import firmware_mppt
@@ -211,9 +225,12 @@ class VenusD(VenusBoard):
         else:
             self.mppt = self.bus.attach(MpptNode(self.sim, self.pack, pv))
         self.dc_sources.append(self.mppt)
+        if coded_stack:
+            delay, secs = self.CODING_KEY_PRESS
+            self.press_bms_key(secs, delay=delay)
 
     def make_bms_front(self, emu, pack, index: int = 0):
-        return DBmsFrontEnd(emu, pack, self.BMS_AMPS_PER_COUNT, master=index == 0)
+        return DBmsFrontEnd(emu, pack, self.BMS_AMPS_PER_COUNT, master=index == 0 and not self.coded_stack)
 
     def status(self) -> dict:
         st = super().status()
