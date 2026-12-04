@@ -404,3 +404,80 @@ def test_spi_nor_flash_saves_only_after_a_change(tmp_path):
         fl._end()
     fl.save()
     assert path.read_bytes()[0] == 7
+
+
+def _qspi():
+    from marsemu.core.machine import Machine
+    from marsemu.periph import n32g45x
+    m = Machine(flash_size=1 << 16, sram_size=1 << 16)
+    n32g45x.build(m)
+    flash = n32g45x.attach_qspi_flash(m, size=1 << 16)
+    return m, m.bus.get("QSPI"), flash
+
+
+def _standard(q, *words):
+    q.write32(0x00, 0x0307)
+    q.write32(0x08, 1)
+    for w in words:
+        q.write32(0x60, w)
+    q.read32(0x28)
+    return [q.read32(0x60) for _ in words]
+
+
+def _enhanced(q, tmod, ctrl1=0):
+    q.write32(0x00, 0x00800307 | tmod)
+    q.write32(0x04, ctrl1)
+    q.write32(0x08, 1)
+
+
+def test_qspi_program_read_and_xip():
+    m, q, flash = _qspi()
+    _standard(q, 0x06)
+    _standard(q, 0x01, 0x02, 0x02)  # quad enable
+    assert _standard(q, 0x35, 0)[1] == 0x02
+    _standard(q, 0x06)
+    _enhanced(q, 0x0400)
+    for w in (0x32, 0x1234, 0xA5, 0x5A):
+        q.write32(0x60, w)
+        assert q.read32(0x28) & 0x2  # polling between bytes keeps the frame open
+    _standard(q, 0x05, 0)  # reconfiguration ends the page program
+    assert flash.mem[0x1234:0x1236] == b"\xa5\x5a"
+    assert m.read(0x90001234, 2) == b"\xa5\x5a"
+    _enhanced(q, 0x0800, ctrl1=2)
+    q.write32(0x60, 0x6B)
+    q.write32(0x60, 0x1234)
+    assert [q.read32(0x60) for _ in range(3)] == [0xA5, 0x5A, 0xFF]
+
+
+def test_qspi_sector_erase_needs_write_enable():
+    m, q, flash = _qspi()
+    flash.mem[0x2000] = 0
+    flash.on_change(0x2000, 1)
+    _standard(q, 0x20, 0x00, 0x20, 0x00)
+    assert flash.mem[0x2000] == 0
+    _standard(q, 0x06)
+    _standard(q, 0x20, 0x00, 0x20, 0x00)
+    assert flash.mem[0x2000] == 0xFF and m.read(0x90002000, 1) == b"\xff"
+
+
+def test_qspi_warns_once_about_unknown_commands(caplog):
+    _, q, _ = _qspi()
+    _standard(q, 0x77)
+    _standard(q, 0x77)
+    assert caplog.text.count("unknown flash command 0x77") == 1
+
+
+def test_qspi_flash_is_kept_in_the_state_dir(tmp_path):
+    from marsemu.periph.n32g45x import attach_qspi_flash
+    from marsemu.core.machine import Machine
+    from marsemu.periph import n32g45x
+    path = str(tmp_path / "qspiflash.bin")
+    m, q, flash = _qspi()
+    flash.path = path
+    _standard(q, 0x06)
+    _standard(q, 0x02, 0x00, 0x00, 0x10, 0x42)
+    flash.save()
+    m2 = Machine(flash_size=1 << 16, sram_size=1 << 16)
+    n32g45x.build(m2)
+    attach_qspi_flash(m2, path=path, size=1 << 16)
+    assert m2.read(0x90000010, 1) == b"\x42"

@@ -115,6 +115,13 @@ the image alone doesn't say which unit it ran on: builds for the HMJ board
 (recognised by their ADC wiring) get HMJ-2, the others HMA-1, and
 `--device-type` picks another. `--state-dir` keeps flash, the settings EEPROM or SPI flash and module state between runs, so a device can
 be "upgraded" by running an older and then a newer image on the same state.
+N32G45x boards have a 4 MB serial NOR flash on the QSPI controller
+(`emu.qspi_flash`, content in `emu.qspi_flash.mem`), also readable at
+`0x90000000` like the real memory-mapped mode.  Venus firmware keeps staged
+OTA images, the MQTT server configuration and the OTA URL slots there.  It
+starts erased; `--state-dir` keeps it as `qspiflash.bin`, and
+`--spi-flash QSPI=FILE` backs it with a file of your own.
+
 `plant/cosim.py` (lockstep timeline, CAN delivery at exact arrival times),
 `plant/canbus.py` and `plant/remote.py` (an MCU in its own process) are
 generic, so other multi-MCU devices can be assembled the same way.

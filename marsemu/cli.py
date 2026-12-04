@@ -105,7 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--gpio", action="append", default=[], metavar="PORTPIN=LEVEL", help="force a GPIO input, e.g. B14=0")
     r.add_argument("--adc", action="append", default=[], metavar="ADCn:CH=VALUE", help="ADC reading, e.g. ADC1:3=1800")
     r.add_argument("--spi-flash", action="append", default=[], metavar="SPIn=FILE",
-                   help="attach a SPI NOR flash (W25Q32) backed by FILE, e.g. SPI2=extflash.bin")
+                   help="attach a SPI NOR flash (W25Q32) backed by FILE, e.g. SPI2=extflash.bin; "
+                        "QSPI=FILE backs the N32G45x QSPI flash")
     r.add_argument("-v", "--verbose", action="count", default=0)
 
     from .plant import venus3_cli
@@ -439,6 +440,13 @@ def cmd_run(args) -> int:
     flashes = []
     for spec in args.spi_flash:
         bus, _, path = spec.partition("=")
+        if bus.upper() == "QSPI":
+            if getattr(emu, "qspi_flash", None) is None:
+                print("marsemu: --spi-flash QSPI=...: this device has no QSPI controller", file=sys.stderr)
+                return 2
+            emu.qspi_flash.load(path)
+            flashes.append(emu.qspi_flash)
+            continue
         from .periph.n32g45x import SpiNorFlash
         fl = SpiNorFlash(m, path=path)
         m.bus.get(bus.upper()).device = fl

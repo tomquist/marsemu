@@ -108,6 +108,15 @@ class Emulator:
         self.state_dir = state_dir
         #: devices with a save() method that keep state across runs (EEPROMs, ...)
         self.persist: List = []
+        #: external flash behind the QSPI controller (N32G45x boards)
+        self.qspi_flash = None
+        if "QSPI" in m.bus.peripherals:
+            path = None
+            if state_dir:
+                os.makedirs(state_dir, exist_ok=True)
+                path = os.path.join(state_dir, "qspiflash.bin")
+            self.qspi_flash = n32g45x.attach_qspi_flash(m, path=path)
+            self.persist.append(self.qspi_flash)
         self.base = load_base(image, m.flash_base)
         m.boot_vtor = self.base if self.base != m.flash_base else 0
         self._load_flash()

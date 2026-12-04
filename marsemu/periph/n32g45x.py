@@ -1474,10 +1474,98 @@ class Pwr(Base):
 
 
 class Qspi(Base):
+    """QSPI controller (DesignWare SSI style) in front of a serial NOR flash.
+
+    Transfers happen at once.  Standard frames (``CTRL0.FRF`` = 0) exchange one
+    byte per ``DATx`` write; the chip select is released when the firmware
+    starts polling or reading.  Enhanced (dual/quad) frames take the opcode and
+    a 24-bit address as one ``DATx`` word each, then data: written bytes
+    (``TMOD`` = transmit only, ends on reconfiguration) or ``CTRL1`` + 1 read
+    bytes (``TMOD`` = receive only).  Memory-mapped (XIP) reads are served by
+    the window :func:`attach_qspi_flash` maps."""
+
+    CTRL0, CTRL1, EN, TXFN, RXFN, STS, DAT = 0x00, 0x04, 0x08, 0x20, 0x24, 0x28, 0x60
+    #: opcodes SpiNorFlash implements (0xFF: mode bit reset, nothing to do)
+    OPCODES = frozenset((0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0B, 0x20, 0x32, 0x35, 0x52, 0x60, 0x6B,
+                         0x90, 0x9F, 0xAB, 0xB9, 0xC7, 0xD8, 0xFF))
+
+    def __init__(self, machine, name, base):
+        self.device: Optional["SpiNorFlash"] = None
+        self._warned: set = set()
+        super().__init__(machine, name, base)
+
+    def reset(self):
+        super().reset()
+        self._rx = deque()
+        self._end()
+
+    # one chip-select frame
+    def _end(self) -> None:
+        if self.device is not None and getattr(self, "_frame", 0):
+            self.device.end()
+        self._frame = 0       # DATx words written in this frame
+        self._reading = 0     # bytes an enhanced read still delivers
+
+    def _warn(self, key, msg, *args) -> None:
+        if key not in self._warned:
+            self._warned.add(key)
+            log.warning(msg, *args)
+
+    def _xfer(self, b: int) -> int:
+        return self.device.xfer(b & 0xFF) if self.device is not None else 0xFF
+
+    def _tx(self, v: int) -> None:
+        ctrl0 = self.regs.get(self.CTRL0, 0)
+        enhanced = bool(ctrl0 & 0x00C00000)
+        tmod = ctrl0 & 0x0C00
+        first = self._frame == 0
+        if first and (v & 0xFF) not in self.OPCODES:
+            self._warn(("op", v & 0xFF), "QSPI: unknown flash command 0x%02x at pc=0x%08x", v & 0xFF, self.m.pc)
+        if not enhanced:
+            self._rx.append(self._xfer(v))
+        elif self._frame == 1:
+            for shift in (16, 8, 0):
+                self._xfer(v >> shift)
+            if tmod == 0x0800:
+                self._xfer(0)  # the controller's wait cycles
+                self._reading = (self.regs.get(self.CTRL1, 0) & 0xFFFF) + 1
+        else:
+            self._xfer(v)
+        self._frame += 1
+
     def read32(self, off):
-        if off == 0x28:
-            return 0x2 | 0x4
+        standard = not self.regs.get(self.CTRL0, 0) & 0x00C00000
+        if standard and off in (self.STS, self.RXFN, self.DAT):
+            self._end()
+        if off == self.STS:  # never busy, TX FIFO empty, RX not empty
+            return 0x2 | 0x4 | (0x8 if self._rx or self._reading else 0)
+        if off == self.RXFN:
+            return len(self._rx) + self._reading
+        if off == self.TXFN:
+            return 0
+        if off == self.DAT:
+            if self._rx:
+                return self._rx.popleft()
+            if self._reading:
+                self._reading -= 1
+                return self._xfer(0)
+            return 0
+        self._check_register(off)
         return self.regs.get(off, 0)
+
+    def write32(self, off, value):
+        if off == self.DAT:
+            self._tx(value)
+            return
+        self._check_register(off)
+        if off in (self.CTRL0, self.EN):  # reconfiguration releases the chip select
+            self._end()
+            self._rx.clear()
+        self.regs[off] = value
+
+    def _check_register(self, off) -> None:
+        if off not in self.reg_names:
+            self._warn(("reg", off), "QSPI: unknown register +0x%03x at pc=0x%08x", off, self.m.pc)
 
 
 class Bkp(Base):
@@ -1538,6 +1626,25 @@ def build(machine, uid: bytes = bytes.fromhex("4d5354454d55303132333435"), flash
     _map_bitband(machine)
 
 
+#: where the QSPI flash appears for memory-mapped (XIP) reads
+QSPI_XIP_BASE = 0x90000000
+
+
+def attach_qspi_flash(machine, path: str = None, size: int = 4 << 20) -> "SpiNorFlash":
+    """Put a serial NOR flash behind the QSPI controller and map its content at
+    :data:`QSPI_XIP_BASE`."""
+    flash = SpiNorFlash(machine, size=size, path=path, gpio_framing=False)
+    machine.map_ram(QSPI_XIP_BASE, size)
+
+    def mirror(addr: int, length: int) -> None:
+        machine.write(QSPI_XIP_BASE + addr, flash.mem[addr:addr + length])
+
+    flash.on_change = mirror
+    mirror(0, size)
+    machine.bus.get("QSPI").device = flash
+    return flash
+
+
 def _map_bitband(machine) -> None:
     """Bit-band alias regions for SRAM (0x22000000) and peripherals (0x42000000)."""
     uc = machine.uc
@@ -1581,25 +1688,25 @@ class SpiNorFlash(SpiDevice):
     """W25Qxx-style serial NOR flash on an SPI bus.
 
     Commands: 9F (JEDEC ID), 90 (manufacturer/device ID), 05/35 (status),
-    06/04 (write enable/disable), 03/0B (read / fast read), 02 (page program),
-    20/52/D8 (4K/32K/64K erase), C7/60 (chip erase), B9/AB (power down/up).
+    01 (write status: quad enable), 06/04 (write enable/disable),
+    03/0B/6B (read / fast read / quad read), 02/32 (page program), 20/52/D8 (4K/32K/64K erase), C7/60 (chip erase), B9/AB (power down/up).
 
     Chip select: if ``cs`` = (gpio_peripheral, pin) is given, transactions are
     framed by that pin; otherwise any change of a GPIO output ends the
-    current command (firmwares toggle CS between transactions)."""
+    current command (firmwares toggle CS between transactions).  With
+    ``gpio_framing=False`` the controller frames them by calling :meth:`end`."""
 
     def __init__(self, machine, size: int = 4 << 20, jedec: bytes = b"\xef\x40\x16", path: str = None,
-                 cs=None):
+                 cs=None, gpio_framing: bool = True):
         self.m = machine
         self.mem = bytearray(b"\xff" * size)
         self.jedec = jedec
         self.path = path
+        #: called with (address, length) after the content changed
+        self.on_change: Optional[Callable[[int, int], None]] = None
         if path:
-            try:
-                data = open(path, "rb").read()
-                self.mem[:len(data)] = data[:size]
-            except OSError:
-                pass
+            self.load(path)
+        self.qe = False
         self.cmd = []
         self.wel = False
         self.selected = False
@@ -1607,10 +1714,28 @@ class SpiNorFlash(SpiDevice):
         if cs is not None:
             gpio, pin = cs
             gpio.watchers.append(lambda p, lvl: self._cs(lvl == 0) if p == pin else None)
-        else:
+        elif gpio_framing:
             for name, p in machine.bus.peripherals.items():
                 if name.startswith("GPIO") and hasattr(p, "watchers"):
                     p.watchers.append(lambda pin, lvl: self._end())
+
+    def load(self, path: str) -> None:
+        """Use ``path`` as backing file and read it if it exists."""
+        self.path = path
+        try:
+            data = open(path, "rb").read()[: len(self.mem)]
+        except OSError:
+            return
+        self.mem[:len(data)] = data
+        self._changed(0, len(self.mem))
+
+    def _changed(self, addr: int, length: int) -> None:
+        if self.on_change is not None:
+            self.on_change(addr, length)
+
+    def end(self) -> None:
+        """Release the chip select: finish the current command."""
+        self._end()
 
     def _cs(self, active: bool) -> None:
         if not active:
@@ -1634,12 +1759,12 @@ class SpiNorFlash(SpiDevice):
         if op == 0x90:
             return (self.jedec[0], self.jedec[2])[(n - 5) % 2] if n >= 5 else 0
         if op in (0x05, 0x35):
-            return (0x02 if self.wel else 0x00) if op == 0x05 else 0x00
+            return (0x02 if self.wel else 0x00) if op == 0x05 else (0x02 if self.qe else 0x00)
         if op == 0x03 and n > 4:
             return self.mem[(self._addr() + n - 5) % len(self.mem)]
-        if op == 0x0B and n > 5:
+        if op in (0x0B, 0x6B) and n > 5:
             return self.mem[(self._addr() + n - 6) % len(self.mem)]
-        if op == 0x02 and n > 4 and self.wel:
+        if op in (0x02, 0x32) and n > 4 and self.wel:
             a = self._addr()
             page = a & ~0xFF
             self.mem[page | ((a + n - 5) & 0xFF)] &= b
@@ -1658,11 +1783,19 @@ class SpiNorFlash(SpiDevice):
             self.mem[a:a + size] = b"\xff" * size
             self.wel = False
             self.dirty = True
+            self._changed(a, size)
         elif op in (0xC7, 0x60) and self.wel:
             self.mem[:] = b"\xff" * len(self.mem)
             self.wel = False
             self.dirty = True
-        elif op == 0x02:
+            self._changed(0, len(self.mem))
+        elif op == 0x01 and len(self.cmd) >= 2 and self.wel:
+            if len(self.cmd) >= 3:
+                self.qe = bool(self.cmd[2] & 0x02)
+            self.wel = False
+        elif op in (0x02, 0x32):
+            if self.wel and len(self.cmd) > 4:
+                self._changed(self._addr() & ~0xFF, 0x100)
             self.wel = False
 
     def save(self) -> None:
