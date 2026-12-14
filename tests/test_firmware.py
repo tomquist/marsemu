@@ -1341,3 +1341,42 @@ def test_hmi_connects_to_the_grid_and_feeds_in():
     r = dict(kv.split("=", 1) for kv in pubs[-1].split(",") if "=" in kv)
     assert abs(int(r["grd_v"]) - 2300) < 30 and abs(int(r["grd_f"]) - 5000) < 10
     assert r["rel_s"] == "1"
+
+
+@pytest.mark.firmware
+def test_venus_d_serves_modbus_tcp_over_its_ethernet_chip():
+    """Control 149 brings up the CH395 and answers Modbus TCP on socket 0, also after a reconnect."""
+    import select
+    import socket
+    import struct
+
+    from marsemu.plant.venusd import VenusD
+    ctl = sorted(glob.glob(f"{EXTRA}/**/VNSD-0/Control/149/*.bin", recursive=True))
+    bms = sorted(glob.glob(f"{EXTRA}/**/VNSD-0/BMS/118/*.bin", recursive=True))
+    if not ctl or not bms:
+        pytest.skip("Venus D control 149 / BMS 118 not in the archive")
+    v = VenusD(ctl[0], bms[0], ch395=True)
+
+    def read(sock, reg):
+        sock.sendall(struct.pack(">HHHBBHH", 1, 0, 6, 1, 3, reg, 1))
+        reply = []
+
+        def answered():
+            if not reply and select.select([sock], [], [], 0)[0]:
+                reply.append(sock.recv(64))
+            return bool(reply)
+
+        v.run(10, until=answered)
+        assert reply and reply[0][7] == 3, f"no answer for register {reg}: {reply}"
+        return struct.unpack(">H", reply[0][9:11])[0]
+
+    try:
+        v.run(40)
+        assert not v.ch395.unknown, "commands the model does not know"
+        for _ in range(2):                       # the second round reconnects
+            with socket.create_connection(("127.0.0.1", v.ch395.host_port)) as sock:
+                assert read(sock, 30200) == 149
+            v.run(1)
+    finally:
+        v.ch395.close()
+        v.close()

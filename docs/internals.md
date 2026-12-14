@@ -148,8 +148,8 @@ so `--mqtt cloud` cannot work for a meter.
 
 * The N32 ROM (ISP loader, crypto library) is not emulated; the profiles seed
   the factory records so firmware never needs it.
-* Builds with an external Ethernet controller (CH395) only see a register file
-  there.
+* The CH395 Ethernet controller is modelled for the Venus D only (`ch395=True`,
+  see [interfaces](interfaces.md)); elsewhere such builds only see a register file.
 * GDB single-steps in thread context; exceptions taken while stopped are
   delivered on the next continue.
 

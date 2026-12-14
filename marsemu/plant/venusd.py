@@ -201,9 +201,19 @@ class VenusD(VenusBoard):
     MAX_PACKS = 9
 
     def __init__(self, control, bms, *, pv: Sequence[float] = (0, 0, 0, 0), mppt=None,
-                 mppt_kwargs: Optional[dict] = None, **kw):
-        """``mppt``: the MPPT board's firmware image, run instead of the model."""
+                 mppt_kwargs: Optional[dict] = None, ch395: bool = False, **kw):
+        """``mppt``: the MPPT board's firmware image, run instead of the model.
+
+        ``ch395``: put a CH395 Ethernet chip model on the control's SPI2
+        (:class:`~marsemu.periph.ch395.Ch395`); the firmware's Modbus TCP server
+        is then reachable on ``127.0.0.1``, port ``self.ch395.host_port``.
+        """
         super().__init__(control, bms, **kw)
+        self.ch395 = None
+        if ch395:
+            from ..periph.ch395 import Ch395
+            machine = self.control.machine
+            self.ch395 = Ch395(machine, spi=machine.bus.get("SPI2"))
         if mppt is not None:
             from .mppt import firmware_mppt
             self.mppt = firmware_mppt(self.sim, self.bus, mppt, self.pack, pv, parallel=self.parallel,

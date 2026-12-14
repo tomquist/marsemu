@@ -271,7 +271,22 @@ modbus:
 Requests reach the firmware on the emulator's clock at line speed; an address
 nobody answers within 1 s of emulated time gets exception 0x0B, as from a real
 RS485 gateway. From Python: `ModbusGateway(device.control, port=5020)`. Not
-covered: the Venus D's Ethernet Modbus (CH395) and the Venus C/E.
+covered: the Venus C/E.
+
+### Venus D over Ethernet (CH395)
+
+With `ch395=True` the Venus D gets a model of its Ethernet chip on SPI2, and the
+control firmware serves Modbus TCP itself, on a host port:
+
+```python
+v = VenusD(control, bms, ch395=True)
+v.run(40)                       # link up, address obtained, socket listening
+print(v.ch395.host_port)        # connect a Modbus TCP client here (127.0.0.1)
+```
+
+The emulator has to keep running while a client waits for its answer. Only one
+TCP connection is served at a time (socket 0, as the firmware opens it). The DHCP
+lease is fixed; the other sockets accept commands but have no network side.
 
 ## Serial ports (B2500 extension bus)
 
