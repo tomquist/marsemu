@@ -284,6 +284,12 @@ v.run(40)                       # link up, address obtained, socket listening
 print(v.ch395.host_port)        # connect a Modbus TCP client here (127.0.0.1)
 ```
 
+`ch395_port=5021` picks the port; `v.close()` releases it. On the command line:
+
+```bash
+marsemu venusd CONTROL.bin BMS.bin --ethernet-port 5021 --realtime
+```
+
 The emulator has to keep running while a client waits for its answer. Only one
 TCP connection is served at a time (socket 0, as the firmware opens it). The DHCP
 lease is fixed; the other sockets accept commands but have no network side.

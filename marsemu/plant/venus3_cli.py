@@ -448,6 +448,10 @@ def _add(sub, cmd: str, model: str) -> None:
     if cmd in ("venus3", "venusd", "venusa"):
         v.add_argument("--modbus-port", type=int, help="serve the RS485 Modbus slave as Modbus TCP on this port")
         v.add_argument("--modbus-rtu-port", type=int, help="serve the RS485 Modbus slave as RTU over TCP on this port")
+    if cmd == "venusd":
+        v.add_argument("--ethernet-port", type=int, metavar="PORT",
+                       help="model the control's Ethernet chip (CH395) and serve the firmware's own Modbus TCP "
+                            "server on this port of 127.0.0.1")
     v.add_argument("--realtime", action="store_true", help="never run ahead of wall-clock time")
     v.add_argument("--at", action="store_true", help="print the AT conversation with the Wi-Fi module")
     v.add_argument("--module-serial", metavar="PORT[@BAUD]",
@@ -511,6 +515,8 @@ def cmd_venus3(args) -> int:
                                    for _ in range(args.packs - 1)]
     if getattr(args, "mppt", None):
         extra["mppt"] = args.mppt
+    if getattr(args, "ethernet_port", None):
+        extra.update(ch395=True, ch395_port=args.ethernet_port)
     if args.cmd == "venusmini":
         if bool(args.micro) != bool(args.dcdc):
             print("--micro and --dcdc go together: the two boards share the DC bus", file=sys.stderr)
@@ -560,6 +566,8 @@ def cmd_venus3(args) -> int:
             gw = ModbusGateway(e, port, mode)
             print(f"Modbus {'TCP' if mode == 'tcp' else 'RTU over TCP'} on port {gw.port} ({gw.uart.name}, slave 1)",
                   flush=True)
+    if getattr(v, "ch395", None) is not None:
+        print(f"Ethernet: Modbus TCP on 127.0.0.1:{v.ch395.host_port}", flush=True)
     status = lambda: {**v.status(), "grid": house.grid(), "ct_polls": meter.polls}
     if args.http_port:
         serve_http(args.http_port, house, status, set_pv)

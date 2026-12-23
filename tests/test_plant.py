@@ -1,6 +1,8 @@
 """Plant models: AFE protocol, FDCAN reception, CAN bus timing, Venus inverter model."""
 import struct
 
+import pytest
+
 from marsemu.core.machine import Machine
 from marsemu.periph import stm32
 from marsemu.periph.ka495xx import Ka495xx, crc8
@@ -666,3 +668,40 @@ def test_stacked_packs_in_the_same_state_share_power_only_through_closed_mosfets
     board.micro.dc_power = -1000.0
     VenusBoard._tick(board, 0.01, 0.01)
     assert [p.current_a < 0 for p in packs] == [False, True, True]
+
+
+def test_an_inverter_board_with_its_firmware_sees_the_battery_terminals(monkeypatch):
+    """Not the first pack: with every charge MOSFET open the terminals rise above it."""
+    from types import SimpleNamespace
+    from marsemu.plant import micro
+    from marsemu.plant.venus3 import VenusBoard
+    monkeypatch.setattr(micro, "firmware_micro", lambda sim, bus, image, pack, **kw: pack)
+    board = VenusBoard.__new__(VenusBoard)
+    board.sim = board.bus = None
+    board.parallel, board._micro_image, board._micro_kwargs = False, b"image", {}
+    board.pack = SimpleNamespace(voltage=55.2)
+    seen = board.make_micro(None, None)
+    assert seen.voltage == 55.2
+    board.charge_blocked, board._v_bus = True, 58.0
+    assert seen.voltage == 58.0
+
+
+def test_closing_a_venus_d_releases_its_ethernet_port():
+    import socket
+    from types import SimpleNamespace
+    from marsemu.core.machine import Machine
+    from marsemu.periph import n32g45x
+    from marsemu.periph.ch395 import Ch395
+    from marsemu.plant.venusd import VenusD
+    m = Machine()
+    n32g45x.build(m)
+    v = VenusD.__new__(VenusD)
+    v.sim = SimpleNamespace(close=lambda: None)
+    v.control = SimpleNamespace(save_state=lambda: None)
+    v.ch395 = Ch395(m, spi=m.bus.get("SPI2"))
+    port = v.ch395.host_port
+    with pytest.raises(OSError):
+        Ch395(m, host_port=port)
+    v.close()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", port))

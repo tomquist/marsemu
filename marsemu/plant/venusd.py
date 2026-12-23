@@ -217,7 +217,7 @@ class VenusD(VenusBoard):
 
     def __init__(self, control, bms, *, pv: Sequence[float] = (0, 0, 0, 0), mppt=None,
                  mppt_kwargs: Optional[dict] = None, coded_stack: bool = False, ch395: bool = False,
-                 **kw):
+                 ch395_port: int = 0, **kw):
         """``mppt``: the MPPT board's firmware image, run instead of the model.  ``micro``
         and ``micro_kwargs``: see :class:`~marsemu.plant.venus3.VenusBoard`.
 
@@ -228,7 +228,8 @@ class VenusD(VenusBoard):
 
         ``ch395``: put a CH395 Ethernet chip model on the control's SPI2
         (:class:`~marsemu.periph.ch395.Ch395`); the firmware's Modbus TCP server
-        is then reachable on ``127.0.0.1``, port ``self.ch395.host_port``.
+        is then reachable on ``127.0.0.1``, port ``self.ch395.host_port``:
+        ``ch395_port``, or a free one.  :meth:`close` releases it.
         """
         self.coded_stack = coded_stack
         super().__init__(control, bms, **kw)
@@ -236,7 +237,11 @@ class VenusD(VenusBoard):
         if ch395:
             from ..periph.ch395 import Ch395
             machine = self.control.machine
-            self.ch395 = Ch395(machine, spi=machine.bus.get("SPI2"))
+            try:
+                self.ch395 = Ch395(machine, spi=machine.bus.get("SPI2"), host_port=ch395_port)
+            except OSError:             # the port is taken: don't leave the boards' processes behind
+                self.sim.close()
+                raise
         if mppt is not None:
             from .mppt import firmware_mppt
             self.mppt = firmware_mppt(self.sim, self.bus, mppt, self.terminals, pv, parallel=self.parallel,
@@ -247,6 +252,11 @@ class VenusD(VenusBoard):
         if coded_stack:
             delay, secs = self.CODING_KEY_PRESS
             self.press_bms_key(secs, delay=delay)
+
+    def close(self) -> None:
+        if self.ch395 is not None:
+            self.ch395.close()
+        super().close()
 
     def make_bms_front(self, emu, pack, index: int = 0):
         return DBmsFrontEnd(emu, pack, self.BMS_AMPS_PER_COUNT, master=index == 0 and not self.coded_stack)

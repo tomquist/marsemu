@@ -770,6 +770,15 @@ def test_venus_d_with_its_micro_firmware_on_can():
         assert struct.unpack_from("<H", mi.telemetry_raw, 0x10)[0] in range(2290, 2320), "grid voltage"
         assert struct.unpack_from("<h", mi.telemetry_raw, 0x24)[0] > 0, "discharge limit from the BMS"
         assert (mi.err1, mi.err2) == (0, 0)
+        # every charge MOSFET open and a charger still delivering: the board measures the raised terminals
+        from types import SimpleNamespace
+        n = len(v.packs)
+        v.mos_all = lambda: [{"charge": False, "discharge": True}] * n
+        v.dc_sources.append(SimpleNamespace(step=lambda now, dt: None, dc_power=300.0))
+        v.run(5)
+        assert v.battery_voltage() > v.pack.voltage + 2
+        measured = struct.unpack_from("<H", mi.telemetry_raw, 0x1E)[0] / 10
+        assert abs(measured - v.battery_voltage()) < 0.5, (measured, v.battery_voltage(), v.pack.voltage)
     finally:
         v.close()
 
@@ -1638,5 +1647,6 @@ def test_venus_d_serves_modbus_tcp_over_its_ethernet_chip():
                 assert read(sock, 30200) == 149
             v.run(1)
     finally:
-        v.ch395.close()
         v.close()
+    with pytest.raises(OSError):                 # closing the device releases the port
+        socket.create_connection(("127.0.0.1", v.ch395.host_port), timeout=1)

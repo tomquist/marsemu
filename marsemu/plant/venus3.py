@@ -634,7 +634,7 @@ class VenusBoard:
         """The inverter board on the bus: its firmware, or :class:`VenusMicro`, the model."""
         if self._micro_image is not None:
             from .micro import firmware_micro
-            return firmware_micro(self.sim, self.bus, self._micro_image, self.pack, parallel=self.parallel,
+            return firmware_micro(self.sim, self.bus, self._micro_image, self.terminals, parallel=self.parallel,
                                   **self._micro_kwargs)
         return self.bus.attach(VenusMicro(self.sim, self.pack, stage, spec=spec))
 
