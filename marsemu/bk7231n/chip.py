@@ -5,7 +5,7 @@ import logging
 import struct
 from typing import Callable, List
 
-from . import soc
+from . import soc, wifi
 from .machine import Arm9Machine
 
 log = logging.getLogger("fc41d.chip")
@@ -31,6 +31,7 @@ class Bk7231n:
         self.trng = a(soc.Trng(m))
         self.gdma = a(soc.Gdma(m, self.icu))
         self.flash = a(soc.FlashController(m))
+        self.wifi = wifi.WifiMac(m, self.icu)
         self._vectors()
 
     def _vectors(self) -> None:
