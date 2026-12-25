@@ -68,7 +68,7 @@ class DeviceSession:
     def __init__(self, firmware: str, *, load: float = 400.0, soc: float = 50.0, ambient_c: float = 22.0,
                  state_dir: Optional[str] = None, network=None, meter: str = "local", ct_mac: Optional[str] = None,
                  setup: bool = True, speed: float = 1.0, device_type: Optional[str] = None,
-                 uid: Optional[bytes] = None, poll_s: float = 30.0, **device_opts):
+                 uid: Optional[bytes] = None, poll_s: float = 30.0, fc41d_firmware: Optional[str] = None, **device_opts):
         from ..fc41d.net import Network
         from ..plant.venus3_cli import DEFAULT_CT_MAC, House, configure_self_consumption, connect_house
 
@@ -100,6 +100,8 @@ class DeviceSession:
             kwargs["device_type"] = device_type
         if uid:
             kwargs["uid"] = uid
+        if fc41d_firmware:
+            kwargs["fc41d_firmware"] = fc41d_firmware
         self.dev = self._build(kwargs, soc=soc, **device_opts)
         self.emu = self.dev.control
         if not device_type:
@@ -474,6 +476,7 @@ class DeviceSession:
                 "capacity_ah": p.capacity_ah, "ah_in": round(p.charged_ah, 3), "ah_out": round(p.discharged_ah, 3)},
             "mcu": {"pc": pc, "cycles": m.clock.cycles, "hz": m.clock.hz, "irqs": self._irqs()},
             "fc41d": {"wifi": bool(mod.wifi_up), "ble": mod.ble_name, "version": mod.cfg.version, "uart": self.fc41d_uart,
+                      "real": self.emu._fc41d_firmware is not None,
                       "mqtt": [{"host": s.host, "port": s.port, "connected": s.connected, "client_id": s.client_id,
                                 "subs": list(s.subs)} for s in sessions]},
             "ct": dict(self.ct, mac=self.ct_mac, age=None if self.ct["last_t"] is None else round(d.time - self.ct["last_t"], 1)),

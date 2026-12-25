@@ -14,7 +14,8 @@ import logging
 import struct
 from typing import Callable, List, Optional
 
-from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_MODE_ARM, UC_PROT_ALL, Uc,
+from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_MEM_FETCH_PROT, UC_MEM_FETCH_UNMAPPED, UC_MEM_WRITE_PROT, UC_MODE_ARM,
+                     UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc,
                      UcError)
 from unicorn import arm_const as A
 from unicorn.unicorn_py3.unicorn import uclib as _uclib
@@ -58,7 +59,7 @@ class Arm9Machine:
         #: what the CPU sees at 0 (the flash controller strips the CRC bytes, so
         #: this is not the raw flash; see soc.FlashController)
         self.code = ctypes.create_string_buffer(b"\xff" * flash_size, flash_size)
-        uc.mem_map_ptr(0, flash_size, UC_PROT_ALL, ctypes.addressof(self.code))
+        uc.mem_map_ptr(0, flash_size, UC_PROT_READ | UC_PROT_EXEC, ctypes.addressof(self.code))
         for base, size in ram:
             uc.mem_map(base, size)
         self.ram = ram
@@ -86,6 +87,8 @@ class Arm9Machine:
         self.reset_hooks: List[Callable[[], None]] = []
         self.insns = 0
         self._slice_start = 0
+        self._undo: List[tuple] = []
+        self._holes: List[int] = []
         self.entry = 0x10000
         self.clock.on_earlier = self._on_earlier
 
@@ -259,9 +262,32 @@ class Arm9Machine:
                 self.stop("fault: " + self.fault)
 
     def _on_invalid(self, uc, access, addr, size, value, _ud):
+        # The bus has no aborts for the CPU: reads of nothing give 0, writes to
+        # nothing or to the flash are lost.  Firmware in the field relies on it (an
+        # FC41D build stops a timer through a null handle after every HTTP answer).
+        if access == UC_MEM_WRITE_PROT:
+            # let the write happen, then take it back
+            self._undo.append((addr, bytes(self.code[addr:addr + size])))
+            uc.mem_protect(0, self.flash_size, UC_PROT_ALL)
+            self.attention()
+            return True
+        if access not in (UC_MEM_FETCH_UNMAPPED, UC_MEM_FETCH_PROT):
+            page = addr & ~0xFFF
+            if len(self._holes) < 256:
+                if not self._holes:
+                    log.info("access to unmapped 0x%08x at pc=0x%08x ignored", addr, self.pc)
+                self._holes.append(page)
+                uc.mmio_map(page, 0x1000, lambda uc, off, n, ud: 0, None, lambda uc, off, n, v, ud: None, None)
+                return True
         self.fault = (f"access to unmapped 0x{addr:08x} (type {access}, size {size}) at pc=0x{self.pc:08x} "
                       f"lr=0x{self.reg('LR'):08x}")
         return False
+
+    def _restore(self) -> None:
+        for addr, data in reversed(self._undo):
+            self.code[addr:addr + len(data)] = data
+        self._undo.clear()
+        self.uc.mem_protect(0, self.flash_size, UC_PROT_READ | UC_PROT_EXEC)
 
     def _skip(self, end: Optional[int]) -> None:
         if self.irq_line or self.fiq_line:
@@ -269,8 +295,8 @@ class Arm9Machine:
             if (self.irq_line and not cpsr & CPSR_I) or (self.fiq_line and not cpsr & CPSR_F):
                 return
         nd = self.clock.next_deadline()
-        if nd is not None and (end is None or nd <= end):
-            self.clock.cycles = max(self.clock.cycles, nd)
+        if nd is not None:
+            self.clock.cycles = max(self.clock.cycles, nd if end is None else min(nd, end))
 
     # -------------------------------------------------------------- run loop
     def run(self, seconds: Optional[float] = None, cycles: Optional[int] = None,
@@ -340,6 +366,8 @@ class Arm9Machine:
                 done = max(1, self.counter.value() or 0)
                 self.insns += done
                 clock.cycles += int(done * cpi)
+                if self._undo:
+                    self._restore()
             if self._poll_stop:
                 self._poll_stop = False
                 self._skip(end)

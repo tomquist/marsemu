@@ -4,6 +4,7 @@ __pycache__/
 emu-state/
 /firmware
 *.bin
+*.rbl
 *.egg-info/
 build/
 *.so

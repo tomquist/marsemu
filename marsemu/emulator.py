@@ -77,7 +77,12 @@ class Emulator:
                  fc41d: Optional[Fc41dConfig] = None, state_dir: Optional[str] = None,
                  uid: Optional[bytes] = None, watchdog: bool = True, cpi: Optional[int] = None,
                  fc41d_uart: Optional[str] = None, device_type: Optional[str] = None,
-                 idle_skip: bool = True, external_module: Optional[str] = None):
+                 idle_skip: bool = True, external_module: Optional[str] = None,
+                 fc41d_firmware=None):
+        #: the FC41D's own firmware (.rbl) to run in place of the module's model
+        if isinstance(fc41d_firmware, (str, os.PathLike)):
+            fc41d_firmware = open(fc41d_firmware, "rb").read()
+        self._fc41d_firmware = fc41d_firmware
         if isinstance(firmware, (str, os.PathLike)):
             self.firmware_path = str(firmware)
             image = open(firmware, "rb").read()
@@ -133,8 +138,8 @@ class Emulator:
             tap = UartTap(self, n)
             u.device = tap
             self.taps[n] = tap
-        self.fc41d = Fc41d(m, network or Network(), fc41d or Fc41dConfig())
-        self._load_module_state()
+        self.fc41d = self._make_module(network or Network(), fc41d or Fc41dConfig())
+        self.fc41d.certs = self._module_certs
         #: a real module on a serial port instead of the model (see extmodule)
         self.external = None
         if external_module:
@@ -210,8 +215,8 @@ class Emulator:
             m.get(n).device = tap
             self.taps[n] = tap
             self.consoles[n] = []
-        self.fc41d = Fc41d(m, network or Network(), fc41d or Fc41dConfig())
-        self._load_module_state()
+        self.fc41d = self._make_module(network or Network(), fc41d or Fc41dConfig())
+        self.fc41d.certs = self._module_certs
         self.external = None
         if external_module:
             from .extmodule import ExternalModule
@@ -235,6 +240,15 @@ class Emulator:
         log.info("profile %s: %s", p.name, p.description)
 
     # ----------------------------------------------------------------- fc41d
+    def _make_module(self, network: Network, config: Fc41dConfig) -> Fc41d:
+        self._read_module_state(config)
+        if self._fc41d_firmware is None:
+            return Fc41d(self.machine, network, config)
+        from .fc41d.firmware import Fc41dFirmware
+        mod = Fc41dFirmware(self.machine, network, config, self._fc41d_firmware, self.state_dir)
+        self.persist.append(mod)
+        return mod
+
     def bind_fc41d(self, uart: str, pending: bytes = b"") -> None:
         u = self.machine.bus.get(uart)
         if self.external is not None:
@@ -311,14 +325,15 @@ class Emulator:
         if self.base != m.flash_base:
             log.info("application image linked at 0x%08x (no bootloader in file)", self.base)
 
-    def _load_module_state(self) -> None:
+    def _read_module_state(self, config: Fc41dConfig) -> None:
+        self._module_certs = {}
         _, mod_path = self._paths()
         if mod_path and os.path.exists(mod_path):
             st = json.load(open(mod_path))
-            self.fc41d.certs = {k: bytes.fromhex(v) for k, v in st.get("certs", {}).items()}
+            self._module_certs = {k: bytes.fromhex(v) for k, v in st.get("certs", {}).items()}
             for k in ("ssid", "password"):
                 if k in st:
-                    setattr(self.fc41d.cfg, k, st[k])
+                    setattr(config, k, st[k])
 
     def save_state(self) -> None:
         for dev in self.persist:              # devices with a file of their own

@@ -108,6 +108,11 @@ emu.machine.bus.get("ADC1").values[3] = 2900                                   #
 emu.machine.bus.get("GPIOB").set_input(14, 0)                                  # a button
 ```
 
+`Emulator(..., fc41d_firmware="….rbl")` (or `control_kwargs={"fc41d_firmware": …}`
+of a whole device) runs the Wi-Fi module's own firmware. `emu.fc41d` then is a
+`marsemu.fc41d.firmware.Fc41dFirmware` with the same interface; `emu.fc41d.chip`
+is the module's chip, and the event `module_log` has the lines of its log.
+
 Profiles (`profiles.py`) collect such settings per device family, including
 factory data (e.g. the device-type index the B2500 derives its MQTT topics
 from). A B2500 v2 build accepts every type in its table (HMA, HMJ, HMK, ...), so

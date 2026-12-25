@@ -136,6 +136,38 @@ it expects (with or without checksums, depending on the module build). The
 `ct00x` profile has the module claim them; real ones exist only on the devices,
 so `--mqtt cloud` cannot work for a meter.
 
+### Its own firmware (`bk7231n/`, `fc41d/firmware.py`)
+
+`Fc41dFirmware` takes the model's place and runs the module's unmodified
+firmware. `bk7231n/` is the chip: an ARM968E-S on Unicorn (`machine.py`), its
+peripherals (`soc.py`), the Wi-Fi MAC (`wifi.py`) and the BLE core (`ble.py`),
+both at register, descriptor and frame level. Around it are the package format
+(`rbl.py`), a WPA2 access point (`wifi_ap.py`), a small IP network with DHCP,
+DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
+(`services.py`) and, inside `ble.py`, a phone.
+
+* **Two clocks.** Every virtual millisecond of the MCU, the module's CPU is run
+  up to the same time. Bytes from the module reach the MCU one millisecond
+  later, all by the same amount, so the gaps between them stay as sent.
+* **Connections** end in marsemu and go on through the same `Network` as the
+  model's. The server certificate is made for the host the module asks for and
+  signed with a key that is part of marsemu; the module's firmware does not
+  check who issued it.
+* **The conversation is only listened to**: sessions, sockets, certificates and
+  events are read off the AT traffic, so scripts and the dashboard see the
+  same object either way.
+* **Flash** holds what a factory-fresh module has, the two MAC addresses. The
+  Wi-Fi network, and the certificates a CT00x's module has from the factory,
+  are stored with AT commands before the MCU starts. The meters'
+  certificates are unknown, so stand-ins with the same checksums take their place.
+* **The bootloader** is not in the packages; the one thing it does that matters,
+  installing a downloaded package at the next start, is modelled.
+* **Bus errors**: the CPU sees none. Reads of nothing give 0, writes to nothing
+  or to the flash are lost; one firmware stops a timer through a null
+  pointer after every HTTP answer and relies on this.
+* **Not modelled**: packet loss, BLE pairing, the module as BLE central,
+  Wi-Fi sleep and deep sleep, the module's own access point.
+
 ## Network backends (`fc41d/net.py`)
 
 | | default | alternatives |
@@ -160,7 +192,8 @@ marsemu/
   core/       machine.py (CPU, exceptions, run loop) · nvic.py · bus.py · clock.py · ucount.py
   periph/     n32g45x.py · stm32.py · hrtim.py   (peripheral models + SoC builders)
               ka495xx.py · sh36735.py · sh367309.py (battery front ends) · i2c_gpio.py (bit-banged I2C)
-  fc41d/      module.py (AT engine) · net.py · mqtt.py · cloud.py
+  fc41d/      module.py (AT engine) · firmware.py (the module's own firmware) · net.py · mqtt.py · cloud.py
+  bk7231n/    chip.py · machine.py · soc.py · wifi.py · ble.py · rbl.py · aes.py · wifi_ap.py · lan.py · services.py
   c28x/       isa.py · semantics.py · cpu.py · cla.py · machine.py · f2803x*.py · iqmath.py · _c28x.c (accelerator)
   analysis/   gdbstub.py · trace.py · idle.py · b2500.py
   plant/      cosim.py · canbus.py · remote.py   (multi-MCU co-simulation)

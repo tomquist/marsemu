@@ -1,0 +1,206 @@
+"""What surrounds the FC41D's own firmware: its flash, updates, bus and the servers' ends (no firmware needed)."""
+import ssl
+import struct
+
+import pytest
+from test_bk7231n import arm, make_rbl
+
+from marsemu.bk7231n.chip import APP_BASE, DOWNLOAD_PARTITION, Bk7231n, factory_data
+from marsemu.bk7231n.services import HttpServer, MqttServer, Stream, server_certificate
+from marsemu.cli import image_info
+from marsemu.fc41d.firmware import UnsupportedModuleFirmware, image_version, load_image, with_checksum
+from marsemu.fc41d.module import Fc41dConfig, MqttSession, cert_checksum
+from marsemu.fc41d.net import Network
+
+
+def image(name=b"FC41DTEST_HM.bin", size=0x11000):
+    out = bytearray(b"\0" * size)
+    out[:0x20] = arm(*[0xEAFFFFFE] * 8)                # b .
+    text = b"\0" + name + b"\0Feb  3 2025\0\0" + b"14:05:29\0"
+    out[0x1000:0x1000 + len(text)] = text
+    return bytes(out)
+
+
+def test_images_are_told_apart(tmp_path):
+    assert image_version(image()) == "FC41DTEST_HM.bin_202502031405"
+    assert image_version(b"nothing") == ""
+    assert load_image(make_rbl(image())) == image()
+    cortex_m = struct.pack("<II", 0x28054800, 0x02054501) + bytes(0x20000)
+    with pytest.raises(UnsupportedModuleFirmware, match="Cortex-M"):
+        load_image(make_rbl(cortex_m))
+    with pytest.raises(UnsupportedModuleFirmware, match="cannot read"):
+        load_image(make_rbl(image())[:-16])
+    for name, data in (("ok.rbl", image()), ("other.rbl", cortex_m)):
+        (tmp_path / name).write_bytes(make_rbl(data))
+    assert image_info(str(tmp_path / "ok.rbl"))["version"] == "FC41DTEST_HM.bin_202502031405"
+    assert image_info(str(tmp_path / "other.rbl"))["supported"] is False
+
+
+def test_the_dashboard_offers_module_firmware(tmp_path):
+    from marsemu.ui.server import UiApp
+    (tmp_path / "module.rbl").write_bytes(make_rbl(image()))
+    (tmp_path / "other.rbl").write_bytes(make_rbl(struct.pack("<II", 0x28054800, 0x02054501) + bytes(0x20000)))
+    roles = {i["name"]: (i["role"], i["supported"]) for i in UiApp(str(tmp_path)).images()}
+    assert roles == {"module.rbl": ("fc41d", False), "other.rbl": ("device", False)}
+
+
+def test_certificates_get_the_claimed_checksum():
+    for want in (0, 0x7B67, 0xFFFF):
+        data = with_checksum(server_certificate("x").encode(), want)
+        assert cert_checksum(data) == want and data.startswith(b"-----BEGIN")
+
+
+def test_factory_data_has_both_addresses():
+    d = factory_data("02:00:00:00:00:0a", "02-00-00-00-00-0b")
+    assert struct.unpack_from("<II", d) == (0x564C54, len(d) - 8)
+    assert bytes.fromhex("02000000000a") in d and bytes.fromhex("02000000000b") in d
+
+
+def test_the_bus_has_no_aborts():
+    """Reads of nothing give 0; writes to nothing and to the flash are lost."""
+    c = Bk7231n()
+    c.load_app(arm(0xE3A00000,                         # r0 = 0
+                   0xE3A01055, 0xE5801014,             # flash[0x14] = 0x55
+                   0xE5902014,                         # r2 = flash[0x14]
+                   0xE3A034EA, 0xE5831008, 0xE5934008,  # r3 = 0xEA000000: write, read r4
+                   0xE2855001, 0xEAFFFFF6))
+    before = c.m.code[0x14:0x18]
+    c.m.reset()
+    c.m.run(cycles=20000)
+    assert c.m.fault is None and c.m.reg("R5") > 100
+    assert c.m.code[0x14:0x18] == before
+    assert (c.m.reg("R2"), c.m.reg("R4")) == (struct.unpack("<I", before)[0], 0)
+
+
+def test_the_retention_register_tells_a_watchdog_reset():
+    c = Bk7231n()
+    reg = c.sctrl.base + c.sctrl.RETENTION
+    c.power_on()
+    assert c.m.bus.read(reg) == 0
+    c.m.bus.write(reg, 0x1234)
+    c.m.last_reset = "watchdog"
+    c.m.reset()
+    assert c.m.bus.read(reg) == 0x11234
+    c.m.bus.write(reg, 0x11234)                        # write 1 to clear
+    assert c.m.bus.read(reg) == 0x1234
+
+
+def test_the_bootloader_installs_a_download_once():
+    c = Bk7231n()
+    c.load_app(image())
+    c.power_on()
+    assert c.updated is None
+    new = image(b"FC41DNEW.bin")
+    at = DOWNLOAD_PARTITION[0]
+    pkg = make_rbl(new)
+    c.m.flash[at:at + len(pkg)] = pkg
+    c.m.reset()
+    assert c.updated == new and bytes(c.m.code[APP_BASE:APP_BASE + len(new)]) == new
+    c.updated = None
+    c.m.reset()
+    assert c.updated is None
+    c.m.flash[at:at + 0x60] = make_rbl(image(b"FC41DBAD.bin"))[:0x60]        # the rest does not match
+    c.m.reset()
+    assert c.updated is None
+
+
+# ------------------------------------------------------------------ the servers' ends
+class Conn:
+    host, local = "broker.example.com", (b"\n\0\0\1", 8883)
+
+    def __init__(self):
+        self.out, self.closed = bytearray(), False
+
+    def send(self, data):
+        self.out += data
+
+    def close(self):
+        self.closed = True
+
+    abort = close
+
+
+class Module:
+    """The parts of the adapter the servers use."""
+
+    def __init__(self, **net):
+        self.net, self.cfg = Network(**net), Fc41dConfig(http_ms=0)
+        self.net.module = self
+        self.brokers, self.events, self.published = {}, [], []
+
+    def emit(self, *event):
+        self.events.append(event[0])
+
+    def post(self, fn):
+        fn()
+
+    def later(self, ms, fn, name=""):
+        fn()
+
+    def mqtt_published(self, sess, topic, payload, qos, retain):
+        self.published.append((topic, payload, qos, retain))
+
+
+def test_tls_ends_here_with_a_certificate_for_the_asked_name():
+    conn = Conn()
+    stream, got = Stream(conn), []
+    stream.on_data = got.append
+    ctx = ssl.create_default_context(cadata=server_certificate(conn.host))
+    inp, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    client = ctx.wrap_bio(inp, out, server_hostname=conn.host)
+    for _ in range(6):
+        try:
+            client.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        conn.on_data(out.read()) if out.pending else None
+        inp.write(bytes(conn.out))
+        conn.out.clear()
+    client.write(b"hello")
+    conn.on_data(out.read())
+    assert got == [b"hello"]
+    stream.send(b"world")
+    inp.write(bytes(conn.out))
+    assert client.read() == b"world"
+
+
+def mqtt(kind, body):
+    return bytes([kind, len(body)]) + body
+
+
+def test_mqtt_server():
+    conn, mod = Conn(), Module()
+    s = MqttSession(0, conn.host, 8883)
+    mod.brokers[0] = server = MqttServer(mod, s, Stream(conn))
+    mod.net._later = lambda ms, fn: fn()
+    hello = mqtt(0x10, b"\0\4MQTT\4\2\0\x3c\0\2id")
+    for b in hello:                                    # in the smallest pieces
+        conn.on_data(bytes([b]))
+    assert conn.out == b"\x20\2\0\0" and s.connected and s.client_id == "id"
+    conn.out.clear()
+    conn.on_data(mqtt(0x82, b"\0\1\0\3a/b\1") + mqtt(0x32, b"\0\1t\0\7hey") + b"\xc0\0")
+    assert conn.out == b"\x90\3\0\1\1" + b"\x40\2\0\7" + b"\xd0\0"
+    assert s.subs == ["a/b"] and mod.published == [("t", b"hey", 1, 0)]
+    conn.out.clear()
+    server.publish("a/b", b"x" * 200, 0)
+    assert conn.out[:3] == b"\x30\xcd\x01" and conn.out.endswith(b"x" * 200)
+    conn.on_data(mqtt(0x82, b"\0\2\0\x50a"))             # a string longer than its packet
+    assert conn.closed
+
+
+def test_http_server():
+    conn, mod = Conn(), Module()
+    conn.host, conn.local = "www.example.com", (b"\n\0\0\1", 80)
+    mod.net.add_http_rule("file", 200, b"0123456789")
+    HttpServer(mod, Stream(conn))
+    conn.on_data(b"GET /file HTTP/1.1\r\nHost: www.example.com\r\nRange: byt")
+    assert not conn.out
+    conn.on_data(b"es=4-6\r\n\r\nPOST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi")
+    first, second = bytes(conn.out).split(b"HTTP/1.1 ")[1:]
+    assert first.startswith(b"206") and b"Content-Range: bytes 4-6/10\r\n" in first and first.endswith(b"\r\n\r\n456")
+    assert second.startswith(b"404")
+    assert not conn.closed
+    conn.on_data(b"nonsense\r\n\r\n")
+    assert conn.closed
+
+

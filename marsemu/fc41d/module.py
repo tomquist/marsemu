@@ -40,16 +40,9 @@ def topic_matches(pattern: str, topic: str) -> bool:
 
 
 def cert_checksum(data: bytes) -> int:
-    """16-bit checksum the Hame FC41D firmware reports for stored certificates.
-
-    The exact algorithm is not known yet (CRC-16/CCITT-FALSE is used); with a
-    wrong value firmwares simply delete and re-upload their certificate."""
-    crc = 0xFFFF
-    for b in data:
-        crc ^= b << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return crc
+    """16-bit checksum the Hame FC41D firmware reports for stored certificates:
+    the sum of their bytes (as its own firmware answers in emulation)."""
+    return sum(data) & 0xFFFF
 
 
 def split_args(s: str) -> List[str]:

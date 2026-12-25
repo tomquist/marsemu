@@ -454,6 +454,8 @@ def _add(sub, cmd: str, model: str) -> None:
                             "server on this port of 127.0.0.1")
     v.add_argument("--realtime", action="store_true", help="never run ahead of wall-clock time")
     v.add_argument("--at", action="store_true", help="print the AT conversation with the Wi-Fi module")
+    v.add_argument("--fc41d-firmware", metavar="FILE",
+                   help="run the Wi-Fi module's own firmware (an FC41D .rbl package) instead of the FC41D model")
     v.add_argument("--module-serial", metavar="PORT[@BAUD]",
                    help="a real Wi-Fi module on this serial port instead of the FC41D model "
                         "(e.g. /dev/ttyUSB0, socket://host:port); use with --realtime")
@@ -539,6 +541,7 @@ def cmd_venus3(args) -> int:
         else (args.control, args.bms)
     v = cls(*images, pack=pack, stage=stage, realtime=args.realtime,
             control_kwargs={"network": net, "state_dir": args.state_dir, "external_module": args.module_serial,
+                            "fc41d_firmware": args.fc41d_firmware,
                             "fc41d": Fc41dConfig(ble_mac=args.ble_mac, wifi_mac=args.wifi_mac)},
             parallel=not args.serial, **extra)
     mppt = getattr(v, "mppt", None)

@@ -214,11 +214,12 @@ supported firmware versions and how faithful the models are:
 * [Devices](docs/devices.md): each device's real firmware and models, stacked
   packs, supported firmware versions, and how well each part is modelled
 * [Interfaces](docs/interfaces.md): MQTT broker, BLE, interactive mode and
-  GDB, the HTTP house, Modbus, serial ports, a real Wi‑Fi module, AstraMeter
+  GDB, the HTTP house, Modbus, serial ports, the Wi‑Fi module's own firmware,
+  a real Wi‑Fi module, AstraMeter
 * [Python API](docs/library.md): whole devices, several devices in one house,
   single MCUs, and plugging in your own board models
 * [How it works](docs/internals.md): CPU and exceptions, peripherals, the
-  FC41D model, network backends, limits, repository layout
+  FC41D model and its emulated chip, network backends, limits, repository layout
 * [Firmware status](docs/STATUS.md): which images boot how far
 
 ## Contributing
@@ -236,9 +237,12 @@ pull request.
   trademarks (Marstek, Hame, B2500, Saturn, Venus, Jupiter, FC41D, …) belong to
   their owners and are used only to say which devices marsemu works with.
 * **No firmware included.** The firmware images are the manufacturers'
-  copyrighted software. marsemu contains none of their code, certificates or
-  keys, and runs images unmodified as you supply them; it does not decrypt or
-  patch them. Run the firmware of a device you own (see
+  copyrighted software. marsemu contains none of their code or certificates,
+  and runs images unmodified as you supply them; it does not patch them. The
+  FC41D's `.rbl` packages are encrypted, all with the published default key of
+  the Beken SDK; marsemu includes that one key and unpacks such a package in
+  memory to run it. It contains no other key of a manufacturer, and no way
+  around one. Run the firmware of a device you own (see
   [Getting firmware](#getting-firmware)), and do not redistribute images
   through this project. EU law lets the lawful user of a program observe, study
   and test how it works while running it, and contract terms cannot exclude

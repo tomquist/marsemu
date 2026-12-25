@@ -311,6 +311,40 @@ marsemu decode-bus 127.0.0.1:7005          # also works against a real B2500 beh
  "power_w": 336, "temps_c": [25, 25, 25, 25, 25], "state_bits": 131, "soc": 50, "kn_wh": 1792, "device_id": "…"}
 ```
 
+## The Wi-Fi module's own firmware
+
+By default marsemu answers the firmware's AT commands itself. With
+`--fc41d-firmware FILE` it runs the FC41D's own firmware instead: an emulated
+BK7231N executes the unmodified image from an `.rbl` package (the archives
+keep them under `<device type>/FC41D/<version>/`), next to the MCU and on the
+same clock.
+
+```bash
+marsemu info 202512040647_fc41d_VNSE3-0_….rbl
+marsemu run CONTROL.bin --fc41d-firmware 202512040647_fc41d_VNSE3-0_….rbl --at
+marsemu venus3 CONTROL.bin BMS.bin --fc41d-firmware 202512040647_fc41d_VNSE3-0_….rbl
+```
+
+It is an option of `run` and of every whole-device command, and the dashboard
+offers the packages it finds in the firmware folder. `--mqtt`, `--http`,
+`--sockets`, `--meter`, the BLE options and `--state-dir` work as they do with
+the model: the module joins an emulated access point, its TLS, MQTT and HTTP
+connections end inside marsemu, and what they carry takes the same way from
+there. What to know:
+
+* The module's answers, timing and quirks are the firmware's. `--at` prints both
+  sides; `-vv` adds the module's log (its second UART).
+* On `AT+QWLANOTA` the module downloads the package, restarts and runs the new
+  firmware, if the URL is answered (`--http-rule 'module.rbl=200:@NEW.rbl'`). With `--state-dir` it stays
+  updated until you give another package.
+* The first start of a module takes a few seconds longer: marsemu stores the
+  Wi-Fi network with the module's own commands, as the app would have.
+* The module takes about a second of computing per 1.5 virtual seconds while it
+  joins Wi-Fi (its firmware derives the WPA2 key in software) and a twentieth
+  to a tenth of that when idle; the MCU's share comes on top.
+* A package for another chip is refused, such as the SMR-0's: that meter runs on
+  a BK7258 and has no separate MCU.
+
 ## A real Wi-Fi module
 
 `--module-serial PORT` connects the FC41D UART to a serial port instead of

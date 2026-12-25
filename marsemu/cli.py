@@ -61,6 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-wifi", action="store_true", help="module starts without stored Wi-Fi credentials")
     r.add_argument("--fc41d-version", default="FC41DAAR18A04M02_HM.bin_202409090159")
     r.add_argument("--fc41d-uart", help="UART the FC41D is on, e.g. USART1 (default: profile / auto-detect)")
+    r.add_argument("--fc41d-firmware", metavar="FILE",
+                   help="run the Wi-Fi module's own firmware (an FC41D .rbl package) instead of the FC41D model")
     r.add_argument("--module-serial", metavar="PORT[@BAUD]",
                    help="a real Wi-Fi module on this serial port instead of the FC41D model "
                         "(e.g. /dev/ttyUSB0, socket://host:port); use with --realtime")
@@ -426,7 +428,7 @@ def cmd_run(args) -> int:
     emu = Emulator(args.firmware, profile=args.profile, network=net, fc41d=cfg, state_dir=args.state_dir,
                    uid=bytes.fromhex(args.uid) if args.uid else None, watchdog=not args.no_watchdog,
                    fc41d_uart=args.fc41d_uart, device_type=args.device_type,
-                   external_module=args.module_serial)
+                   external_module=args.module_serial, fc41d_firmware=args.fc41d_firmware)
     m = emu.machine
     print(f"firmware {args.firmware}: profile {emu.profile.name} ({emu.profile.description}), "
           f"linked at 0x{emu.base:08x}", flush=True)
@@ -558,11 +560,28 @@ def c28x_image_info(path: str, raw: bytes, prof) -> dict:
     }
 
 
+def module_image_info(path: str, raw: bytes) -> Optional[dict]:
+    """``marsemu info`` for a Wi-Fi module's firmware package (.rbl); None for anything else."""
+    from .bk7231n import rbl
+    from .fc41d.firmware import UnsupportedModuleFirmware, image_version, load_image
+    if not rbl.is_rbl(raw):
+        return None
+    info = {"file": path, "size": len(raw), "profile": "fc41d"}
+    try:
+        image = load_image(raw)
+    except UnsupportedModuleFirmware as e:
+        return {**info, "supported": False, "error": str(e)}
+    return {**info, "cpu": "BK7231N (ARM968E-S)", "supported": True, "version": image_version(image)}
+
+
 def image_info(path: str) -> dict:
     """What ``marsemu info`` prints for one image: profile, load address,
     device types, BLE name and MQTT prefixes."""
     with open(path, "rb") as f:
         raw = f.read()
+    module = module_image_info(path, raw)
+    if module:
+        return module
     header = ota_header(raw)
     img = strip_header(raw)
     prof = detect(img, path)

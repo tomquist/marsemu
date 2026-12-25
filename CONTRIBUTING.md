@@ -8,7 +8,7 @@ and better hardware models are all welcome.
 * **Firmware images**, or excerpts of them (disassembly listings, dumped
   tables, decompiled code). Refer to an image by device type, version and file
   name, e.g. `VNSE3-0/Control/151/151_control_VNSE3-0_ems_app_0151_0928_094421.bin`.
-  `.gitignore` keeps `*.bin` and `/firmware` out.
+  `.gitignore` keeps `*.bin`, `*.rbl` and `/firmware` out.
 * **Certificates and keys**, including ones a firmware uploads to the module.
 * **A real device's identity**: MCU UID, MAC addresses, MQTT client IDs and
   topic IDs, serial numbers, Wi-Fi credentials. Logs from the emulator use its
@@ -33,7 +33,7 @@ MARSEMU_FIRMWARE=/path/to/firmware MARSEMU_ARCHIVE=/path/to/marstek-firmware-arc
 
 `MARSEMU_FIRMWARE` is a directory of images laid out as
 `<device type>/<version>/<file>.bin` (e.g. `HMA-1/V232/…bin`), `MARSEMU_ARCHIVE`
-a firmware archive (Venus control and BMS images, CT00x). See
+a firmware archive (Venus control and BMS images, CT00x, the FC41D's packages). See
 [Getting firmware](README.md#getting-firmware) for where the images come from.
 Say in the pull request which images you ran.
 

@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import logging
 import struct
-from typing import Callable, List
+from typing import Callable, List, Optional
 
-from . import soc, wifi
+from . import rbl, soc, wifi
+from .ble import BleCore
 from .machine import Arm9Machine
 
 log = logging.getLogger("fc41d.chip")
 
 FLASH_SIZE = 0x200000
 APP_BASE = 0x10000
+#: flash partitions (offsets in the raw flash)
+DOWNLOAD_PARTITION = 0x132000, 0xAE000
+RF_PARTITION = 0x1E0000
+TXID = 0x11111100
 RAM = [(0x3F0000, 0x10000), (0x400000, 0x40000), (0x910000, 0x10000)]
 WINDOWS = [(0x800000, 0x100000), (0x900000, 0x10000), (0x1000000, 0x100000), (0x10000000, 0x1000000), (0xC0000000, 0x100000)]
 
@@ -32,12 +37,41 @@ class Bk7231n:
         self.gdma = a(soc.Gdma(m, self.icu))
         self.flash = a(soc.FlashController(m))
         self.wifi = wifi.WifiMac(m, self.icu)
+        self.ble = BleCore(m, self.icu)
         self._vectors()
+        #: application installed from the download partition, and the package it came in
+        self.updated: Optional[bytes] = None
+        self.package = b""
+        self.m.reset_hooks.append(self._bootloader)
 
     def _vectors(self) -> None:
         # the bootloader's vector table forwards every exception to the application's
         code = b"".join(struct.pack("<I", 0xEA000000 | ((APP_BASE - 8) >> 2)) for _ in range(8))
         self.m.code[0:len(code)] = code
+
+    def power_on(self) -> None:
+        """Start with empty RAM, as after a power cut."""
+        for base, size in RAM:
+            self.m.uc.mem_write(base, bytes(size))
+        self.sctrl.regs[self.sctrl.RETENTION] = 0
+        self.m.last_reset = self.m.fault = None
+        self.m.reset()
+
+    def _bootloader(self) -> None:
+        """Install the package an update left in the download partition, once."""
+        at, size = DOWNLOAD_PARTITION
+        head = bytes(self.m.flash[at:at + rbl.HEADER.size])
+        if not rbl.is_rbl(head) or head == self.package:
+            return
+        self.package = head
+        try:
+            pack = rbl.unpack(bytes(self.m.flash[at:at + size]))
+        except rbl.RblError as e:
+            log.warning("the module's update is not installed: %s", e)
+            return
+        log.info("the module's bootloader installs %s", pack.version)
+        self.updated = pack.image
+        self.load_app(pack.image)
 
     def load_app(self, image: bytes) -> None:
         self.m.code[APP_BASE:APP_BASE + len(image)] = image
@@ -46,6 +80,18 @@ class Bk7231n:
             log.warning("FreeRTOS's idle loop was not found: the module runs slower")
         else:
             self.m.set_idle_loop(idle)
+
+
+def factory_data(wifi_mac: str, ble_mac: str) -> bytes:
+    """The RF partition of a module as it leaves the factory: the two addresses.
+    Without them every module has the same ones, those of the SDK's default."""
+    def tag(kind: int, value: bytes) -> bytes:
+        return struct.pack("<II", kind, len(value)) + value
+
+    def mac(text: str) -> bytes:
+        return bytes.fromhex(text.replace(":", "").replace("-", ""))
+    return tag(0x564C54, tag(TXID, tag(TXID + 1, struct.pack("<I", 12345678)) + tag(TXID + 2, mac(wifi_mac))
+                             + tag(TXID + 8, mac(ble_mac))))
 
 
 def find_idle_loop(image: bytes, base: int = APP_BASE):

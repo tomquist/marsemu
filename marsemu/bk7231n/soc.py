@@ -94,12 +94,19 @@ class Icu(Periph):
 
 class SysCtrl(Periph):
     """System control at 0x800000: chip ID, clocks, power domains, analog SPI, efuse."""
-    ANA_SPI_STATE, EFUSE_CTRL, EFUSE_OPTR, SLEEP = 0x40, 0x74, 0x78, 0x104
+    ANA_SPI_STATE, EFUSE_CTRL, EFUSE_OPTR, SLEEP, RETENTION = 0x40, 0x74, 0x78, 0x104, 0x150
+    #: in RETENTION: the last reset came from the watchdog (cleared by writing 1)
+    WDT_FLAG = 1 << 16
 
     def __init__(self, m, efuse: bytes = b""):
         super().__init__(m, "SCTRL", 0x800000, 0x400, reset={0x00: 0x7231C, 0x04: 0x20521024, 0x08: 0x03})
         self.efuse = bytearray(efuse.ljust(32, b"\0"))
         self.on_deep_sleep: Optional[Callable[[], None]] = None
+
+    def reset(self):
+        kept = self.regs.get(self.RETENTION, 0)
+        super().reset()
+        self.regs[self.RETENTION] = kept & 0xFFFF | (self.WDT_FLAG if self.m.last_reset == "watchdog" else 0)
 
     def read32(self, off):
         if off == self.ANA_SPI_STATE:           # analog register writes finish at once
@@ -115,6 +122,8 @@ class SysCtrl(Periph):
             v &= ~1
         elif off in (0x00, 0x04):
             return
+        elif off == self.RETENTION:
+            v = v & 0xFFFF | self.r(off) & ~v & self.WDT_FLAG
         self.regs[off] = v
 
 

@@ -45,6 +45,8 @@ def add_parser(sub) -> None:
                    help="serve SCIA or LINA (the debug console) on a TCP port")
     v.add_argument("--realtime", action="store_true", help="never run ahead of wall-clock time")
     v.add_argument("--at", action="store_true", help="print the AT conversation with the Wi-Fi module")
+    v.add_argument("--fc41d-firmware", metavar="FILE",
+                   help="run the Wi-Fi module's own firmware (an FC41D .rbl package) instead of the FC41D model")
     v.add_argument("--module-serial", metavar="PORT[@BAUD]",
                    help="a real Wi-Fi module on this serial port instead of the FC41D model")
     v.add_argument("--mqtt", choices=["offline", "broker"], default="offline",
@@ -119,7 +121,8 @@ def cmd_hmi(args) -> int:
                   broker_auth=tuple(args.broker_auth.split(":", 1)) if args.broker_auth else None)
     dev = Hmi(args.firmware, pv=[float(x) for x in args.pv.split(",")], voc=[float(x) for x in args.voc.split(",")],
               grid_v=args.grid_v, grid_hz=args.grid_hz, ambient_c=args.temp, realtime=args.realtime,
-              control_kwargs={"network": net, "state_dir": args.state_dir, "external_module": args.module_serial})
+              control_kwargs={"network": net, "state_dir": args.state_dir, "external_module": args.module_serial,
+                            "fc41d_firmware": args.fc41d_firmware})
     e = dev.control
     if args.ble_port:
         from ..cli import BleBridge

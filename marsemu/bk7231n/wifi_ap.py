@@ -179,7 +179,7 @@ class AccessPoint:
             alg, seq, _ = struct.unpack_from("<HHH", body)
             self._mgmt(11, sender, struct.pack("<HHH", alg, seq + 1, 0 if alg == 0 else 13))
             if alg == 0:
-                self._gone()
+                self.lost()
         elif sub in (0, 2):
             ies = elements(body[4 if sub == 0 else 10:])
             ok = ies.get(0) == self.ssid.encode() and bool(self.password) == (0x30 in ies)
@@ -189,7 +189,7 @@ class AccessPoint:
             if ok:
                 self._associated(sender)
         elif sub in (10, 12) and sender == self.sta:
-            self._gone()
+            self.lost()
 
     # ------------------------------------------------------------- session
     def _forget(self) -> None:
@@ -204,7 +204,8 @@ class AccessPoint:
         self._step = 0
         self._session = getattr(self, "_session", 0) + 1
 
-    def _gone(self) -> None:
+    def lost(self) -> None:
+        """The station left, or is off."""
         if self.sta is not None:
             self._forget()
             self.on_state("gone")
@@ -213,7 +214,7 @@ class AccessPoint:
         """Throw the station out (it may come back)."""
         if self.sta is not None and self.mac is not None:
             self._mgmt(12, self.sta, struct.pack("<H", reason))
-            self._gone()
+            self.lost()
 
     def _associated(self, sta: bytes) -> None:
         self._forget()

@@ -66,7 +66,7 @@ class UiApp:
         out = []
         for name in sorted(os.listdir(self.firmware_dir)):
             path = os.path.join(self.firmware_dir, name)
-            if not os.path.isfile(path) or not name.lower().endswith(".bin"):
+            if not os.path.isfile(path) or not name.lower().endswith((".bin", ".rbl")):
                 continue
             st = os.stat(path)
             key = f"{name}:{st.st_size}:{st.st_mtime_ns}"
@@ -83,7 +83,7 @@ class UiApp:
         if not self.allow_upload:
             raise PermissionError("uploads are switched off")
         name = _NAME_OK.sub("_", os.path.basename(name or "")).strip("._") or "firmware"
-        if not name.lower().endswith(".bin"):
+        if not name.lower().endswith((".bin", ".rbl")):
             name += ".bin"
         if not data or len(data) > MAX_IMAGE:
             raise ValueError(f"an image is between 1 byte and {MAX_IMAGE // 1024 // 1024} MB")
@@ -102,12 +102,17 @@ class UiApp:
             raise FileNotFoundError(f"no image {name!r} in the firmware folder")
         if not info["supported"]:
             raise ValueError(f"{name}: {info['profile']} is not in the dashboard yet")
-        o = {**self.defaults, **{k: v for k, v in opts.items() if k not in ("image", "bms", "mppt") and v is not None}}
+        o = {**self.defaults, **{k: v for k, v in opts.items() if k not in ("image", "bms", "mppt", "fc41d") and v is not None}}
         common = dict(load=float(o.get("load", 400.0)), soc=float(o.get("soc", 50.0)),
                       ambient_c=float(o.get("ambient", 22.0)), network=self.network() if self.network else None,
                       meter=self.meter, speed=float(o.get("speed", 1.0)), device_type=o.get("device_type") or None,
                       setup=bool(o.get("setup", True)),
                       state_dir=os.path.join(self.state_dir, os.path.splitext(name)[0]) if self.state_dir else None)
+        module = os.path.basename(str(opts.get("fc41d") or ""))
+        if module:
+            if not any(i["name"] == module and i["role"] == "fc41d" for i in images):
+                raise FileNotFoundError(f"no FC41D firmware {module!r} in the firmware folder")
+            common["fc41d_firmware"] = os.path.join(self.firmware_dir, module)
         path = os.path.join(self.firmware_dir, name)
         if info["profile"] in PAIRED_TYPES:
             cls = next(c for c, _ in PAIRED_TYPES[info["profile"]] if c.__name__ == info["session"])
@@ -192,6 +197,9 @@ def describe(name: str, size: int, info: dict) -> dict:
                 break
     elif profile == "aux":
         d["role"] = "bms"
+    elif profile == "fc41d":
+        # a package for another chip is listed, but can not be picked
+        d.update(role="fc41d" if info.get("supported") else "device", model="Wi-Fi module")
     elif profile == "mppt":
         d.update(role="mppt", model="MPPT board")
     return d

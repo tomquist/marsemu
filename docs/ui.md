@@ -42,6 +42,10 @@ with a BMS image of their own take it too, and the Venus D and the Jupiter
 the MPPT board's image if it is in the folder (the device then runs at
 about real time instead of 1.5×).
 
+With an FC41D package (`.rbl`) in the folder, the start screen also offers to
+run the Wi‑Fi module's own firmware instead of the model
+([what that means](interfaces.md#the-wi-fi-modules-own-firmware)).
+
 | Device | Images | What the view shows |
 |---|---|---|
 | **B2500** | one (`b2500-v1`, `-v2`, `-v3`) | the one MCU, the SH367309 front end and 14 cells, both PV inputs and outputs, the microinverter, extension packs on UART5 |
