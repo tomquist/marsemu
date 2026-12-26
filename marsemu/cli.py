@@ -249,7 +249,7 @@ class BleBridge:
             mod.post(mod.ble_connect)
             while True:
                 try:
-                    d = c.recv(512)
+                    d = c.recv(509)     # what fits into one write
                 except OSError:
                     d = b""
                 if not d:

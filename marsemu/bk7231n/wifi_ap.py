@@ -90,7 +90,7 @@ class AccessPoint:
         self.mac.deliver(self._header(subtype << 4, 0, to, self.bssid, self.bssid) + body, rssi=self.rssi)
 
     def _info(self, probe: bool) -> bytes:
-        ssid = self.ssid.encode()
+        ssid = self.ssid.encode("utf-8", "surrogateescape")
         cap = 0x0401 | (0x10 if self.password else 0)
         out = struct.pack("<QHH", self.mac.tsf(), BEACON_TU, cap) + bytes([0, len(ssid)]) + ssid + RATES
         out += bytes([3, 1, self.channel])
@@ -175,7 +175,7 @@ class AccessPoint:
     def _management(self, sub: int, sender: bytes, body: bytes) -> None:
         if sub == 4:
             ssid = elements(body).get(0, b"")
-            if ssid in (b"", self.ssid.encode()):
+            if ssid in (b"", self.ssid.encode("utf-8", "surrogateescape")):
                 self._mgmt(5, sender, self._info(True))
         elif sub == 11:
             alg, seq, _ = struct.unpack_from("<HHH", body)
@@ -184,7 +184,7 @@ class AccessPoint:
                 self.lost()
         elif sub in (0, 2):
             ies = elements(body[4 if sub == 0 else 10:])
-            ok = ies.get(0) == self.ssid.encode() and bool(self.password) == (0x30 in ies)
+            ok = ies.get(0) == self.ssid.encode("utf-8", "surrogateescape") and bool(self.password) == (0x30 in ies)
             self._mgmt(1 if sub == 0 else 3, sender,
                        struct.pack("<HHH", 0x0401 | (0x10 if self.password else 0), 0 if ok else 1, 0xC001)
                        + RATES + EXT_RATES)
@@ -276,7 +276,8 @@ class AccessPoint:
             return
         if self._step == 1:
             if self._pmk is None:
-                self._pmk = hashlib.pbkdf2_hmac("sha1", self.password.encode(), self.ssid.encode(), 4096, 32)
+                self._pmk = hashlib.pbkdf2_hmac("sha1", self.password.encode("utf-8", "surrogateescape"),
+                                                self.ssid.encode("utf-8", "surrogateescape"), 4096, 32)
             snonce = p[17:49]
             pair = min(self.bssid, self.sta) + max(self.bssid, self.sta)
             nonces = min(self._anonce, snonce) + max(self._anonce, snonce)

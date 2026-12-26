@@ -6,6 +6,7 @@ import pytest
 from test_bk7231n import arm, make_rbl
 
 from marsemu.bk7231n.chip import APP_BASE, DOWNLOAD_PARTITION, Bk7231n, factory_data
+from marsemu.bk7231n.lan import ACK, FIN, RST, TcpConnection
 from marsemu.bk7231n.services import HttpServer, MqttServer, Stream, server_certificate
 from marsemu.cli import image_info
 from marsemu.fc41d.firmware import UnsupportedModuleFirmware, image_version, load_image, with_checksum
@@ -107,6 +108,86 @@ def test_an_interrupt_is_taken_in_a_short_unmasked_window(native, monkeypatch):
     entries = c.m.fiq_entries
     c.m.run(cycles=2500)        # two turns
     assert c.m.fiq_entries > entries
+
+
+def test_a_write_to_the_flash_leaves_no_trace():
+    c = Bk7231n()
+    # r0 = 0; store r1-r4 there at once, then one more word, loop
+    c.load_app(arm(0xE3A00000, 0xE880001E, 0xE5801020, 0xEAFFFFFB))
+    before = c.m.code.raw
+    c.m.reset()
+    c.m.run(cycles=200)
+    assert c.m.code.raw == before
+
+
+def test_another_application_does_not_inherit_the_idle_loop():
+    c = Bk7231n()
+    c.load_app(arm(0xE2855001, 0xEAFFFFFD))
+    c.m.set_idle_loop(APP_BASE)
+    c.load_app(arm(0xE2855001, 0xEAFFFFFD))     # none in this one
+    c.m.reset()
+    c.m.run(cycles=60_000)
+    assert c.m.reg("R5") > 10_000
+
+
+def test_a_damaged_package_can_be_downloaded_again():
+    c = Bk7231n()
+    at, _ = DOWNLOAD_PARTITION
+    package = make_rbl(image())
+    c.m.flash[at:at + len(package) // 2] = package[:len(package) // 2]
+    c.power_on()
+    assert c.updated is None
+    c.m.flash[at:at + len(package)] = package
+    c.power_on()
+    assert c.updated == image()
+
+
+class FakeLan:
+    def __init__(self):
+        self.connections, self.sent, self.timers = {}, [], []
+
+    def send_tcp(self, local, port, seq, ack, flags, data, opts):
+        self.sent.append((seq, flags, bytes(data)))
+
+    def after_ms(self, ms, fn):
+        self.timers.append(fn)
+        return type("Timer", (), {"cancel": lambda self: None})()
+
+
+def opened(window=1000):
+    lan = FakeLan()
+    c = TcpConnection(lan, "example.com", (b"\1\2\3\4", 80), 5000)
+    lan.connections[c.local, c.port] = c
+    c.accept()
+    c.receive(1, 0x1001, ACK, window, b"", None)
+    c.rcv_nxt = 1
+    lan.sent.clear()
+    return lan, c
+
+
+def test_tcp_waits_for_a_closed_window():
+    lan, c = opened(window=0)
+    c.send(b"x")
+    for _ in range(30):
+        lan.timers.pop()()
+        c.receive(1, 0x1001, ACK, 0, b"", None)     # still no room
+    assert c.state == "open"
+    c.receive(1, 0x1001, ACK, 1000, b"", None)
+    c.receive(1, 0x1002, ACK, 1000, b"", None)
+    assert not c.out
+    c.send(b"y")
+    while c.state == "open":                        # nobody there any more
+        lan.timers.pop()()
+    assert lan.sent[-1][1] & RST and not lan.connections
+
+
+def test_tcp_forgets_a_connection_it_closed_first():
+    lan, c = opened()
+    c.close()
+    c.receive(1, 0x1002, ACK, 1000, b"", None)
+    assert lan.connections
+    c.receive(1, 0x1002, ACK | FIN, 1000, b"", None)
+    assert not lan.connections
 
 
 def test_the_retention_register_tells_a_watchdog_reset():

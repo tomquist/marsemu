@@ -116,6 +116,7 @@ class TcpConnection:
             return
         self._idle_tries += 1
         if self._idle_tries > 8:
+            self._segment(RST | ACK, self.snd_nxt)
             self._drop()
         elif self.state == "syn-received":
             self._segment(SYN | ACK, self.snd_una)
@@ -159,6 +160,7 @@ class TcpConnection:
             return
         if flags & ACK:
             self.window = window
+            self._idle_tries = 0                # it is there, even if it cannot take more
             n = ack - self.snd_una & 0xFFFFFFFF
             if self.state == "syn-received" and n == 1:
                 self.snd_una += 1
@@ -166,7 +168,6 @@ class TcpConnection:
                 self.state = "open"
                 self.on_open()
             if 0 < n <= self.snd_nxt - self.snd_una:
-                self._idle_tries = 0
                 fin_acked = self.fin_sent and n == self.snd_nxt - self.snd_una
                 del self.out[:n]
                 self.snd_una += n
@@ -190,6 +191,9 @@ class TcpConnection:
                     self.close()
             else:
                 self._segment(ACK, self.snd_nxt)
+        if self.peer_closed and self.fin_sent and self.snd_una == self.snd_nxt:
+            self._drop(notify=False)
+            return
         self._push()
 
 

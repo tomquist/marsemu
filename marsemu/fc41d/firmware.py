@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from ..bk7231n import rbl
-from ..bk7231n.chip import RF_PARTITION, Bk7231n, factory_data
+from ..bk7231n.chip import DOWNLOAD_PARTITION, RF_PARTITION, Bk7231n, factory_data
 from ..bk7231n.lan import Lan, TcpConnection
 from ..bk7231n.services import SERVER_KEY, HttpServer, MqttServer, Stream, server_certificate
 from ..bk7231n.wifi_ap import AccessPoint
@@ -84,6 +84,7 @@ class Fc41dFirmware(Fc41d):
         self.image, self.image_id = image, hashlib.sha256(image).hexdigest()
         #: what the module's flash was last set up with (see :meth:`_provision`)
         self._setup: List = []
+        self._has_network = False
         self.chip = chip = Bk7231n()
         self.ap = AccessPoint(self.cfg.ssid, self.cfg.password, bssid=self.cfg.bssid, rssi=self.cfg.rssi)
         self.ap.attach(chip.wifi)
@@ -118,15 +119,27 @@ class Fc41dFirmware(Fc41d):
         flash = self.chip.m.flash
         path, info = self._path("fc41d-flash.bin"), self._path("fc41d-firmware.json")
         if path and os.path.exists(path) and os.path.exists(info):
-            data = open(path, "rb").read()[:len(flash)]
-            flash[:len(data)] = data
-            st = json.load(open(info))
-            self._setup = st.get("setup", [])
-            # an update the module made stays, until another firmware is given
-            app = self._path("fc41d-app.bin")
-            if st.get("image") == self.image_id and st.get("updated") and os.path.exists(app):
-                self.chip.updated = open(app, "rb").read()
-            self.chip.package = bytes.fromhex(st.get("package", ""))
+            data, app = open(path, "rb").read(), self._path("fc41d-app.bin")
+            try:
+                st = json.load(open(info))
+                setup, package = st["setup"], bytes.fromhex(st["package"])
+                if len(data) != len(flash):
+                    raise ValueError(f"{path} has {len(data)} bytes")
+            except (ValueError, KeyError, TypeError) as e:
+                log.warning("the module's saved state is damaged, it starts as a new one: %s", e)
+            else:
+                flash[:] = data
+                self._has_network = bool(setup and setup[0])
+                if st.get("image") == self.image_id:
+                    # an update the module made stays, until another firmware is given
+                    self._setup, self.chip.package = setup, package
+                    if st.get("updated") and os.path.exists(app):
+                        self.chip.updated = open(app, "rb").read()
+                else:
+                    # another firmware may store the network differently, and an
+                    # update meant for the previous one is not installed over it
+                    at, size = DOWNLOAD_PARTITION
+                    flash[at:at + size] = b"\xff" * size
         data = factory_data(self.cfg.wifi_mac, self.cfg.ble_mac)
         flash[RF_PARTITION:RF_PARTITION + len(data)] = data
 
@@ -135,14 +148,17 @@ class Fc41dFirmware(Fc41d):
         if path is None:
             return
         os.makedirs(self.state_dir, exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(self.chip.m.flash.raw)
+
+        def write(name: str, data: bytes) -> None:
+            with open(self._path(name + ".new"), "wb") as f:
+                f.write(data)
+            os.replace(self._path(name + ".new"), self._path(name))
+        write("fc41d-flash.bin", self.chip.m.flash.raw)
         if self.chip.updated:
-            with open(self._path("fc41d-app.bin"), "wb") as f:
-                f.write(self.chip.updated)
-        with open(self._path("fc41d-firmware.json"), "w") as f:
-            json.dump({"image": self.image_id, "updated": bool(self.chip.updated), "package": self.chip.package.hex(),
-                       "setup": self._setup}, f)
+            write("fc41d-app.bin", self.chip.updated)
+        write("fc41d-firmware.json", json.dumps(
+            {"image": self.image_id, "updated": bool(self.chip.updated), "package": self.chip.package.hex(),
+             "setup": self._setup}).encode())
 
     def _provision(self) -> None:
         """Do to a module fresh from the factory what the device's app and the
@@ -154,38 +170,52 @@ class Fc41dFirmware(Fc41d):
         if self._setup == [want, [list(x) for x in claims]]:
             return
         chip = self.chip
+        if want is None and (self._has_network or self._setup and self._setup[0]):
+            log.info("module back to its state from the factory, without a network")
+            flash, data = chip.m.flash, factory_data(c.wifi_mac, c.ble_mac)
+            flash[:] = b"\xff" * len(flash)
+            flash[RF_PARTITION:RF_PARTITION + len(data)] = data
+        self._setup, self._has_network = [], False
+        failed = []
         out = bytearray()
         forward, chip.uart1.on_tx = chip.uart1.on_tx, out.extend
 
-        def ask(data: bytes, answer: bytes, seconds: float = 5.0) -> None:
+        def ask(what: str, data: bytes, answer: bytes, seconds: float = 5.0) -> None:
             out.clear()
             if data:
                 chip.uart1.inject(data)
             chip.m.run(seconds=seconds, until=lambda: answer in out or b"ERROR" in out)
             if answer not in out:
-                log.warning("setting up the module: %r answered %r", data[:30].split(b",")[0], bytes(out[-80:]))
+                failed.append(data)
+                log.warning("setting up the module: no %s to %s", answer.decode(), what)
         try:
             chip.power_on()
-            ask(b"", b"ready")
+            ask("power", b"", b"ready")
             chip.m.run(seconds=0.5)
-            if want:
-                ask(f"AT+QSTAAPINFODEF={c.ssid},{c.password}\r\n".encode(), b"OK")
             for kind, claim in claims:
                 pem = SERVER_KEY if kind == "User Key" else server_certificate("marsemu module")
                 data = with_checksum(pem.encode(), int(claim, 16))
-                ask(b'AT+QSSLCERT="%s",0\r\n' % kind.encode(), b"OK")
-                ask(b'AT+QSSLCERT="%s",2,%d\r\n' % (kind.encode(), len(data)), b"CONNECT")
-                ask(data, b"OK")
+                ask(kind, b'AT+QSSLCERT="%s",0\r\n' % kind.encode(), b"OK")
+                ask(kind, b'AT+QSSLCERT="%s",2,%d\r\n' % (kind.encode(), len(data)), b"CONNECT")
+                ask(kind, data, b"OK")
+            if want:                            # last: the module starts to look for it at once
+                line = f"AT+QSTAAPINFODEF={c.ssid}" + (f",{c.password}" if c.password else "")
+                ask("the Wi-Fi network", line.encode("utf-8", "surrogateescape") + b"\r\n", b"OK")
             chip.m.run(seconds=1.0)             # let it finish writing
         finally:
             chip.uart1.on_tx = forward
-        self._setup = [want, [list(x) for x in claims]]
-        log.info("module set up for the network %r", c.ssid if want else None)
+        if not failed:                          # (else it is tried again at the next start)
+            self._setup = [want, [list(x) for x in claims]]
+            log.info("module set up for the network %r", c.ssid if want else None)
 
     # ------------------------------------------------------------- co-simulation
     def reset_state(self) -> None:
         super().reset_state()
         self.ble_settled = False
+        #: network the MCU is setting, and whether to keep it: valid once the module says OK
+        self._new_network: Optional[Tuple[str, str, bool]] = None
+        #: certificate whose text the module is repeating: not for the log
+        self._secret: Optional[str] = None
         self._line = bytearray()
         self._chunk = bytearray()
         self._chunk_t = 0
@@ -237,6 +267,8 @@ class Fc41dFirmware(Fc41d):
         log.debug("module reset (%s)", self.chip.m.last_reset)
         if self.chip.updated:
             self.cfg.version = image_version(self.chip.updated) or self.cfg.version
+        self.chip.ble.central.link_lost()
+        self.ap.configure(self.cfg.ssid, self.cfg.password)
         for b in list(self.brokers.values()):
             b._closed()
         for s in self.sockets.values():
@@ -303,12 +335,19 @@ class Fc41dFirmware(Fc41d):
 
     # --------------------------------------------------- following the conversation
     def command(self, line: str) -> None:
+        network = re.match(r"\s*AT\+QSTAAPINFO(DEF)?=(?!\?)([^,\r\n]*),?([^\r\n]*)", line, re.I)
         line = line.strip()
         if not line:
             return
         atlog.debug(">> %s", line)
         self.emit("at", line)
         self.last_cmd_t = self.m.clock.seconds
+        if network:
+            # taken literally, as the module does: blanks, quotes, any encoding
+            ssid, password = (x.encode("latin1").decode("utf-8", "surrogateescape") for x in network.group(2, 3))
+            self._new_network = ssid, password, bool(network.group(1))
+            self.ap.configure(ssid, password)
+            return
         m = re.match(r"AT\+([A-Z0-9_]+)=(?!\?)(.*)$", line, re.I | re.S)
         fn = getattr(self, "see_" + m.group(1).upper(), None) if m else None
         if fn is not None:
@@ -323,16 +362,16 @@ class Fc41dFirmware(Fc41d):
 
     inline_QBLEGATTSNTFY = inline_QISEND = inline_QMTPUB = inline_QSSLSEND = _nothing
 
-    def see_QSTAAPINFO(self, a):
-        ssid, password = a[0], a[1] if len(a) > 1 else ""
+    def _network_set(self, ok: bool) -> None:
+        (ssid, password, keep), self._new_network = self._new_network, None
+        if not ok:
+            self.ap.configure(self.cfg.ssid, self.cfg.password)
+            return
         self.cfg.ssid, self.cfg.password = ssid, password
-        self.ap.configure(ssid, password)
+        if keep:
+            self._setup = [[ssid, password]] + (self._setup[1:] or [[]])
         log.info("firmware configured Wi-Fi: ssid=%r", ssid)
         self.emit("wifi_config", ssid, password)
-
-    def see_QSTAAPINFODEF(self, a):
-        self.see_QSTAAPINFO(a)
-        self._setup = [[self.cfg.ssid, self.cfg.password]] + (self._setup[1:] or [[]])
 
     def see_QBLENAME(self, a):
         self.ble_name = unq(",".join(a))
@@ -355,6 +394,8 @@ class Fc41dFirmware(Fc41d):
         kind, op = unq(a[0]), int(a[1])
         if op == 0:
             self.certs.pop(kind, None)
+        elif op == 1:
+            self._secret = kind                 # reads it back
         elif op == 2:
             self._upload = (kind, int(a[2]))
 
@@ -399,6 +440,12 @@ class Fc41dFirmware(Fc41d):
         self._line.clear()
         if not text:
             return
+        if self._secret is not None:
+            if text not in ("OK", "ERROR"):
+                return
+            self._secret = None
+        if self._new_network and text in ("OK", "ERROR"):
+            self._network_set(text == "OK")
         atlog.debug("<< %s", text)
         self.line(text)
         self.emit("at_rx", text)
@@ -407,6 +454,7 @@ class Fc41dFirmware(Fc41d):
         elif self._upload and text in ("CONNECT", "ERROR"):
             (kind, n), self._upload = self._upload, None
             if text == "CONNECT":
+                self._secret = kind             # the module repeats what it gets
                 self.raw_wait = (n, lambda data: self._uploaded(kind, data))
         elif text == "ERROR":
             self.raw_wait = None
@@ -483,7 +531,11 @@ class Fc41dFirmware(Fc41d):
             if not server.current:
                 return
             s.open = rc == 0
-            conn.accept() if s.open else conn.refuse()
+            if s.open:
+                conn.accept()
+            else:
+                del self.brokers[s.idx]
+                conn.refuse()
         self.net.mqtt_open(s, opened)
 
     def mqtt_published(self, s: MqttSession, topic: str, payload: bytes, qos: int, retain: int) -> None:
@@ -596,19 +648,27 @@ class Fc41dFirmware(Fc41d):
         self.ble_connected = True
         self.emit("ble_state", "connected")
         self.ble_settled = False
-        self.later(BLE_SETTLE_S * 1000.0, self._ble_release, "ble-settle")
+        self._ble_link = link = object()
+        self.later(BLE_SETTLE_S * 1000.0, lambda: self._ble_link is link and self._ble_release(), "ble-settle")
 
     def _ble_release(self) -> None:
         self.ble_settled = True
         super()._ble_release()
 
     def ble_disconnect(self) -> None:
-        self.chip.ble.central.disconnect()
+        central = self.chip.ble.central
+        self.ble_settled, self._ble_link, self._ble_held = False, None, []
+        central.disconnect()
+        if not central.connected:               # it never was
+            self._ble_lost()
 
-    def _ble_lost(self, *reason) -> None:
+    def _ble_lost(self) -> None:
+        self.ble_settled, self._ble_link = False, None
         if self.ble_connected:
-            self.ble_connected = self.ble_settled = False
-            self._ble_held = []
+            # (a client may be waiting for its turn already)
+            self.ble_connected = self.chip.ble.central.wanted
+            if not self.ble_connected:
+                self._ble_held = []
             self.emit("ble_state", "disconnected")
 
     def ble_write(self, data: bytes, uuid: str = "ff01") -> None:
@@ -620,4 +680,7 @@ class Fc41dFirmware(Fc41d):
             self._ble_deliver(data, uuid)
 
     def _ble_deliver(self, data: bytes, uuid: str) -> None:
-        self.chip.ble.central.write(uuid, bytes(data))
+        try:
+            self.chip.ble.central.write(uuid, bytes(data))
+        except (KeyError, ValueError) as e:     # nor could a phone
+            log.warning("BLE write dropped: %s", e)

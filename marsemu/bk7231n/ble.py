@@ -581,7 +581,17 @@ class Central:
 
     def connect(self) -> None:
         """Connect to the advertiser at its next connectable advertising event."""
-        self._wanted = not self.connected
+        self._wanted = not self.connected or self._closing
+
+    @property
+    def wanted(self) -> bool:
+        """Waiting for a chance to connect."""
+        return self._wanted
+
+    def link_lost(self) -> None:
+        """The peripheral is gone (what the supervision timeout would find later)."""
+        if self.connected:
+            self._closed(0x08)
 
     def disconnect(self) -> None:
         self._wanted = False

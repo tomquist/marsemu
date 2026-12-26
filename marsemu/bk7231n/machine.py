@@ -149,7 +149,8 @@ class Arm9Machine:
         self.reset_hooks: List[Callable[[], None]] = []
         self.insns = 0
         self._slice_start = 0
-        self._undo: List[tuple] = []
+        self._undo: Optional[bytes] = None
+        self._idle_hook = None
         self._holes: List[int] = []
         self.entry = 0x10000
         self.clock.on_earlier = self._on_earlier
@@ -244,8 +245,15 @@ class Arm9Machine:
         self.uc.ctl_flush_tb()
         return h
 
-    def set_idle_loop(self, addr: int) -> None:
-        """Treat a whole pass of the loop at ``addr`` without an exception like a wait for interrupt."""
+    def set_idle_loop(self, addr: Optional[int]) -> None:
+        """Treat a whole pass of the loop at ``addr`` (instead of an earlier one)
+        without an exception like a wait for interrupt."""
+        if self._idle_hook is not None:
+            self.uc.hook_del(self._idle_hook)
+            self._idle_hook = None
+        self.uc.ctl_flush_tb()
+        if addr is None:
+            return
         mark = [-1]
 
         def hit(m):
@@ -253,7 +261,7 @@ class Arm9Machine:
                 m.sleep()
             else:
                 mark[0] = m.exc_count
-        self.add_code_hook(addr, hit)
+        self._idle_hook = self.add_code_hook(addr, hit)
 
     # ------------------------------------------------------------ exceptions
     def reset(self) -> None:
@@ -310,8 +318,8 @@ class Arm9Machine:
         # nothing or to the flash are lost.  Firmware in the field relies on it (an
         # FC41D build stops a timer through a null handle after every HTTP answer).
         if access == UC_MEM_WRITE_PROT:
-            # let the write happen, then take it back
-            self._undo.append((addr, bytes(self.code[addr:addr + size])))
+            # let the block with the write finish, then take back all it changed
+            self._undo = self.code.raw
             uc.mem_protect(0, self.flash_size, UC_PROT_ALL)
             self.attention()
             return True
@@ -328,9 +336,8 @@ class Arm9Machine:
         return False
 
     def _restore(self) -> None:
-        for addr, data in reversed(self._undo):
-            self.code[addr:addr + len(data)] = data
-        self._undo.clear()
+        ctypes.memmove(self.code, self._undo, self.flash_size)
+        self._undo = None
         self.uc.mem_protect(0, self.flash_size, UC_PROT_READ | UC_PROT_EXEC)
 
     def _skip(self, end: Optional[int]) -> None:

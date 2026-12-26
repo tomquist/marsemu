@@ -335,8 +335,10 @@ there. What to know:
 * The module's answers, timing and quirks are the firmware's. `--at` prints both
   sides; `-vv` adds the module's log (its second UART).
 * On `AT+QWLANOTA` the module downloads the package, restarts and runs the new
-  firmware, if the URL is answered (`--http-rule 'module.rbl=200:@NEW.rbl'`). With `--state-dir` it stays
-  updated until you give another package.
+  firmware, if the URL is answered (`--http-rule 'module.rbl=@NEW.rbl'` with `run`). With `--state-dir` it stays
+  updated until you give another package. A firmware that checks signatures
+  (202506241541 and later) takes only a signed package, such as the HMI-5's
+  202512040649, and answers `ERROR` to others.
 * The first start of a module takes a few seconds longer: marsemu stores the
   Wi-Fi network with the module's own commands, as the app would have.
 * The module adds about 0.4 s of computing per virtual second while it joins

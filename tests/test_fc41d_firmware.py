@@ -158,6 +158,60 @@ def test_bluetooth(package):
     t.wait(lambda: t.f.ble_adv)
 
 
+def test_bluetooth_clients_come_and_go(package):
+    t = Mcu(package).wait(b"ready").run(0.5)
+    t.f.ble_connect()                           # too early, and off again
+    t.f.ble_disconnect()
+    assert not t.f.ble_connected
+    for line in BLE_SERVICE:
+        t.ask(line)
+    t.wait(lambda: t.f.ble_adv)
+    for text in (b"first", b"second"):          # the next one comes at once
+        t.rx.clear()
+        t.f.ble_connect()
+        t.f.ble_write(text)
+        t.wait(text)
+        t.f.ble_disconnect()
+    t.f.ble_connect()
+    t.f.ble_write(b"third")
+    t.wait(b"third")
+    t.f.ble_write(bytes(600))                   # no phone could: only a warning
+    t.f.ble_write(b"x", "abcd")
+    t.events.clear()
+    t.f.on_tx(b"AT+QRST\r\n")
+    t.wait(lambda: ("ble_state", "disconnected") in t.events, 2)
+    assert not t.f.chip.ble.central.connected
+
+
+def test_networks_and_secrets(package, tmp_path):
+    lines = []
+    t = Mcu(package, state_dir=str(tmp_path), password="")      # an open one
+    t.f.on("at_rx", lines.append)
+    t.online()
+    t.upload(b"User Key", SERVER_KEY.encode())
+    t.ask(b"AT+QSSLCERT?")
+    assert not any(part in "\n".join(lines) for part in SERVER_KEY.split("\n")[1:3])
+    t.ask(b"AT+QSTAAPINFO=never,a,b,c,", b"ERROR")
+    assert t.f.cfg.ssid == t.f.ap.ssid == "EmuNet"
+    name = "Büro \u2603"
+    t.ask(f"AT+QSTAAPINFODEF={name},päss wörd".encode())
+    assert (t.f.cfg.ssid, t.f.cfg.password) == (name, "päss wörd")
+    t.wait(lambda: not t.f.got_ip, 10).wait(lambda: t.f.got_ip, 30)
+    t.f.save()
+    t = Mcu(package, state_dir=str(tmp_path), wifi_provisioned=False).run(8)
+    assert not t.f.wifi_up
+
+
+def test_another_package_takes_over_the_state(package, tmp_path):
+    others = [open(p, "rb").read() for _, p in packages()]
+    t = Mcu(others[others.index(package) - 1], state_dir=str(tmp_path)).online()
+    t.f.save()
+    t = Mcu(package, state_dir=str(tmp_path)).online()
+    t.f.save()
+    (tmp_path / "fc41d-firmware.json").write_text("")
+    Mcu(package, state_dir=str(tmp_path)).online()
+
+
 def test_reconnects_restarts_and_remembers(package, tmp_path):
     t = Mcu(package, state_dir=str(tmp_path)).online()
     t.upload(b"CA", b"kept across power cycles")

@@ -21,7 +21,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install .[test,ble]
+      # (-e: the tests run in the checkout, where the C extensions are then built)
+      - run: pip install -e .[test,ble]
       - run: python -m pytest -q
 
   docker:

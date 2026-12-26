@@ -107,6 +107,10 @@ def server_certificate(host: str) -> str:
 def _server_context(host: str) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    # Key exchange with the server's fixed key first: an ephemeral one is random,
+    # and the module's computing time, and so the whole run, would depend on it.
+    ctx.options |= ssl.OP_CIPHER_SERVER_PREFERENCE
+    ctx.set_ciphers("AES128-GCM-SHA256:AES128-SHA256:AES128-SHA:ECDHE+AESGCM")
     fd, path = tempfile.mkstemp(suffix=".pem")
     try:
         with os.fdopen(fd, "w") as f:

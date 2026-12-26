@@ -63,12 +63,12 @@ class Bk7231n:
         head = bytes(self.m.flash[at:at + rbl.HEADER.size])
         if not rbl.is_rbl(head) or head == self.package:
             return
-        self.package = head
         try:
             pack = rbl.unpack(bytes(self.m.flash[at:at + size]))
         except rbl.RblError as e:
             log.warning("the module's update is not installed: %s", e)
             return
+        self.package = head
         log.info("the module's bootloader installs %s", pack.version)
         self.updated = pack.image
         self.load_app(pack.image)
@@ -78,8 +78,7 @@ class Bk7231n:
         idle = find_idle_loop(image)
         if idle is None:
             log.warning("FreeRTOS's idle loop was not found: the module runs slower")
-        else:
-            self.m.set_idle_loop(idle)
+        self.m.set_idle_loop(idle)
 
 
 def factory_data(wifi_mac: str, ble_mac: str) -> bytes:
