@@ -339,9 +339,10 @@ there. What to know:
   updated until you give another package.
 * The first start of a module takes a few seconds longer: marsemu stores the
   Wi-Fi network with the module's own commands, as the app would have.
-* The module takes about a second of computing per 1.5 virtual seconds while it
-  joins Wi-Fi (its firmware derives the WPA2 key in software) and a twentieth
-  to a tenth of that when idle; the MCU's share comes on top.
+* The module adds about 0.4 s of computing per virtual second while it joins
+  Wi-Fi (its firmware derives the WPA2 key in software) or opens a TLS connection,
+  and less than 0.1 s otherwise, to what the MCU takes. That is with marsemu's C helper, which is
+  built at install time if there is a C compiler; without it, about twice as much.
 * A package for another chip is refused, such as the SMR-0's: that meter runs on
   a BK7258 and has no separate MCU.
 

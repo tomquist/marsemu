@@ -14,15 +14,20 @@ import logging
 import struct
 from typing import Callable, List, Optional
 
-from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_MEM_FETCH_PROT, UC_MEM_FETCH_UNMAPPED, UC_MEM_WRITE_PROT, UC_MODE_ARM,
-                     UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc,
-                     UcError)
+from unicorn import (UC_ARCH_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_INVALID,
+                     UC_MEM_FETCH_PROT, UC_MEM_FETCH_UNMAPPED, UC_MEM_WRITE_PROT, UC_MODE_ARM, UC_PROT_ALL,
+                     UC_PROT_EXEC, UC_PROT_READ, Uc, UcError)
 from unicorn import arm_const as A
 from unicorn.unicorn_py3.unicorn import uclib as _uclib
 
 from ..core.bus import Bus
 from ..core.clock import Clock
 from ..core.ucount import Counter
+
+try:
+    from ._blocks import ON_BLOCK
+except ImportError:                             # no C compiler at install time
+    ON_BLOCK = None
 
 log = logging.getLogger("fc41d.cpu")
 
@@ -33,10 +38,72 @@ EXCP_UDEF, EXCP_SWI = 1, 2
 PC, CPSR = A.UC_ARM_REG_PC, A.UC_ARM_REG_CPSR
 
 
-class Arm9Machine:
-    #: instructions between two looks at the CPSR while an interrupt is pending but masked
-    MASKED_SLICE = 40
+class _Budget(ctypes.Structure):
+    _fields_ = [("done", ctypes.c_uint64), ("limit", ctypes.c_uint64), ("stop", ctypes.c_void_p),
+                ("reg_read", ctypes.c_void_p), ("cpsr", ctypes.c_int32), ("masked", ctypes.c_uint32)]
 
+
+class BlockCounter:
+    """What ran and when to stop, kept by a C callback for every basic block.
+    Stops fall between blocks; a word of Thumb code counts like one ARM instruction."""
+
+    def __init__(self, uc):
+        self.budget = b = _Budget(0, 0, ctypes.cast(_uclib.uc_emu_stop, ctypes.c_void_p).value,
+                                  ctypes.cast(_uclib.uc_reg_read, ctypes.c_void_p).value, CPSR, 0)
+        handle = ctypes.c_size_t()
+        err = _uclib.uc_hook_add(uc._uch, ctypes.byref(handle), UC_HOOK_BLOCK, ctypes.c_void_p(ON_BLOCK),
+                                 ctypes.byref(b), ctypes.c_uint64(1), ctypes.c_uint64(0))
+        if err:
+            raise UcError(err)
+        self.uc = uc
+
+    def start(self, pc: int, n: int, masked: int) -> None:
+        """Run ``n`` instructions, or until one of the CPSR bits ``masked`` is clear."""
+        self.budget.done, self.budget.limit, self.budget.masked = 0, n, masked
+        self.uc.emu_start(pc, 0xFFFFFFF0)
+
+    def value(self) -> int:
+        return self.budget.done
+
+    def limit(self, n: int) -> None:
+        if n < self.budget.limit:
+            self.budget.limit = n
+
+
+class InstructionCounter:
+    """The same with Unicorn's own count, which stops at every instruction and takes twice the time."""
+    #: instructions between two looks at the CPSR while an interrupt is pending but masked
+    MASKED_SLICE = 8
+
+    def __init__(self, uc):
+        self.counter = Counter(uc)
+        if not self.counter.ok:
+            raise RuntimeError("the FC41D emulation needs unicorn's instruction counter, which was not found "
+                               "in this unicorn build (supported: 2.0.1 to 2.1.x)")
+        # the requested count sits right after the executed count or right before it
+        at = ctypes.addressof(self.counter._v)
+        uc.mem_map(0, 0x1000)
+        uc.mem_write(0, struct.pack("<I", 0xEAFFFFFE))   # b .
+        uc.emu_start(0, 4, count=7919)
+        found = [v for v in (ctypes.c_uint64.from_address(at + d) for d in (-8, 8)) if v.value == 7919]
+        uc.mem_unmap(0, 0x1000)
+        if not found:
+            raise RuntimeError("unicorn's instruction limit was not found")
+        self._limit = found[-1]
+        self.uc = uc
+
+    def start(self, pc: int, n: int, masked: int) -> None:
+        self.uc.emu_start(pc, 0xFFFFFFF0, count=max(2, min(n, self.MASKED_SLICE) if masked else n))
+
+    def value(self) -> int:
+        return self.counter.value() or 0
+
+    def limit(self, n: int) -> None:
+        if n < self._limit.value:
+            self._limit.value = n
+
+
+class Arm9Machine:
     def __init__(self, *, hz: int, flash_size: int, ram: List[tuple], windows: List[tuple], cpi: float = 2,
                  slice_cycles: int = 60_000):
         self.uc = uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
@@ -47,12 +114,7 @@ class Arm9Machine:
         self.clock = Clock(hz)
         self.cpi = cpi
         self.slice_cycles = slice_cycles
-        self.counter = Counter(uc)
-        if not self.counter.ok:
-            raise RuntimeError("the FC41D emulation needs unicorn's instruction counter, which was not found "
-                               "in this unicorn build (supported: 2.0.1 to 2.1.x)")
-        # the requested count sits right after the executed count or right before it
-        self._limit = self._find_limit()
+        self.counter = BlockCounter(uc) if ON_BLOCK else InstructionCounter(uc)
 
         self.flash_size = flash_size
         self.flash = ctypes.create_string_buffer(b"\xff" * flash_size, flash_size)
@@ -95,22 +157,6 @@ class Arm9Machine:
         uc.hook_add(UC_HOOK_INTR, self._on_intr)
         uc.hook_add(UC_HOOK_MEM_INVALID, self._on_invalid)
 
-    def _find_limit(self):
-        base = self.uc._uch.value
-        off = ctypes.addressof(self.counter._v) - base
-        self.uc.mem_map(0, 0x1000)
-        self.uc.mem_write(0, struct.pack("<I", 0xEAFFFFFE))   # b .
-        self.uc.emu_start(0, 4, count=7919)
-        found = None
-        for delta in (-8, 8):
-            v = ctypes.c_uint64.from_address(base + off + delta)
-            if v.value == 7919:
-                found = v
-        self.uc.mem_unmap(0, 0x1000)
-        if found is None:
-            raise RuntimeError("unicorn's instruction limit was not found")
-        return found
-
     # ------------------------------------------------------------- registers
     def rr(self, regid: int) -> int:
         _uclib.uc_reg_read(self._uch, regid, self._u32p)
@@ -151,7 +197,7 @@ class Arm9Machine:
     def now(self) -> int:
         """Cycles, including the part of the running slice already executed."""
         if self.running:
-            return self.clock.cycles + int((self.counter.value() or 0) * self.cpi)
+            return self.clock.cycles + int(self.counter.value() * self.cpi)
         return self.clock.cycles
 
     @property
@@ -162,15 +208,13 @@ class Arm9Machine:
         """Something needs the run loop (an interrupt line rose, an event is due
         earlier): end the slice at the next instruction boundary."""
         if self.running:
-            self._limit.value = 0
+            self.counter.limit(0)
         self.sleeping = False
 
     def _on_earlier(self, when: int) -> None:
         if self.running:
             left = max(1, int((when - self.now) / self.cpi))
-            n = (self.counter.value() or 0) + left
-            if n < self._limit.value:
-                self._limit.value = n
+            self.counter.limit(self.counter.value() + left)
 
     def stop(self, reason: str = "stopped") -> None:
         self.stop_reason = reason
@@ -185,14 +229,14 @@ class Arm9Machine:
         """The core waits for an interrupt (wait mode)."""
         self._idle_stop = True
         if self.running:
-            self._limit.value = 0
+            self.counter.limit(0)
 
     def poll(self) -> None:
         """The running code read "not ready yet" from a status that only a timed
         event changes: go straight to that event instead of polling until then."""
         self._poll_stop = True
         if self.running:
-            self._limit.value = 0
+            self.counter.limit(0)
 
     def add_code_hook(self, addr: int, fn: Callable[["Arm9Machine"], None], end: Optional[int] = None):
         addr &= ~1
@@ -323,7 +367,7 @@ class Arm9Machine:
             if end is not None and clock.cycles >= end:
                 self.stop_reason = "time"
                 break
-            taken = self._take_interrupts()
+            self._take_interrupts()
             nd = clock.next_deadline()
             if self.sleeping:
                 # (an interrupt that the CPSR masks still wakes the core)
@@ -344,8 +388,7 @@ class Arm9Machine:
             if end is not None:
                 budget = min(budget, end - clock.cycles)
             insns = max(1, int(budget / cpi))
-            if not taken and (self.irq_line or self.fiq_line):
-                insns = min(insns, self.MASKED_SLICE)
+            masked = (CPSR_F if self.fiq_line else 0) | (CPSR_I if self.irq_line else 0)
             pc = self.pc
             if self.rr(CPSR) & CPSR_T:
                 pc |= 1
@@ -353,7 +396,7 @@ class Arm9Machine:
             self._idle_stop = False
             self.running = True
             try:
-                uc.emu_start(pc, 0xFFFFFFF0, count=max(2, insns))
+                self.counter.start(pc, insns, masked)
             except UcError as e:
                 self.running = False
                 self.fault = self.fault or f"{e} at pc=0x{self.pc:08x}"
@@ -363,7 +406,7 @@ class Arm9Machine:
             finally:
                 self.running = False
                 clock.horizon = -1
-                done = max(1, self.counter.value() or 0)
+                done = max(1, self.counter.value())
                 self.insns += done
                 clock.cycles += int(done * cpi)
                 if self._undo:

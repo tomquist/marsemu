@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
-import os
+import random
 import struct
 from collections import deque
 from typing import Callable, Deque, List, Optional, Tuple
@@ -62,7 +62,9 @@ class AccessPoint:
         #: called with "associated", "ready" (keys agreed) or "gone"
         self.on_state: Callable[[str], None] = lambda state: None
         self.sta: Optional[bytes] = None
-        self.gtk = os.urandom(16)
+        # not secret, and the same in every run: so is what the module does then
+        self._rng = random.Random(ssid)
+        self.gtk = self._rng.randbytes(16)
         self._pmk: Optional[bytes] = None
         self.configure(ssid, password)
         self._seq = 0
@@ -221,7 +223,7 @@ class AccessPoint:
         self.sta = sta
         self.on_state("associated")
         if self.password:
-            self._anonce = os.urandom(32)
+            self._anonce = self._rng.randbytes(32)
             self.mac.m.clock.after_ms(5, lambda s=self._session: self._message(s, 1, 4), "eapol")
         else:
             self._up()

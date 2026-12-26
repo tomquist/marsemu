@@ -72,6 +72,43 @@ def test_the_bus_has_no_aborts():
     assert (c.m.reg("R2"), c.m.reg("R4")) == (struct.unpack("<I", before)[0], 0)
 
 
+@pytest.mark.parametrize("native", [True, False])
+def test_time_is_counted_with_and_without_the_c_helper(native, monkeypatch):
+    from marsemu.bk7231n import machine
+    if native and machine.ON_BLOCK is None:
+        pytest.skip("installed without a C compiler")
+    if not native:
+        monkeypatch.setattr(machine, "ON_BLOCK", None)
+    c = Bk7231n()
+    c.load_app(arm(0xE2855001, 0xE2866001, 0xEAFFFFFC))    # r5 += 1, r6 += 1, loop
+    c.m.reset()
+    seen = []
+    c.m.clock.after_ms(1, lambda: seen.append(c.m.reg("R5")))
+    c.m.run(seconds=0.002)
+    loops = c.m.clock.hz * 0.001 / c.m.cpi / 3
+    assert seen and abs(seen[0] - loops) < 3
+    assert abs(c.m.reg("R5") - 2 * loops) < 5 and abs(c.m.clock.seconds - 0.002) < 1e-6
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_an_interrupt_is_taken_in_a_short_unmasked_window(native, monkeypatch):
+    """Firmware unmasks for a few instructions and masks again before it sleeps."""
+    from marsemu.bk7231n import machine
+    if native and machine.ON_BLOCK is None:
+        pytest.skip("installed without a C compiler")
+    if not native:
+        monkeypatch.setattr(machine, "ON_BLOCK", None)
+    c = Bk7231n()
+    window = [0xE321F01F] + [0xE1A00000] * 10 + [0xE321F0DF] + [0xE1A00000] * 500 + [0xEAFFFDFE]
+    c.load_app(arm(*window))    # unmask, 10 nops, mask, 500 nops, loop
+    c.m.reset()
+    c.m.run(cycles=100)
+    c.m.fiq_line = True
+    entries = c.m.fiq_entries
+    c.m.run(cycles=2500)        # two turns
+    assert c.m.fiq_entries > entries
+
+
 def test_the_retention_register_tells_a_watchdog_reset():
     c = Bk7231n()
     reg = c.sctrl.base + c.sctrl.RETENTION

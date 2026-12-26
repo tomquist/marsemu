@@ -149,6 +149,9 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
 * **Two clocks.** Every virtual millisecond of the MCU, the module's CPU is run
   up to the same time. Bytes from the module reach the MCU one millisecond
   later, all by the same amount, so the gaps between them stay as sent.
+* **Time** is counted per basic block by a small C callback (`_blocks.c`,
+  optional like the C2000 accelerator; without it, by Unicorn's slower instruction
+  count): two cycles per 32-bit word of code.
 * **Connections** end in marsemu and go on through the same `Network` as the
   model's. The server certificate is made for the host the module asks for and
   signed with a key that is part of marsemu; the module's firmware does not
@@ -193,7 +196,7 @@ marsemu/
   periph/     n32g45x.py · stm32.py · hrtim.py   (peripheral models + SoC builders)
               ka495xx.py · sh36735.py · sh367309.py (battery front ends) · i2c_gpio.py (bit-banged I2C)
   fc41d/      module.py (AT engine) · firmware.py (the module's own firmware) · net.py · mqtt.py · cloud.py
-  bk7231n/    chip.py · machine.py · soc.py · wifi.py · ble.py · rbl.py · aes.py · wifi_ap.py · lan.py · services.py
+  bk7231n/    chip.py · machine.py (+ _blocks.c) · soc.py · wifi.py · ble.py · rbl.py · aes.py · wifi_ap.py · lan.py · services.py
   c28x/       isa.py · semantics.py · cpu.py · cla.py · machine.py · f2803x*.py · iqmath.py · _c28x.c (accelerator)
   analysis/   gdbstub.py · trace.py · idle.py · b2500.py
   plant/      cosim.py · canbus.py · remote.py   (multi-MCU co-simulation)

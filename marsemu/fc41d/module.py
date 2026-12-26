@@ -568,6 +568,9 @@ class Fc41d(UartDevice):
             return
         self.reannounced += 1
         log.info("firmware ignored the Wi-Fi connection; announcing it again (reconnect)")
+        self._reannounce()
+
+    def _reannounce(self) -> None:
         self.urc("+QSTASTAT:WLAN_CONNECTED")
         self.later(300, lambda: self.urc("+QSTASTAT:GOT_IP"), "dhcp")
         self.ip_t = self.m.clock.seconds
