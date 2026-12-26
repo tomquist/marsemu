@@ -182,6 +182,18 @@ def test_wifi_autojoin_waits_for_idle():
     assert f.wifi_up and b"+QSTASTAT:WLAN_CONNECTED" in u.rx
 
 
+def test_a_join_held_back_until_asked_has_its_address_at_once():
+    m, f, u = module(wifi_connect_ms=100, wifi_idle_ms=500)
+    f.power_on()
+    for _ in range(5):
+        f.on_tx(b"AT\r\n")
+        m.advance(0.2)
+    while not f.wifi_up:                        # a B2500 (V226.5) polls like this,
+        f.on_tx(b"AT+QSTAST\r\n")
+        m.advance(0.01)
+    assert f.got_ip                             # and opens MQTT at the first STATION_UP
+
+
 def test_spi_nor_flash():
     from marsemu.periph.n32g45x import SpiNorFlash
     m = Machine()

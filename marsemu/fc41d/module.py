@@ -227,6 +227,7 @@ class Fc41d(UartDevice):
         self.last_cmd_t = 0.0
         self.boot_t = self.m.clock.seconds
         self.wifi_asked = False
+        self.wifi_held = False
         self.net_activity_t = 0.0
         self.ip_t = 0.0
         self.reannounced = 0
@@ -550,9 +551,12 @@ class Fc41d(UartDevice):
         since_boot = (self.m.clock.seconds - self.boot_t) * 1000
         if (idle < self.cfg.wifi_idle_ms or self.raw_wait is not None) and since_boot < self.cfg.wifi_max_ms \
                 and not self.wifi_asked:
+            self.wifi_held = True
             self.later(100, self._wifi_autojoin, "wifi")
             return
-        self._wifi_connected()
+        # A real module has had its address for a while when the firmware asks
+        # after a join that was held back; some open MQTT within 10 ms.
+        self._wifi_connected(0 if self.wifi_held and self.wifi_asked else 300)
 
     def _net_used(self) -> None:
         self.net_activity_t = self.m.clock.seconds
@@ -573,13 +577,16 @@ class Fc41d(UartDevice):
         self.ip_t = self.m.clock.seconds
         self.later(self.cfg.wifi_reannounce_ms, self._reannounce_check, "wifi-re")
 
-    def _wifi_connected(self) -> None:
+    def _wifi_connected(self, dhcp_ms: int = 300) -> None:
         if self.wifi_up:
             return
         self.wifi_up = True
         self.urc("+QSTASTAT:WLAN_CONNECTED")
-        self.later(300, self._got_ip, "dhcp")
         self.emit("wifi", "connected")
+        if dhcp_ms:
+            self.later(dhcp_ms, self._got_ip, "dhcp")
+        else:
+            self._got_ip()
 
     def _got_ip(self) -> None:
         self.got_ip = True
