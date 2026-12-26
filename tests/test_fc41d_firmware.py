@@ -141,6 +141,16 @@ def test_http_and_udp(package):
         assert b"ping-from-outside" in t.rx and port
 
 
+def test_a_meter_answers_a_broadcast_poll(package):
+    net = Network()
+    net.udp_handler = lambda s, data, dest: net.udp_reply(s, b"answer to " + data, dest)
+    t = Mcu(package, net).online()
+    t.ask(b'AT+QIOPEN=1,"UDP SERVICE","192.168.1.255",12345,22222,1', b"+QIOPEN: 1,0")
+    for poll in (b"poll1", b"poll2"):
+        t.f.on_tx(b'AT+QISEND=1,5,"%s","192.168.1.255",12345\r\n' % poll)
+        t.wait(b"answer to " + poll)
+
+
 def test_bluetooth(package):
     t = Mcu(package).wait(b"ready").run(0.5)
     for line in BLE_SERVICE:

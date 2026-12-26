@@ -170,7 +170,7 @@ function chip(key, title) {
   V.mcuD = el("text", { class: "sub", x: c.x + 9, y: c.y + c.h - 9 }, g, "");
 }
 function drawOutside() {
-  V.fc = valText("fc41d", 9, 34, "sub");
+  V.fc = valText("fc41d", 9, COMP.fc41d.kind === "real" ? 41 : 34, "sub");   // below the badge
   V.house = valText("house", 9, 44); V.houses = valText("house", 9, 60, "sub");
   V.ct = valText("ct", 9, 37, "sub");
   V.broker = valText("broker", 9, 33, "sub"); V.phone = valText("phone", 9, 33, "sub");
@@ -487,7 +487,7 @@ function buildCt() {
   V.flash = valText("flash", 9, 34, "sub"); V.flash2 = valText("flash", 9, 46, "sub");
   for (const k of ["A", "B", "C"]) { V["cl" + k] = valText("clamp" + k, 9, 36); V["cl" + k + "2"] = valText("clamp" + k, 9, 50, "sub"); }
   for (let k = 1; k <= 3; k++) { V["bat" + k] = valText("bat" + k, 9, 38); V["bat" + k + "s"] = valText("bat" + k, 9, 56, "sub"); V["bat" + k + "t"] = valText("bat" + k, 9, 72, "sub"); }
-  V.fc = valText("fc41d", 9, 34, "sub");
+  V.fc = valText("fc41d", 9, COMP.fc41d.kind === "real" ? 41 : 34, "sub");   // below the badge
   V.broker = valText("broker", 9, 33, "sub"); V.phone = valText("phone", 9, 33, "sub");
   silBox(487, 160, 156, 70, [p1 ? "USART1 · USART3 (P1)" : "USART1 · SPI (BL09xx)", "", "", "", "", ""], "mcu");
   silBox(624, 10, 120, 24, ["", ""], "fc");
@@ -538,7 +538,7 @@ function buildHmi() {
   V.unf = valText("unf", 9, 40); V.unfs = valText("unf", 9, 58, "sub");
   V.relay = valText("relay", 9, 36, "sub");
   V.eep = valText("eeprom", 9, 34, "sub");
-  V.fc = valText("fc41d", 9, 34, "sub");
+  V.fc = valText("fc41d", 9, COMP.fc41d.kind === "real" ? 41 : 34, "sub");   // below the badge
   V.house = valText("house", 9, 44); V.houses = valText("house", 9, 60, "sub");
   V.broker = valText("broker", 9, 33, "sub"); V.phone = valText("phone", 9, 33, "sub");
   el("text", { class: "ext-lab", x: 1090, y: 672, "text-anchor": "middle" }, compsG, "GRID");

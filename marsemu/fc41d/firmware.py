@@ -610,7 +610,10 @@ class Fc41dFirmware(Fc41d):
                 conn.send(data)
             return
         host, port = (addr or (s.host, s.port))[:2]
-        if host.startswith("127.") or host == self.cfg.ip or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", host):
+        # no datagram comes from the module itself, from a name, or from the broadcast
+        # address (marsemu's meter answers from where the poll was sent to)
+        if (host.startswith("127.") or host == self.cfg.ip or host.endswith(".255")
+                or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", host)):
             self._nat[port] = (host, port)
             host = self.cfg.gateway
         self.lan.send_udp((host, port), s.local_port, data)

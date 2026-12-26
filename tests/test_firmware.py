@@ -1294,6 +1294,7 @@ def test_ui_session_venus_mini_steers_and_logs_its_uarts():
 
 
 UI_SESSIONS = [
+    ("venusd-module", "VNSD-0/Control/151", "VNSD-0/BMS/118"),
     ("venusd", "VNSD-0/Control/151", "VNSD-0/BMS/118"),
     ("venusa", "VNSA-0/Control/151", "VNSA-0/BMS/115"),
     ("jupiter-cplus", "JPLS-8H/143", "JPLS-8H/37"),
@@ -1314,8 +1315,14 @@ def test_ui_session_steers(name, control, bms):
     bmi = sorted(glob.glob(f"{EXTRA}/**/{bms}/*.bin", recursive=True)) if bms else [None]
     if not ctl or not bmi:
         pytest.skip(f"{control} / {bms} not in the archive")
-    cls = {"venusd": S.VenusDSession, "venusa": S.VenusASession}.get(name, S.JupiterSession)
-    s = cls(ctl[0], bms=bmi[0], pv=(300, 300, 0, 0), load=500, speed=0)
+    module = None
+    if name.endswith("-module"):                # the Wi-Fi module runs its own firmware too
+        packages = sorted(glob.glob(f"{EXTRA}/**/{control.split('/')[0]}/FC41D/*/*.rbl", recursive=True))
+        if not packages:
+            pytest.skip("no FC41D package in the archive")
+        module = packages[-1]
+    cls = {"venusd": S.VenusDSession, "venusa": S.VenusASession}.get(name.split("-")[0], S.JupiterSession)
+    s = cls(ctl[0], bms=bmi[0], pv=(300, 300, 0, 0), load=500, speed=0, fc41d_firmware=module)
     s.start()
     try:
         deadline = time.time() + 900
@@ -1331,6 +1338,7 @@ def test_ui_session_steers(name, control, bms):
     dirs = snap["can"]["by_dir"]
     assert dirs.get("control→inverter") and dirs.get("BMS→control") and dirs.get("control→MPPT")
     assert snap["bms"]["real"] == (bms is not None)
+    assert bool(snap["fc41d"]["real"]) == (module is not None)
 
 
 @pytest.mark.firmware
