@@ -108,31 +108,37 @@ class DeviceSession:
             kwargs["fc41d"] = Fc41dConfig(**module)
         self.dev = self._build(kwargs, soc=soc, **device_opts)
         self.emu = self.dev.control
-        for host, local, port in module_ports:
-            self.emu.fc41d.forward(port, local, host)
-        if not device_type:
-            try:
-                from ..cli import image_info
-                info = image_info(firmware)
-                device_type = info.get("device_type_default") or next(iter(info.get("device_types") or []), None)
-            except Exception:                                    # noqa: BLE001 - only a label
-                device_type = None
-        self.device_type = device_type
-        self.house = House({"A": float(load)})
-        self.meter = connect_house(self.dev, self.house, meter, self.ct_mac) if self.HAS_HOUSE else None
-        self._hook_module()
-        self._hook_device()
-        if setup and self.HAS_HOUSE:
-            configure_self_consumption(self.dev, self.ct_mac, say=lambda text: self._log("FW", "", text))
-        self.dev.sim.every(self.HIST_PERIOD_S, self._sample_history)
-        if getattr(self.emu.fc41d.net, "mqtt_mode", "offline") == "offline":
-            # nobody else asks an offline device for its status: do what the app does
-            self.dev.sim.every(poll_s, self._app_poll)
-        self._irq_prev = list(self.emu.machine.nvic.irq_count)
-        self._irq_t = 0.0
-        self._irq_rates: Dict[int, float] = {}
-        self.snapshot: dict = {}
-        self._take_snapshot()
+        try:
+            for host, local, port in module_ports:
+                self.emu.fc41d.forward(port, local, host)
+            if not device_type:
+                try:
+                    from ..cli import image_info
+                    info = image_info(firmware)
+                    device_type = info.get("device_type_default") or next(iter(info.get("device_types") or []), None)
+                except Exception:                                    # noqa: BLE001 - only a label
+                    device_type = None
+            self.device_type = device_type
+            self.house = House({"A": float(load)})
+            self.meter = connect_house(self.dev, self.house, meter, self.ct_mac) if self.HAS_HOUSE else None
+            self._hook_module()
+            self._hook_device()
+            if setup and self.HAS_HOUSE:
+                configure_self_consumption(self.dev, self.ct_mac, say=lambda text: self._log("FW", "", text))
+            self.dev.sim.every(self.HIST_PERIOD_S, self._sample_history)
+            if getattr(self.emu.fc41d.net, "mqtt_mode", "offline") == "offline":
+                # nobody else asks an offline device for its status: do what the app does
+                self.dev.sim.every(poll_s, self._app_poll)
+            self._irq_prev = list(self.emu.machine.nvic.irq_count)
+            self._irq_t = 0.0
+            self._irq_rates: Dict[int, float] = {}
+            self.snapshot: dict = {}
+            self._take_snapshot()
+        except BaseException:           # nobody gets this session to stop it
+            if module_ports and hasattr(self.emu.fc41d, "close_forwards"):
+                self.emu.fc41d.close_forwards()
+            self.dev.close()
+            raise
 
     # ------------------------------------------------------------ per device
     def _build(self, control_kwargs: dict, soc: float, **opts):

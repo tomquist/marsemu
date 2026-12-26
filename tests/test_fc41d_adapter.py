@@ -344,10 +344,10 @@ def test_the_servers_certificates_have_an_issuer():
     assert dict(x[0] for x in client.getpeercert()["issuer"])["commonName"] == "marsemu CA"
 
 
-def module(name=b"FC41DTEST_HM.bin"):
+def module(name=b"FC41DTEST_HM.bin", **kw):
     m = Machine()
     n32g45x.build(m)
-    return Fc41dFirmware(m, Network(), Fc41dConfig(), image(name))
+    return Fc41dFirmware(m, Network(), Fc41dConfig(), image(name), **kw)
 
 
 def test_firmware_that_checks_the_servers_gets_their_ca():
@@ -390,6 +390,53 @@ def test_a_port_of_the_module_is_reachable_from_outside():
     f.close_forwards()
     with pytest.raises(OSError):
         socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+@pytest.mark.parametrize("answer", [b"OK\r\n", b"ERROR\r\n"])
+def test_an_upload_that_ends_early_leaves_the_next_commands_alone(answer):
+    f = module(b"LibreTiny v1")
+    f.powered = True
+    sent = []
+    f.chip.uart1.inject = sent.append
+    f.chip.m.clock.at = lambda at, fn, name="": fn()
+
+    def says(data):
+        for line in data.splitlines():
+            f._line[:] = line
+            f._line_done()
+    f.on_tx(b'AT+QSSLCERT="CA",2,2000\r\n')
+    says(b"CONNECT\r\n")
+    f.on_tx(b"x" * 200)
+    says(answer)
+    sent.clear()
+    f.on_tx(b"AT+QMTOPEN?\r\n")
+    assert b"".join(sent) == b"AT+QMTOPEN?\r\n" and f.raw_wait is None
+
+
+def test_an_update_to_a_build_with_its_own_network_gets_the_asked_one():
+    f = module(wifi=("MyNetwork", "MyPassword"))
+    assert f.cfg.ssid == Fc41dConfig.ssid
+    f.chip.updated = image(b"LibreTiny v1")
+    f._chip_reset()
+    assert (f.cfg.ssid, f.cfg.password) == ("MyNetwork", "MyPassword")
+
+
+def test_connected_clients_are_let_go_with_the_ports():
+    f = module()
+    f.powered = f.got_ip = True
+    conn = Conn()
+    conn.close = lambda: None
+    f.lan.connect = lambda port: conn
+    port = f.forward(6053)
+    with socket.create_connection(("127.0.0.1", port)) as s:
+        s.settimeout(5)
+        end = time.time() + 5
+        while getattr(conn, "on_data", None) is None and time.time() < end:
+            f.m.advance(0.001)
+        conn.on_data(b"hello")
+        assert s.recv(10) == b"hello"
+        f.close_forwards()
+        assert s.recv(10) == b""
 
 
 def test_module_port_option():

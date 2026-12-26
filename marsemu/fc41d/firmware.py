@@ -18,7 +18,7 @@ import re
 import socket
 import threading
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from ..bk7231n import rbl
 from ..bk7231n.chip import DOWNLOAD_PARTITION, RF_PARTITION, Bk7231n, factory_data
@@ -87,8 +87,11 @@ class Fc41dFirmware(Fc41d):
     #: how far (virtual ms) the two processors run apart
     STEP_MS = 1.0
 
-    def __init__(self, machine, network, config, image: bytes, state_dir: Optional[str] = None):
+    def __init__(self, machine, network, config, image: bytes, state_dir: Optional[str] = None,
+                 wifi: Optional[Tuple[str, str]] = None):
         image = load_image(image)
+        #: network and password for a build with its own, whatever the saved state says
+        self._wifi = wifi
         self.chip: Optional[Bk7231n] = None
         self.brokers: Dict[int, MqttServer] = {}
         super().__init__(machine, network, config)
@@ -109,6 +112,7 @@ class Fc41dFirmware(Fc41d):
         #: UDP peers on this computer, which the module sees behind its gateway
         self._nat: Dict[int, Tuple[str, int]] = {}
         self._forwards: List[socket.socket] = []
+        self._clients: Set[socket.socket] = set()
         chip.uart1.on_tx = self._chip_tx
         chip.uart2.on_tx = self._chip_log
         chip.m.reset_hooks.append(self._chip_reset)
@@ -129,6 +133,8 @@ class Fc41dFirmware(Fc41d):
         app = self.chip.updated or self.image
         #: an ESPHome build: it has its own Wi-Fi settings, and checks the servers' certificates
         self.libretiny = is_libretiny(app)
+        if self.libretiny and self._wifi:
+            self.cfg.ssid, self.cfg.password = self._wifi
         self.cfg.version = image_version(app) or self.cfg.version
 
     # ----------------------------------------------------------- the module's flash
@@ -479,8 +485,11 @@ class Fc41dFirmware(Fc41d):
                 elif kind == "CA":
                     self._replace_ca(n)
                 self.raw_wait = (n, lambda data: self._uploaded(kind, data))
-        elif text == "ERROR":
-            self.raw_wait = None
+        elif text in ("OK", "ERROR"):
+            if self.raw_wait is not None:       # the module no longer waits for the rest
+                self.raw_wait = None
+                self.buf.clear()
+            self._other_ca = b""
         elif text.startswith("+QVERSION:"):
             self.cfg.version = text[10:].strip()
         elif m := re.match(r"\+QIOPEN: ?(\d+),0$", text):
@@ -530,7 +539,7 @@ class Fc41dFirmware(Fc41d):
     def forward(self, port: int, local_port: int = 0, host: str = "127.0.0.1") -> int:
         """Make a TCP port of the module (6053: ESPHome's API) reachable on this
         computer; returns the port there."""
-        server = socket.create_server((host, local_port))
+        server = socket.create_server((host, local_port), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
         self._forwards.append(server)
 
         def run() -> None:
@@ -539,6 +548,7 @@ class Fc41dFirmware(Fc41d):
                     client, _ = server.accept()
                 except OSError:
                     return
+                self._clients.add(client)
                 self.post(lambda c=client: self._outside_client(c, port))
         threading.Thread(target=run, daemon=True).start()
         log.info("the module's port %d is on %s:%d", port, host, server.getsockname()[1])
@@ -552,25 +562,32 @@ class Fc41dFirmware(Fc41d):
                 pass
             server.close()
         self._forwards.clear()
+        for client in list(self._clients):
+            self._close_client(client)
+
+    def _close_client(self, client: socket.socket) -> None:
+        self._clients.discard(client)
+        try:
+            client.shutdown(socket.SHUT_RDWR)           # wakes the thread that waits in recv()
+        except OSError:
+            pass
+        client.close()
 
     def _outside_client(self, client: socket.socket, port: int) -> None:
         if not self.powered or not self.got_ip:
-            client.close()
+            self._close_client(client)
             return
-        client.settimeout(10)
+        client.settimeout(2)            # the emulation waits for a client that does not read
         conn = self.lan.connect(port)
 
         def closed() -> None:
-            try:
-                client.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            client.close()
+            self._close_client(client)
 
         def data(chunk: bytes) -> None:
             try:
                 client.sendall(chunk)
-            except OSError:
+            except OSError:                     # gone, or it does not read
+                closed()
                 conn.close()
 
         def run() -> None:

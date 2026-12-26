@@ -73,3 +73,40 @@ def test_the_table_shows_gaps_and_errors_of_one_module_only(tool):
     assert "| MQTT requests answered | 44/45 | - |" in text
     assert "| the access point is gone for 10 s | - | - |" in text
     assert "`AT+QICLOSE=` (stock.rbl)" in text and "QSTAST" not in text
+
+
+class Slow:
+    """A device that answers every request ``delay`` seconds later."""
+
+    def __init__(self, delay):
+        self.time, self.delay, self.due, self.asked = 0.0, delay, [], []
+
+    def mqtt_inject(self, topic, payload):
+        self.asked.append(self.time)
+        self.due.append(self.time + self.delay)
+        return True
+
+    def run(self, seconds, until=lambda: False):
+        end = self.time + seconds
+        while self.time < end - 1e-9 and not until():
+            self.time += 0.05
+            while self.due and self.due[0] <= self.time:
+                self.device.published.append(self.due.pop(0))
+
+
+def slow(tool, delay):
+    d = tool.Device.__new__(tool.Device)
+    d.e, d.published, d.topic, d.waited = Slow(delay), [], "x/ctrl", 0.0
+    d.e.device = d
+    return d
+
+
+def test_only_an_answer_in_time_counts(tool):
+    class args:
+        requests = 14
+    d = slow(tool, 0.3)
+    r = tool.requests(d, args)
+    assert r["value"] == "14/14, typically after 0.3 s"
+    gaps = {round(b - a, 1) for a, b in zip(d.e.asked, d.e.asked[1:])}
+    assert min(gaps) >= 1.4 and len(gaps) > 4               # staggered, not on the heels of the answer
+    assert tool.requests(slow(tool, 2.5), args)["answered"] == 0

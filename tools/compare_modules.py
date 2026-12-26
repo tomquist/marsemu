@@ -8,11 +8,11 @@ Each MCU firmware boots once with each module image, until it is online and
 settled.  Then every check runs in a fork of that booted emulator:
 
 * ``requests``: status requests over MQTT (``cd=1``) at staggered moments, and
-  how many the device answered.  Real devices miss some: the MCU does not
-  listen while it does something else.
+  how many the device answered and how fast.  Real devices miss some: the MCU
+  does not listen while it does something else.
 * ``ble``: a phone connects and asks for the status.
 * faults: the network or a part misbehaves for a while; the number is how many
-  seconds after its end the device answers a request again (asked every 3 s).
+  seconds after its end the device answers a request again (asked every 3 to 7 s).
 
 The table ends with the AT commands that failed with one module only.  Times
 are the device's, not this computer's.  Needs ``os.fork`` (Linux, macOS).
@@ -25,6 +25,7 @@ import json
 import os
 import random
 import re
+import statistics
 import sys
 import tempfile
 import time
@@ -46,6 +47,7 @@ class Device:
         self.m.keep_transcript = True
         self.topic = None
         self.published, self.notified = [], []
+        self.waited = 0.0
         e.on("mqtt_subscribe", self._subscribed)
         e.on("mqtt_publish", lambda topic, payload, *a: "/device/" in topic and self.published.append(e.time))
         e.on("ble_notify", lambda uuid, data: self.notified.append(bytes(data)))
@@ -54,14 +56,29 @@ class Device:
         if topic.endswith("ctrl"):
             self.topic = topic
 
+    def quiet(self, seconds: float, at_most: float = 20) -> None:
+        """Run until the device has published nothing for ``seconds``."""
+        end = self.e.time + at_most
+        while self.e.time < end:
+            n = len(self.published)
+            self.e.run(seconds, until=lambda: len(self.published) > n)
+            if len(self.published) == n:
+                return
+
     def answers(self, seconds: float) -> bool:
-        """Ask for the status; whether anything came back within ``seconds``."""
-        n = len(self.published)
-        if not self.e.mqtt_inject(self.topic, STATUS):
-            self.e.run(seconds)
-            return False
-        self.e.run(seconds, until=lambda: len(self.published) > n)
-        return len(self.published) > n
+        """Ask for the status; whether anything came back within ``seconds``, which pass either way.
+
+        ``waited`` is how long it took.  After a miss a late answer gets time to
+        arrive, so that it does not count for the next request."""
+        n, t = len(self.published), self.e.time
+        asked = self.e.mqtt_inject(self.topic, STATUS)
+        self.e.run(seconds)
+        if asked and len(self.published) > n:
+            self.waited = self.published[n] - t
+            return True
+        if asked:
+            self.quiet(4)
+        return False
 
 
 # ------------------------------------------------------------------- faults
@@ -177,9 +194,11 @@ def mcu_restarts(d):
 
 def many_messages(d):
     """30 messages at once"""
+    gap, d.m.cfg.mqtt_recv_gap_ms = d.m.cfg.mqtt_recv_gap_ms, 0
     for _ in range(30):
         d.e.mqtt_inject(d.topic, STATUS)
-    return 5, _nothing
+    d.m.cfg.mqtt_recv_gap_ms = gap
+    return 1, _nothing
 
 
 def long_message(d):
@@ -195,8 +214,12 @@ FAULTS = {f.__name__: f for f in (broker_drops, broker_refuses, broker_silent, d
 
 # ------------------------------------------------------------------- checks
 def requests(d: Device, args) -> dict:
-    n = sum(d.answers(1.4 + 0.11 * (i % 7)) for i in range(args.requests))
-    return {"value": f"{n}/{args.requests}", "answered": n}
+    waited = []
+    for i in range(args.requests):
+        if d.answers(1.4 + 0.11 * (i % 7)):
+            waited.append(d.waited)
+    typical = f", typically after {statistics.median(waited):.1f} s" if waited else ""
+    return {"value": f"{len(waited)}/{args.requests}{typical}", "answered": len(waited), "waited": waited}
 
 
 def ble(d: Device, args) -> dict:
@@ -216,9 +239,12 @@ def fault(d: Device, args, name: str) -> dict:
         d.e.run(seconds)
     heal()
     t = d.e.time
+    if name == "many_messages":
+        d.quiet(3, at_most=args.patience)       # answers to those 30 are none to the requests below
     while d.e.time < t + args.patience:
+        asked = d.e.time
         if d.answers(3):
-            back = d.published[-1] - t
+            back = asked + d.waited - t
             more = sum(d.answers(3) for _ in range(6))
             resets = d.e.machine.reset_count - resets - (name == "mcu_restarts")
             return {"value": f"{back:.0f} s" + (f", then {more}/6" if more < 4 else "") +
@@ -253,7 +279,9 @@ def run(firmware: str, module: str, args, checks, out: str) -> None:
             pid = os.fork()
             if not pid:
                 try:
-                    os.write(w, json.dumps(check(d, args)).encode())
+                    d.m.transcript.clear()
+                    answer = check(d, args)
+                    os.write(w, json.dumps({**answer, "errors": failed_commands(d)}).encode())
                 except BaseException as e:  # noqa: BLE001 - reported in the table
                     os.write(w, json.dumps({"value": f"failed: {e!r}"[:200]}).encode())
                 os._exit(0)
@@ -262,6 +290,8 @@ def run(firmware: str, module: str, args, checks, out: str) -> None:
                 data = f.read()
             os.waitpid(pid, 0)
             result[name] = json.loads(data) if data else {"value": "crashed"}
+            for command, times in result[name].pop("errors", {}).items():
+                result["errors"][command] = result["errors"].get(command, 0) + times
             print(f"{os.path.basename(firmware)} + {os.path.basename(module)}: {name} {result[name]['value']} "
                   f"({time.monotonic() - wall:.0f} s)", file=sys.stderr, flush=True)
     with open(out, "w") as f:
