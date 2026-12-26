@@ -32,6 +32,8 @@ log = logging.getLogger("fc41d.ble")
 FIQ_BTDM = 29
 EM_BASE = 0x910000
 HALF_SLOT = 625
+#: twice a cycle of the 32 kHz clock that counts the sleep
+SLEEP_CYCLES_2 = 125
 CLKN_MASK = 0xFFFFFFF
 IP_VERSION = 0x0A000F00
 
@@ -300,14 +302,21 @@ class BleCore:
         if self.asleep:
             return
         self.asleep = True
-        n = self.ip.r(BleIp.SLEEP_TIME)
+        self._slept_at = self.now()
+        self._sleep_event = self.at(self._slept_at + max(1, self.ip.r(BleIp.SLEEP_TIME) * SLEEP_CYCLES_2 // 2), self._woken,
+                                    "ble-sleep")
 
-        def wake():
-            self.asleep = False
-            self.ip.regs[BleIp.SLEEP_STAT] = n
-            self.ip.clr_bits(BleIp.SLEEP_CTRL, 7)
-            self.raise_int(INT_SLEEP)
-        self._sleep_event = self.at(self.now() + max(1, n * 2_000_000 // 32_000), wake, "ble-sleep")
+    def wake(self) -> None:
+        """The CPU ends the sleep before its time (it has something for the core to do)."""
+        if self.asleep:
+            self._sleep_event.cancel()
+            self._sleep_event = self.at(self.now() + SLEEP_CYCLES_2, self._woken, "ble-sleep")
+
+    def _woken(self) -> None:
+        self.asleep = False
+        self.ip.regs[BleIp.SLEEP_STAT] = max(1, (self.now() - self._slept_at) * 2 // SLEEP_CYCLES_2)
+        self.ip.clr_bits(BleIp.SLEEP_CTRL, 7)
+        self.raise_int(INT_SLEEP)
 
     # ------------------------------------------------------------------ AES
     def encrypt(self) -> None:

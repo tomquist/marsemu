@@ -1,17 +1,22 @@
 """What surrounds the FC41D's own firmware: its flash, updates, bus and the servers' ends (no firmware needed)."""
+import socket
 import ssl
 import struct
+import time
 
 import pytest
 from test_bk7231n import arm, make_rbl
 
-from marsemu.bk7231n.chip import APP_BASE, DOWNLOAD_PARTITION, Bk7231n, factory_data
+from marsemu.bk7231n.chip import APP_BASE, DOWNLOAD_PARTITION, Bk7231n, factory_data, find_idle_loop
 from marsemu.bk7231n.lan import ACK, FIN, RST, TcpConnection
-from marsemu.bk7231n.services import HttpServer, MqttServer, Stream, server_certificate
+from marsemu.bk7231n.services import HttpServer, MqttServer, Stream, ca_certificate, server_certificate
 from marsemu.cli import image_info
-from marsemu.fc41d.firmware import UnsupportedModuleFirmware, image_version, load_image, with_checksum
+from marsemu.core.machine import Machine
+from marsemu.fc41d.firmware import Fc41dFirmware, UnsupportedModuleFirmware, image_version, load_image, with_checksum
 from marsemu.fc41d.module import Fc41dConfig, MqttSession, cert_checksum
 from marsemu.fc41d.net import Network
+from marsemu.fc41d.options import module_port
+from marsemu.periph import n32g45x
 
 
 def image(name=b"FC41DTEST_HM.bin", size=0x11000):
@@ -26,6 +31,10 @@ def test_images_are_told_apart(tmp_path):
     assert image_version(image()) == "FC41DTEST_HM.bin_202502031405"
     assert image_version(b"nothing") == ""
     assert load_image(make_rbl(image())) == image()
+    # an ESPHome build says which firmware it stands in for
+    assert image_version(image(b"LibreTiny v1\0FC41DX_HM.bin_202409090159")) == "FC41DX_HM.bin_202409090159"
+    with pytest.raises(UnsupportedModuleFirmware, match="ota.rbl"):
+        load_image(b"UF2\n" + bytes(508))
     cortex_m = struct.pack("<II", 0x28054800, 0x02054501) + bytes(0x20000)
     with pytest.raises(UnsupportedModuleFirmware, match="Cortex-M"):
         load_image(make_rbl(cortex_m))
@@ -190,6 +199,41 @@ def test_tcp_forgets_a_connection_it_closed_first():
     assert not lan.connections
 
 
+def test_the_idle_loop_is_found_by_the_tasks_name():
+    code = bytearray(0x1000)
+    code[0x400:0x400 + 28] = arm(0xE92D4010, 0xE3A00000, 0xE1A00000, 0xE1A00000, 0xEAFFFFFC, 0xE92D4010, 0xEAFFFFFD)
+    code[0x800:0x808] = struct.pack("<II", APP_BASE + 0x900, APP_BASE + 0x400)
+    for name in (b"idle\0", b"IDLE\0"):
+        code[0x900:0x905] = name
+        assert find_idle_loop(bytes(code)) == APP_BASE + 0x408
+    code[0x900:0x905] = b"xxxx\0"
+    assert find_idle_loop(bytes(code)) is None
+
+
+def test_the_cpu_wakes_the_bluetooth_core():
+    c = Bk7231n()
+    c.power_on()
+    ip, wake = c.ble.ip.base, c.sctrl.base + c.sctrl.BLE_WAKE
+    c.m.bus.write(ip + 0x34, 32000)                     # a second
+    c.m.bus.write(ip + 0x30, 7)
+    assert c.ble.asleep
+    start = c.ble.now()
+    c.m.bus.write(wake, 1 << 27)
+    while c.ble.asleep:
+        c.m.clock.cycles = c.m.clock.next_deadline()
+        c.m.clock.run_due()
+    assert c.ble.now() - start < 2000                   # not the whole second
+    assert c.m.bus.read(ip + 0x38) <= 3
+
+
+def test_an_adc_calibration_is_over_at_once():
+    c = Bk7231n()
+    c.power_on()
+    reg = next(p for p in vars(c).values() if getattr(p, "name", "") == "SARADC").base + 8
+    c.m.bus.write(reg, 0x101)
+    assert c.m.bus.read(reg) == 1
+
+
 def test_the_retention_register_tells_a_watchdog_reset():
     c = Bk7231n()
     reg = c.sctrl.base + c.sctrl.RETENTION
@@ -280,6 +324,82 @@ def test_tls_ends_here_with_a_certificate_for_the_asked_name():
     stream.send(b"world")
     inp.write(bytes(conn.out))
     assert client.read() == b"world"
+
+
+def test_the_servers_certificates_have_an_issuer():
+    ctx = ssl.create_default_context(cadata=ca_certificate())
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT         # wants key identifiers, which mbedTLS does without
+    inp, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    conn = Conn()
+    Stream(conn)
+    client = ctx.wrap_bio(inp, out, server_hostname=conn.host)
+    for _ in range(6):
+        try:
+            client.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        conn.on_data(out.read()) if out.pending else None
+        inp.write(bytes(conn.out))
+        conn.out.clear()
+    assert dict(x[0] for x in client.getpeercert()["issuer"])["commonName"] == "marsemu CA"
+
+
+def module(name=b"FC41DTEST_HM.bin"):
+    m = Machine()
+    n32g45x.build(m)
+    return Fc41dFirmware(m, Network(), Fc41dConfig(), image(name))
+
+
+def test_firmware_that_checks_the_servers_gets_their_ca():
+    f = module(b"LibreTiny v1")
+    f.powered = True
+    sent = []
+    f.chip.uart1.inject = sent.append
+    f.chip.m.clock.at = lambda at, fn, name="": fn()
+    ca = ca_certificate().encode()
+    for size, want in ((len(ca) + 40, ca + b"\n" * 40), (len(ca) - 1, b"x" * (len(ca) - 1))):
+        sent.clear()
+        f._replace_ca(size)
+        for part in (b"x" * 100, b"x" * (size - 100), b"AT\r\n"):
+            f.on_tx(part)
+        assert b"".join(sent) == want + b"AT\r\n"
+
+
+def test_a_port_of_the_module_is_reachable_from_outside():
+    f = module()
+    f.powered = True
+    f.ip, conn = "192.168.1.50", Conn()
+    conn.closed = False
+    conn.close = lambda: setattr(conn, "closed", True)
+    f.lan.connect = lambda port: conn if port == 6053 else None
+    type(f).got_ip.fset(f, True) if isinstance(getattr(type(f), "got_ip", None), property) else setattr(f, "got_ip", True)
+    port = f.forward(6053)
+
+    def until(cond):
+        end = time.time() + 5
+        while not cond():
+            assert time.time() < end
+            f.m.advance(0.001)
+            time.sleep(0.001)
+    with socket.create_connection(("127.0.0.1", port)) as s:
+        s.sendall(b"hello")
+        until(lambda: bytes(conn.out) == b"hello")
+        conn.on_data(b"world")
+        assert s.recv(10) == b"world"
+    until(lambda: conn.closed)
+    f.close_forwards()
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+def test_module_port_option():
+    assert module_port("6053") == ("127.0.0.1", 6053, 6053)
+    assert module_port("16053:6053") == ("127.0.0.1", 16053, 6053)
+    assert module_port("0.0.0.0:16053:6053") == ("0.0.0.0", 16053, 6053)
+    assert module_port("[::1]:1:2") == ("::1", 1, 2)
+    for bad in ("x", "0", "70000", "1:x"):
+        with pytest.raises(ValueError):
+            module_port(bad)
 
 
 def mqtt(kind, body):

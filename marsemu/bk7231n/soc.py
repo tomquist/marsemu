@@ -94,6 +94,7 @@ class Icu(Periph):
 
 class SysCtrl(Periph):
     """System control at 0x800000: chip ID, clocks, power domains, analog SPI, efuse."""
+    BLE_WAKE = 0x34
     ANA_SPI_STATE, EFUSE_CTRL, EFUSE_OPTR, SLEEP, RETENTION = 0x40, 0x74, 0x78, 0x104, 0x150
     #: in RETENTION: the last reset came from the watchdog (cleared by writing 1)
     WDT_FLAG = 1 << 16
@@ -102,6 +103,8 @@ class SysCtrl(Periph):
         super().__init__(m, "SCTRL", 0x800000, 0x400, reset={0x00: 0x7231C, 0x04: 0x20521024, 0x08: 0x03})
         self.efuse = bytearray(efuse.ljust(32, b"\0"))
         self.on_deep_sleep: Optional[Callable[[], None]] = None
+        #: the CPU wants the Bluetooth core awake
+        self.on_ble_wake: Callable[[], None] = lambda: None
 
     def reset(self):
         kept = self.regs.get(self.RETENTION, 0)
@@ -122,6 +125,8 @@ class SysCtrl(Periph):
             v &= ~1
         elif off in (0x00, 0x04):
             return
+        elif off == self.BLE_WAKE and v & ~self.r(off) & 1 << 27:
+            self.on_ble_wake()
         elif off == self.RETENTION:
             v = v & 0xFFFF | self.r(off) & ~v & self.WDT_FLAG
         self.regs[off] = v
@@ -380,6 +385,9 @@ class Gpio(Periph):
         return v
 
 
+CALIB_TRIG = 1 << 8
+
+
 class SarAdc(Periph):
     """0x802C00: 10/12-bit samples; one source function per channel."""
 
@@ -422,6 +430,8 @@ class SarAdc(Periph):
         if off == 0 and v & 0x100:              # interrupt clear
             v &= ~0x100
             self.icu.set(IRQ_SARADC, False)
+        if off == 8:                            # a calibration is over at once
+            v &= ~CALIB_TRIG
         self.regs[off] = v
         if off == 0:
             if v & 3 and v & 4:

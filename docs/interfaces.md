@@ -351,12 +351,44 @@ there. What to know:
 * A package for another chip is refused, such as the SMR-0's: that meter runs on
   a BK7258 and has no separate MCU.
 
+### Replacement firmware for the module (ESPHome)
+
+A LibreTiny build that speaks the same AT commands, such as
+[marsmod](https://github.com/tomquist/marsmod), runs the same way: pass the
+`image_bk7231n_app.ota.rbl` of the build (not the UF2). The network is part of
+such a build, so give marsemu the same name and password:
+
+```bash
+marsemu b2500 FIRMWARE.bin --fc41d-firmware image_bk7231n_app.ota.rbl \
+    --ssid MyNetwork --wifi-password MyPassword --module-port 6053 --module-port 8892
+esphome logs my-module.yaml --device 127.0.0.1       # the module's own API
+```
+
+* `--module-port [[HOST:]PORT:]MODULE_PORT` makes a TCP port of the module
+  reachable on this computer: 6053 is ESPHome's native API (Home Assistant,
+  `esphome logs`), 8892 its updates (`esphome upload`). Without HOST only this
+  computer can connect. Use `--realtime` with them.
+* These builds check the cloud's certificate against the CA certificate that the
+  MCU uploads. marsemu's servers can't have one from there, so the module gets
+  marsemu's own CA instead while the MCU sends its. The MCU doesn't notice.
+* To try the change from Quectel's firmware, start with that and let the MCU
+  send `AT+QWLANOTA` for a URL that `--http-rule` answers with the build.
+* The build's fallback access point starts, but nothing can join it: an image
+  without a network built in stays offline.
+* To compare it with Quectel's firmware, run the same MCU firmware with each
+  and compare the `--at` output. Not everything that looks like a fault
+  of the replacement is one: the MCU's firmware has its own.
+
+What this can't show: the radio (range, Wi-Fi and Bluetooth sharing the
+antenna), its calibration, the supply voltage, wear of the flash, and how real
+routers and phones behave.
+
 ## A real Wi-Fi module
 
 `--module-serial PORT` connects the FC41D UART to a serial port instead of
 the module model: the firmware then talks to real hardware, for example a
 Quectel FC41D on the FC41D-TE-B eval kit (stock, or a replacement firmware
-such as ESPHome's `hame_at`) through its USB serial adapter. Wi-Fi, MQTT,
+such as [marsmod](https://github.com/tomquist/marsmod)) through its USB serial adapter. Wi-Fi, MQTT,
 HTTP, sockets and BLE are then the module's; `--mqtt`, `--http`, `--meter`
 and the automatic self-consumption setup no longer apply.
 

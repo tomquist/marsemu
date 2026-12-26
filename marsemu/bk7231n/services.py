@@ -76,23 +76,26 @@ def _der_children(data: bytes) -> List[bytes]:
     return out
 
 
-@lru_cache(maxsize=None)
-def server_certificate(host: str) -> str:
-    """A self-signed certificate for ``host``, as PEM.  The module's firmware takes
-    any issuer, but where the device switches SNI on, it checks the name."""
+CA_NAME = "marsemu CA"
+
+
+def _certificate(subject: str, issuer: str, extension: bytes) -> str:
+    """A certificate for the servers' key, signed with that same key, as PEM."""
     pkcs8 = base64.b64decode("".join(SERVER_KEY.split("\n")[1:-2]))
     rsa = _der_children(_der_children(_der_children(pkcs8)[0])[2])[0]
     n, e, d = (int.from_bytes(x, "big") for x in _der_children(rsa)[1:4])
     null = b"\5\0"
     sha256_rsa = _der(0x30, _der(6, bytes.fromhex("2a864886f70d01010b")), null)
-    name = _der(0x30, _der(0x31, _der(0x30, _der(6, b"\x55\x04\x03"), _der(12, host.encode()[:64]))))
+
+    def name(text: str) -> bytes:
+        return _der(0x30, _der(0x31, _der(0x30, _der(6, b"\x55\x04\x03"), _der(12, text.encode()[:64]))))
     valid = _der(0x30, _der(0x17, b"200101000000Z"), _der(0x17, b"491231235959Z"))
     public = _der(0x30, _der(0x30, _der(6, bytes.fromhex("2a864886f70d010101")), null),
                   _der(3, b"\0", _der(0x30, _der_int(n), _der_int(e))))
-    names = _der(0x30, _der(0x82, host.encode()))
-    ext = _der(0xA3, _der(0x30, _der(0x30, _der(6, b"\x55\x1d\x11"), _der(4, names))))
-    serial = int.from_bytes(hashlib.sha256(host.encode()).digest()[:8], "big") | 1
-    body = _der(0x30, _der(0xA0, _der_int(2)), _der_int(serial), sha256_rsa, name, valid, name, public, ext)
+    ext = _der(0xA3, _der(0x30, extension))
+    serial = int.from_bytes(hashlib.sha256(subject.encode()).digest()[:8], "big") | 1
+    body = _der(0x30, _der(0xA0, _der_int(2)), _der_int(serial), sha256_rsa, name(issuer), valid, name(subject),
+                public, ext)
     info = _der(0x30, _der(0x30, _der(6, bytes.fromhex("608648016503040201")), null),
                 _der(4, hashlib.sha256(body).digest()))
     size = (n.bit_length() + 7) // 8
@@ -101,6 +104,21 @@ def server_certificate(host: str) -> str:
     text = base64.encodebytes(_der(0x30, body, sha256_rsa, _der(3, b"\0", signature))).decode().replace("\n", "")
     lines = [text[i:i + 64] for i in range(0, len(text), 64)]
     return "\n".join(["-----BEGIN CERTIFICATE-----", *lines, "-----END CERTIFICATE-----", ""])
+
+
+@lru_cache(maxsize=None)
+def server_certificate(host: str) -> str:
+    """A certificate for ``host`` from :func:`ca_certificate`, as PEM.  Quectel's firmware
+    takes any issuer, but where the device switches SNI on, it checks the name."""
+    names = _der(0x30, _der(0x82, host.encode()))
+    return _certificate(host, CA_NAME, _der(0x30, _der(6, b"\x55\x1d\x11"), _der(4, names)))
+
+
+@lru_cache(maxsize=None)
+def ca_certificate() -> str:
+    """The issuer of the emulated servers' certificates, for a module that checks it."""
+    ca = _der(0x30, _der(1, b"\xff"))
+    return _certificate(CA_NAME, CA_NAME, _der(0x30, _der(6, b"\x55\x1d\x13"), _der(1, b"\xff"), _der(4, ca)))
 
 
 @lru_cache(maxsize=None)

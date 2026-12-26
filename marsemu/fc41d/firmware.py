@@ -3,7 +3,8 @@
 :class:`Fc41dFirmware` takes the place of the behavioural model
 (:class:`marsemu.fc41d.module.Fc41d`): an emulated BK7231N executes the
 unmodified AT firmware from a ``.rbl`` package, and its UART is wired to the
-MCU's.  What the outside world sees of a module (its MQTT sessions, sockets,
+MCU's.  Firmware for the module by others that speaks the same AT commands, such as
+the ESPHome-based marsmod, runs the same way.  What the outside world sees of a module (its MQTT sessions, sockets,
 BLE name, certificates, events) is read off the AT conversation and the
 emulated radio, so scripts, the CLI and the UI work the same with either.
 """
@@ -14,13 +15,15 @@ import json
 import logging
 import os
 import re
+import socket
+import threading
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from ..bk7231n import rbl
 from ..bk7231n.chip import DOWNLOAD_PARTITION, RF_PARTITION, Bk7231n, factory_data
 from ..bk7231n.lan import Lan, TcpConnection
-from ..bk7231n.services import SERVER_KEY, HttpServer, MqttServer, Stream, server_certificate
+from ..bk7231n.services import SERVER_KEY, HttpServer, MqttServer, Stream, ca_certificate, server_certificate
 from ..bk7231n.wifi_ap import AccessPoint
 from .module import BLE_SETTLE_S, Fc41d, MqttSession, Socket, atlog, cert_checksum, topic_matches, unq
 
@@ -33,6 +36,8 @@ class UnsupportedModuleFirmware(ValueError):
 
 def load_image(data: bytes) -> bytes:
     """The BK7231N application in ``data``: an .rbl package, or an image out of one."""
+    if data[:4] == b"UF2\n":
+        raise UnsupportedModuleFirmware("this is a UF2 file: take the image_bk7231n_app.ota.rbl that the same build made")
     if rbl.is_rbl(data):
         try:
             data = rbl.unpack(data).image
@@ -45,8 +50,16 @@ def load_image(data: bytes) -> bytes:
     return data
 
 
+def is_libretiny(image: bytes) -> bool:
+    """Whether the image is an Arduino or ESPHome build (LibreTiny), not Quectel's firmware."""
+    return b"LibreTiny" in image
+
+
 def image_version(image: bytes) -> str:
     """What the image answers to AT+QVERSION: its name and when it was compiled."""
+    if is_libretiny(image):                     # what it wants to be taken for
+        name = re.search(rb"FC41D\w+\.bin_\d{12}", image)
+        return name.group().decode() if name else ""
     name = re.search(rb"FC41D\w+\.bin", image)
     if not name:
         return ""
@@ -95,12 +108,13 @@ class Fc41dFirmware(Fc41d):
         self.lan.on_udp = self._udp
         #: UDP peers on this computer, which the module sees behind its gateway
         self._nat: Dict[int, Tuple[str, int]] = {}
+        self._forwards: List[socket.socket] = []
         chip.uart1.on_tx = self._chip_tx
         chip.uart2.on_tx = self._chip_log
         chip.m.reset_hooks.append(self._chip_reset)
         self._load()
         chip.load_app(chip.updated or image)
-        self.cfg.version = image_version(chip.updated or image) or self.cfg.version
+        self._firmware_changed()
         ble = chip.ble.central
         ble.on_notify = lambda uuid, data: self.emit("ble_notify", uuid, bytes(data))
         ble.on_advertising = self._ble_advertising
@@ -110,6 +124,12 @@ class Fc41dFirmware(Fc41d):
         ble.on_disconnect = self._ble_lost
         self._offset = 0
         self._ticking = 0
+
+    def _firmware_changed(self) -> None:
+        app = self.chip.updated or self.image
+        #: an ESPHome build: it has its own Wi-Fi settings, and checks the servers' certificates
+        self.libretiny = is_libretiny(app)
+        self.cfg.version = image_version(app) or self.cfg.version
 
     # ----------------------------------------------------------- the module's flash
     def _path(self, name: str) -> Optional[str]:
@@ -164,6 +184,8 @@ class Fc41dFirmware(Fc41d):
         """Do to a module fresh from the factory what the device's app and the
         device maker did: store the Wi-Fi network and the certificates, with the
         module's own AT commands, before the MCU is there."""
+        if self.libretiny:
+            return                              # its settings are part of the build
         c = self.cfg
         want = [c.ssid, c.password] if c.wifi_provisioned else None
         claims = sorted(c.preloaded_certs.items())
@@ -220,6 +242,8 @@ class Fc41dFirmware(Fc41d):
         self._chunk = bytearray()
         self._chunk_t = 0
         self._upload: Optional[Tuple[str, int]] = None
+        #: what the module gets of the CA certificate the MCU is sending
+        self._other_ca = b""
         self._tcp_of: Dict[int, TcpConnection] = {}
 
     def power_on(self) -> None:
@@ -266,7 +290,7 @@ class Fc41dFirmware(Fc41d):
         """The module restarts: its connections are gone."""
         log.debug("module reset (%s)", self.chip.m.last_reset)
         if self.chip.updated:
-            self.cfg.version = image_version(self.chip.updated) or self.cfg.version
+            self._firmware_changed()
         self.chip.ble.central.link_lost()
         self.ap.configure(self.cfg.ssid, self.cfg.password)
         for b in list(self.brokers.values()):
@@ -285,8 +309,11 @@ class Fc41dFirmware(Fc41d):
         """The MCU sends."""
         if not self.powered:
             return
-        data = bytes(data)
-        self.chip.m.clock.at(self._chip_time(), lambda: self.chip.uart1.inject(data), "uart1-in")
+        data = sent = bytes(data)
+        if self._other_ca:
+            n = len(data)
+            sent, self._other_ca = self._other_ca[:n] + data[len(self._other_ca):], self._other_ca[n:]
+        self.chip.m.clock.at(self._chip_time(), lambda: self.chip.uart1.inject(sent), "uart1-in")
         super().on_tx(data)
 
     def _chip_tx(self, data: bytes) -> None:
@@ -342,7 +369,7 @@ class Fc41dFirmware(Fc41d):
         atlog.debug(">> %s", line)
         self.emit("at", line)
         self.last_cmd_t = self.m.clock.seconds
-        if network:
+        if network and not self.libretiny:
             # taken literally, as the module does: blanks, quotes, any encoding
             ssid, password = (x.encode("latin1").decode("utf-8", "surrogateescape") for x in network.group(2, 3))
             self._new_network = ssid, password, bool(network.group(1))
@@ -447,7 +474,10 @@ class Fc41dFirmware(Fc41d):
         elif self._upload and text in ("CONNECT", "ERROR"):
             (kind, n), self._upload = self._upload, None
             if text == "CONNECT":
-                self._secret = kind             # the module repeats what it gets
+                if not self.libretiny:
+                    self._secret = kind         # the module repeats what it gets
+                elif kind == "CA":
+                    self._replace_ca(n)
                 self.raw_wait = (n, lambda data: self._uploaded(kind, data))
         elif text == "ERROR":
             self.raw_wait = None
@@ -457,6 +487,16 @@ class Fc41dFirmware(Fc41d):
             s = self.sockets.get(int(m.group(1)))
             if s and s.kind in ("UDP SERVICE", "TCP LISTENER"):
                 self.net.socket_open(s, lambda err: None)
+
+    def _replace_ca(self, n: int) -> None:
+        """ESPHome's TLS accepts only servers that the uploaded CA vouches for, and the
+        emulated ones have no certificate from the vendor's: give it theirs."""
+        ca = ca_certificate().encode()
+        if len(ca) > n:
+            log.warning("the module gets the MCU's own CA certificate: it will refuse the emulated servers")
+            return
+        log.info("the module gets marsemu's CA certificate instead of the MCU's")
+        self._other_ca = ca + b"\n" * (n - len(ca))
 
     def _uploaded(self, kind: str, data: bytes) -> None:
         self.certs[kind] = data
@@ -487,6 +527,67 @@ class Fc41dFirmware(Fc41d):
         self.ap.enabled = True
 
     # -------------------------------------------------------------- connections
+    def forward(self, port: int, local_port: int = 0, host: str = "127.0.0.1") -> int:
+        """Make a TCP port of the module (6053: ESPHome's API) reachable on this
+        computer; returns the port there."""
+        server = socket.create_server((host, local_port))
+        self._forwards.append(server)
+
+        def run() -> None:
+            while True:
+                try:
+                    client, _ = server.accept()
+                except OSError:
+                    return
+                self.post(lambda c=client: self._outside_client(c, port))
+        threading.Thread(target=run, daemon=True).start()
+        log.info("the module's port %d is on %s:%d", port, host, server.getsockname()[1])
+        return server.getsockname()[1]
+
+    def close_forwards(self) -> None:
+        for server in self._forwards:
+            try:
+                server.shutdown(socket.SHUT_RDWR)       # wakes the thread that waits in accept()
+            except OSError:                             # not on every system
+                pass
+            server.close()
+        self._forwards.clear()
+
+    def _outside_client(self, client: socket.socket, port: int) -> None:
+        if not self.powered or not self.got_ip:
+            client.close()
+            return
+        client.settimeout(10)
+        conn = self.lan.connect(port)
+
+        def closed() -> None:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            client.close()
+
+        def data(chunk: bytes) -> None:
+            try:
+                client.sendall(chunk)
+            except OSError:
+                conn.close()
+
+        def run() -> None:
+            while True:
+                try:
+                    chunk = client.recv(4096)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    self.post(conn.close)
+                    return
+                self.post(lambda c=chunk: conn.send(c))
+        conn.on_data, conn.on_close = data, closed
+        threading.Thread(target=run, daemon=True).start()
+
     def _tcp(self, conn: TcpConnection) -> None:
         host, port = conn.host, conn.local[1]
         for s in self.mqtt.values():
@@ -589,6 +690,8 @@ class Fc41dFirmware(Fc41d):
         s = next((s for s in socks if s.local_port == port), None) or \
             next((s for s in socks if not s.local_port and s.port == dest[1]), None)
         if s is None:
+            if dest[0].startswith("224."):      # mDNS: nobody else is on this network
+                return
             log.info("datagram from the module's port %d to %s:%d dropped", port, *dest)
             return
         s.local_port = s.local_port or port

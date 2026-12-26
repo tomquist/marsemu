@@ -47,13 +47,16 @@ class UiApp:
 
     def __init__(self, firmware_dir: str, *, state_dir: Optional[str] = None,
                  network: Optional[Callable[[], object]] = None, meter: str = "local",
-                 defaults: Optional[dict] = None, allow_upload: bool = True):
+                 defaults: Optional[dict] = None, allow_upload: bool = True,
+                 module: Optional[dict] = None, module_ports=()):
         self.firmware_dir = firmware_dir
         self.state_dir = state_dir
         self.network = network
         self.meter = meter
         self.defaults = dict(defaults or {})
         self.allow_upload = allow_upload
+        #: of the Wi-Fi module: settings (Fc41dConfig fields), and ports to open as (host, port, module port)
+        self.module, self.module_ports = dict(module or {}), list(module_ports)
         self.session: Optional[DeviceSession] = None
         self.lock = threading.Lock()
         self.message: Optional[str] = None
@@ -106,13 +109,14 @@ class UiApp:
         common = dict(load=float(o.get("load", 400.0)), soc=float(o.get("soc", 50.0)),
                       ambient_c=float(o.get("ambient", 22.0)), network=self.network() if self.network else None,
                       meter=self.meter, speed=float(o.get("speed", 1.0)), device_type=o.get("device_type") or None,
-                      setup=bool(o.get("setup", True)),
+                      setup=bool(o.get("setup", True)), module=self.module,
                       state_dir=os.path.join(self.state_dir, os.path.splitext(name)[0]) if self.state_dir else None)
         module = os.path.basename(str(opts.get("fc41d") or ""))
         if module:
             if not any(i["name"] == module and i["role"] == "fc41d" for i in images):
                 raise FileNotFoundError(f"no FC41D firmware {module!r} in the firmware folder")
             common["fc41d_firmware"] = os.path.join(self.firmware_dir, module)
+            common["module_ports"] = self.module_ports
         path = os.path.join(self.firmware_dir, name)
         if info["profile"] in PAIRED_TYPES:
             cls = next(c for c, _ in PAIRED_TYPES[info["profile"]] if c.__name__ == info["session"])

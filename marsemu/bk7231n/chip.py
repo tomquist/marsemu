@@ -38,6 +38,7 @@ class Bk7231n:
         self.flash = a(soc.FlashController(m))
         self.wifi = wifi.WifiMac(m, self.icu)
         self.ble = BleCore(m, self.icu)
+        self.sctrl.on_ble_wake = self.ble.wake
         self._vectors()
         #: application installed from the download partition, and the package it came in
         self.updated: Optional[bytes] = None
@@ -96,24 +97,34 @@ def factory_data(wifi_mac: str, ble_mac: str) -> bytes:
 def find_idle_loop(image: bytes, base: int = APP_BASE):
     """Head of FreeRTOS's idle loop: ``vTaskStartScheduler`` keeps the task's name
     and its entry point next to each other in its literal pool."""
-    at = image.find(b"idle\0")
-    while at >= 0:
-        lit = struct.pack("<I", base + at)
-        k = image.find(lit)
-        while k >= 0:
-            if not k & 3:
-                entry = struct.unpack_from("<I", image, k + 4)[0] - base
-                if 0 < entry < len(image) - 0x200 and not entry & 3 and image[entry + 2:entry + 4] == b"\x2d\xe9":
-                    heads = []
-                    for off in range(entry, entry + 0x180, 4):
-                        w = struct.unpack_from("<I", image, off)[0]
-                        if w >> 24 == 0xEA:
-                            d = (w & 0xFFFFFF) - (1 << 24 if w & 0x800000 else 0)
-                            t = off + 8 + 4 * d
-                            if entry < t < off:
-                                heads.append(t)
-                    if heads:
-                        return base + min(heads)
-            k = image.find(lit, k + 1)
-        at = image.find(b"idle\0", at + 1)
+    for name in (b"idle\0", b"IDLE\0"):         # Quectel's build, FreeRTOS's default
+        at = image.find(name)
+        while at >= 0:
+            lit = struct.pack("<I", base + at)
+            k = image.find(lit)
+            while k >= 0:
+                if not k & 3:
+                    entry = struct.unpack_from("<I", image, k + 4)[0] - base
+                    if 0 < entry < len(image) - 0x200 and not entry & 3 and image[entry + 2:entry + 4] == b"\x2d\xe9":
+                        head = _loop_head(image, entry)
+                        if head is not None:
+                            return base + head
+                k = image.find(lit, k + 1)
+            at = image.find(name, at + 1)
     return None
+
+
+def _loop_head(image: bytes, entry: int) -> Optional[int]:
+    """Where the endless loop in the function at ``entry`` starts: the branch that
+    closes it is the last one that goes back."""
+    head = None
+    for off in range(entry, entry + 0x180, 4):
+        w = struct.unpack_from("<I", image, off)[0]
+        if off > entry and w >> 16 == 0xE92D:       # the next function
+            break
+        if w >> 24 == 0xEA:
+            d = (w & 0xFFFFFF) - (1 << 24 if w & 0x800000 else 0)
+            t = off + 8 + 4 * d
+            if entry < t < off:
+                head = t
+    return head

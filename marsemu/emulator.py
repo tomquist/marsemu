@@ -241,11 +241,15 @@ class Emulator:
 
     # ----------------------------------------------------------------- fc41d
     def _make_module(self, network: Network, config: Fc41dConfig) -> Fc41d:
+        given = config.ssid, config.password
         self._read_module_state(config)
         if self._fc41d_firmware is None:
             return Fc41d(self.machine, network, config)
-        from .fc41d.firmware import Fc41dFirmware
-        mod = Fc41dFirmware(self.machine, network, config, self._fc41d_firmware, self.state_dir)
+        from .fc41d.firmware import Fc41dFirmware, is_libretiny, load_image
+        image = load_image(self._fc41d_firmware)
+        if is_libretiny(image):                 # its network is part of the build, not of the state
+            config.ssid, config.password = given
+        mod = Fc41dFirmware(self.machine, network, config, image, self.state_dir)
         self.persist.append(mod)
         return mod
 

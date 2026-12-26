@@ -68,7 +68,9 @@ class DeviceSession:
     def __init__(self, firmware: str, *, load: float = 400.0, soc: float = 50.0, ambient_c: float = 22.0,
                  state_dir: Optional[str] = None, network=None, meter: str = "local", ct_mac: Optional[str] = None,
                  setup: bool = True, speed: float = 1.0, device_type: Optional[str] = None,
-                 uid: Optional[bytes] = None, poll_s: float = 30.0, fc41d_firmware: Optional[str] = None, **device_opts):
+                 uid: Optional[bytes] = None, poll_s: float = 30.0, fc41d_firmware: Optional[str] = None, module: Optional[dict] = None, module_ports=(),
+                 **device_opts):
+        from ..fc41d.module import Fc41dConfig
         from ..fc41d.net import Network
         from ..plant.venus3_cli import DEFAULT_CT_MAC, House, configure_self_consumption, connect_house
 
@@ -102,8 +104,12 @@ class DeviceSession:
             kwargs["uid"] = uid
         if fc41d_firmware:
             kwargs["fc41d_firmware"] = fc41d_firmware
+        if module:
+            kwargs["fc41d"] = Fc41dConfig(**module)
         self.dev = self._build(kwargs, soc=soc, **device_opts)
         self.emu = self.dev.control
+        for host, local, port in module_ports:
+            self.emu.fc41d.forward(port, local, host)
         if not device_type:
             try:
                 from ..cli import image_info
@@ -378,6 +384,8 @@ class DeviceSession:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=10)
+        if hasattr(self.emu.fc41d, "close_forwards"):
+            self.emu.fc41d.close_forwards()
         try:
             self.dev.close()
         except Exception:                                        # noqa: BLE001 - closing is best effort

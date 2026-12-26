@@ -112,6 +112,8 @@ emu.machine.bus.get("GPIOB").set_input(14, 0)                                  #
 of a whole device) runs the Wi-Fi module's own firmware. `emu.fc41d` then is a
 `marsemu.fc41d.firmware.Fc41dFirmware` with the same interface; `emu.fc41d.chip`
 is the module's chip, and the event `module_log` has the lines of its log.
+`emu.fc41d.forward(6053)` opens a port of the module on this computer and returns
+the number it got there.
 
 Profiles (`profiles.py`) collect such settings per device family, including
 factory data (e.g. the device-type index the B2500 derives its MQTT topics
