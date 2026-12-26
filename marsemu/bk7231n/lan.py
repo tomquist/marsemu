@@ -19,6 +19,10 @@ log = logging.getLogger("fc41d.lan")
 
 SYN, FIN, RST, PSH, ACK = 2, 1, 4, 8, 16
 WINDOW = 32768
+#: A router checks that an address is free before it offers it. Without the wait
+#: the module reports its address before its "ready", where a B2500 misses it
+#: and restarts the module for ever.
+OFFER_MS = 1000
 POOL = 0xC6120000
 
 
@@ -308,7 +312,10 @@ class Lan:
         sport, dport, n = struct.unpack_from(">HHH", p)
         data = p[8:n]
         if dport == 67:
-            self._dhcp(data)
+            if data[240:243] == b"\x35\x01\x01":        # a DISCOVER
+                self.after_ms(OFFER_MS, lambda: self._dhcp(data))
+            else:
+                self._dhcp(data)
         elif dport == 53:
             answer = self._dns(data)
             if answer:

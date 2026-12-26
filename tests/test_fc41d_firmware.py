@@ -234,6 +234,11 @@ def test_reconnects_restarts_and_remembers(package, tmp_path):
     t.f.on_tx(b"AT+QRST\r\n")
     t.wait(b"ready", 15)
     t.wait(lambda: t.f.got_ip, 15).run(1.0)
+    t.f.power_off()
+    t.rx.clear()
+    t.f.power_on()
+    t.wait(b"GOT_IP", 15)
+    assert b"ready" in t.rx                     # a B2500 misses an address that comes before it
     t.f.save()
     t = Mcu(package, state_dir=str(tmp_path), ssid="ignored").online()
     has(t, b"kept across power cycles")
