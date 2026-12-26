@@ -6,14 +6,16 @@ from typing import Tuple
 from .module import Fc41dConfig
 
 
-def add_network_options(parser) -> None:
+def add_network_options(parser, ports: bool = True) -> None:
     parser.add_argument("--ssid", default=Fc41dConfig.ssid, help="name of the emulated Wi-Fi network (default %(default)s)")
     parser.add_argument("--wifi-password", default=Fc41dConfig.password, metavar="PASSWORD",
                         help="its WPA2 password, for module firmware with a network built in, such as ESPHome's "
                              "(default %(default)s)")
-    parser.add_argument("--module-port", action="append", default=[], type=module_port, metavar="[[HOST:]PORT:]MODULE_PORT",
-                        help="with --fc41d-firmware: make a TCP port of the module reachable on this computer "
-                             "(6053: ESPHome's API, 8892: its updates; repeatable)")
+    if ports:
+        parser.add_argument("--module-port", action="append", default=[], type=module_port,
+                            metavar="[[HOST:]PORT:]MODULE_PORT",
+                            help="with --fc41d-firmware: make a TCP port of the module reachable on this computer "
+                                 "(6053: ESPHome's API, 8892: its updates; repeatable)")
 
 
 def module_port(spec: str) -> Tuple[str, int, int]:

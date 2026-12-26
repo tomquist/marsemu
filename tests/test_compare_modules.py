@@ -1,0 +1,75 @@
+"""tools/compare_modules.py: the parts that need no firmware."""
+import importlib.util
+import os
+
+import pytest
+
+PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "compare_modules.py")
+
+
+@pytest.fixture(scope="module")
+def tool():
+    spec = importlib.util.spec_from_file_location("compare_modules", PATH)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class Lan:
+    """What _cut() needs of marsemu.bk7231n.lan.Lan."""
+
+    def __init__(self):
+        self.seen = []
+        self.ap = self
+        self.on_ethernet = self._ethernet
+
+    def _ethernet(self, dst, src, ethertype, p):
+        self.seen.append(("out", ethertype))
+
+    def _ip(self, src, dst, protocol, body):
+        self.seen.append(("in", protocol))
+        return True
+
+
+class Fake:
+    def __init__(self):
+        self.m = self
+        self.lan = Lan()
+
+
+def packet(protocol, src, dst):
+    return bytes([0x45]) + bytes(8) + bytes([protocol]) + bytes(10) + src.to_bytes(2, "big") + dst.to_bytes(2, "big")
+
+
+def test_a_cut_drops_only_the_chosen_packets_until_it_heals(tool):
+    d = Fake()
+    heal = tool._cut(d, lambda protocol, ports: protocol == 6 and 8883 in ports)
+    lan = d.lan
+    lan.on_ethernet(b"", b"", 0x0800, packet(6, 50000, 8883))
+    lan._ip(b"", b"", 6, packet(6, 8883, 50000)[20:])
+    assert lan.seen == []
+    lan.on_ethernet(b"", b"", 0x0800, packet(6, 50000, 80))
+    lan.on_ethernet(b"", b"", 0x0806, b"")
+    lan._ip(b"", b"", 17, packet(17, 53, 50000)[20:])
+    assert lan.seen == [("out", 0x0800), ("out", 0x0806), ("in", 17)]
+    heal()
+    lan.on_ethernet(b"", b"", 0x0800, packet(6, 50000, 8883))
+    assert len(lan.seen) == 4
+
+
+def test_errors_are_counted_for_the_command_they_answer(tool):
+    d = Fake()
+    d.transcript = [(0, ">", b"AT+QICLOSE=1\r\n"), (0, "<", b"ERROR\r\n"), (0, ">", b"AT+QVERSION\r\n"),
+                    (0, "<", b"+QVERSION:1\r\nOK\r\n"), (0, ">", b"AT+QIOPEN=0,\"UDP"), (0, ">", b" SERVICE\"\r\n"),
+                    (0, "<", b"\r\nERROR\r\n")]
+    assert tool.failed_commands(d) == {"+QICLOSE=": 1, "+QIOPEN=": 1}
+
+
+def test_the_table_shows_gaps_and_errors_of_one_module_only(tool):
+    results = [{"online": 14.7, "errors": {"+QICLOSE=": 2, "+QSTAST?": 1}, "requests": {"value": "44/45"}},
+               {"online": None, "errors": {"+QSTAST?": 1}}]
+    text = tool.render("x/B2500.bin", ["a/stock.rbl", "b/mine.rbl"], results, ["requests", "wifi_10s"])
+    assert "| online after | 15 s | **never** |" in text
+    assert "| MQTT requests answered | 44/45 | - |" in text
+    assert "| the access point is gone for 10 s | - | - |" in text
+    assert "`AT+QICLOSE=` (stock.rbl)" in text and "QSTAST" not in text

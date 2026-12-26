@@ -375,9 +375,21 @@ esphome logs my-module.yaml --device 127.0.0.1       # the module's own API
   send `AT+QWLANOTA` for a URL that `--http-rule` answers with the build.
 * The build's fallback access point starts, but nothing can join it: an image
   without a network built in stays offline.
-* To compare it with Quectel's firmware, run the same MCU firmware with each
-  and compare the `--at` output. Not everything that looks like a fault
-  of the replacement is one: the MCU's firmware has its own.
+* `tools/compare_modules.py` runs the same MCU firmware with Quectel's and with
+  the replacement and prints a table: how long until it is online, how many
+  requests it answers, and how long it takes to recover from broker, DNS, HTTP
+  and Wi-Fi failures, packet loss and restarts. Run it for every new build:
+
+  ```bash
+  python tools/compare_modules.py B2500.bin --module QUECTEL.rbl --module image_bk7231n_app.ota.rbl \
+      --ssid MyNetwork --wifi-password MyPassword
+  ```
+
+  Not everything that looks like a fault of the replacement is one: the MCU's
+  firmware has its own, and they show with Quectel's module as well.
+* Give each device the profile made for it. The same `cd=` number can mean
+  something else on another device: `cd=28` is a status request on the B2500 and
+  restarts a Venus.
 
 What this can't show: the radio (range, Wi-Fi and Bluetooth sharing the
 antenna), its calibration, the supply voltage, wear of the flash, and how real
