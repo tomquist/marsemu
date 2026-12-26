@@ -41,8 +41,9 @@ class Device:
     def __init__(self, firmware: str, module: str, args):
         from marsemu.emulator import Emulator
         from marsemu.fc41d.module import Fc41dConfig
+        from marsemu.fc41d.options import network_config
         self.e = e = Emulator(firmware, fc41d_firmware=module,
-                              fc41d=Fc41dConfig(ssid=args.ssid, password=args.wifi_password))
+                              fc41d=Fc41dConfig(**network_config(args)))
         self.m = e.fc41d
         self.m.keep_transcript = True
         self.topic = None
@@ -233,21 +234,23 @@ def ble(d: Device, args) -> dict:
 
 
 def fault(d: Device, args, name: str) -> dict:
-    resets = d.e.machine.reset_count
+    resets, before = d.e.machine.reset_count, len(d.published)
     seconds, heal = FAULTS[name](d)
     if seconds:
         d.e.run(seconds)
     heal()
-    t = d.e.time
+    note = ""
     if name == "many_messages":
         d.quiet(3, at_most=args.patience)       # answers to those 30 are none to the requests below
+        note = f"{len(d.published) - before} answers, then "
+    t = d.e.time
     while d.e.time < t + args.patience:
         asked = d.e.time
         if d.answers(3):
             back = asked + d.waited - t
             more = sum(d.answers(3) for _ in range(6))
             resets = d.e.machine.reset_count - resets - (name == "mcu_restarts")
-            return {"value": f"{back:.0f} s" + (f", then {more}/6" if more < 4 else "") +
+            return {"value": f"{note}{back:.0f} s" + (f", then {more}/6" if more < 4 else "") +
                     (f", {resets} MCU resets" if resets else ""), "back": round(back, 1), "after": more, "resets": resets}
     return {"value": "**never**", "back": None}
 
@@ -279,7 +282,8 @@ def run(firmware: str, module: str, args, checks, out: str) -> None:
             pid = os.fork()
             if not pid:
                 try:
-                    d.m.transcript.clear()
+                    # the last command stays: its answer may still be to come
+                    d.m.transcript[:] = [x for x in d.m.transcript if x[1] == ">"][-1:]
                     answer = check(d, args)
                     os.write(w, json.dumps({**answer, "errors": failed_commands(d)}).encode())
                 except BaseException as e:  # noqa: BLE001 - reported in the table

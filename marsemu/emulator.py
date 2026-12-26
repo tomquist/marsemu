@@ -250,7 +250,7 @@ class Emulator:
         if is_libretiny(image):                 # its network is part of the build, not of the state
             config.ssid, config.password = given
         # a Quectel image may be updated to such a build later
-        asked = given if given != (Fc41dConfig.ssid, Fc41dConfig.password) else None
+        asked = given if config.network_given or given != (Fc41dConfig.ssid, Fc41dConfig.password) else None
         mod = Fc41dFirmware(self.machine, network, config, image, self.state_dir, wifi=asked)
         self.persist.append(mod)
         return mod

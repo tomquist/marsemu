@@ -113,6 +113,7 @@ class Fc41dFirmware(Fc41d):
         self._nat: Dict[int, Tuple[str, int]] = {}
         self._forwards: List[socket.socket] = []
         self._clients: Set[socket.socket] = set()
+        self._clients_lock = threading.Lock()
         chip.uart1.on_tx = self._chip_tx
         chip.uart2.on_tx = self._chip_log
         chip.m.reset_hooks.append(self._chip_reset)
@@ -548,21 +549,27 @@ class Fc41dFirmware(Fc41d):
                     client, _ = server.accept()
                 except OSError:
                     return
-                self._clients.add(client)
+                with self._clients_lock:
+                    if server not in self._forwards:        # closed meanwhile
+                        client.close()
+                        return
+                    self._clients.add(client)
                 self.post(lambda c=client: self._outside_client(c, port))
         threading.Thread(target=run, daemon=True).start()
         log.info("the module's port %d is on %s:%d", port, host, server.getsockname()[1])
         return server.getsockname()[1]
 
     def close_forwards(self) -> None:
-        for server in self._forwards:
+        with self._clients_lock:
+            servers, self._forwards = self._forwards, []
+            clients = list(self._clients)
+        for server in servers:
             try:
                 server.shutdown(socket.SHUT_RDWR)       # wakes the thread that waits in accept()
             except OSError:                             # not on every system
                 pass
             server.close()
-        self._forwards.clear()
-        for client in list(self._clients):
+        for client in clients:
             self._close_client(client)
 
     def _close_client(self, client: socket.socket) -> None:

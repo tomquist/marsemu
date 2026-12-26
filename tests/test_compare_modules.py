@@ -1,6 +1,7 @@
 """tools/compare_modules.py: the parts that need no firmware."""
 import importlib.util
 import os
+import types
 
 import pytest
 
@@ -110,3 +111,30 @@ def test_only_an_answer_in_time_counts(tool):
     gaps = {round(b - a, 1) for a, b in zip(d.e.asked, d.e.asked[1:])}
     assert min(gaps) >= 1.4 and len(gaps) > 4               # staggered, not on the heels of the answer
     assert tool.requests(slow(tool, 2.5), args)["answered"] == 0
+
+
+def test_an_answer_that_was_due_belongs_to_its_command(tool):
+    d = slow(tool, 1)
+    d.m = types.SimpleNamespace(transcript=[(0, ">", b"AT+QFOO=1\r\n"), (0.1, "<", b"ERROR\r\n")])
+    assert tool.failed_commands(d) == {"+QFOO=": 1}
+
+
+@pytest.mark.parametrize("lost, value", [(0, "30 answers, then 1 s"), (29, "1 answers, then 1 s")])
+def test_a_burst_that_is_answered_is_not_a_slow_recovery(tool, lost, value):
+    d = slow(tool, 0.6)
+    d.m = types.SimpleNamespace(cfg=types.SimpleNamespace(mqtt_recv_gap_ms=200))
+    d.e.machine = types.SimpleNamespace(reset_count=1)
+    inject = d.e.mqtt_inject
+
+    def burst(topic, payload):
+        inject(topic, payload)
+        if len(d.e.asked) <= 30:
+            d.e.due[-1] = d.e.time + 0.6 * len(d.e.asked)
+            if len(d.e.asked) > 30 - lost:
+                d.e.due.pop()
+        return True
+    d.e.mqtt_inject = burst
+
+    class args:
+        patience = 60
+    assert tool.fault(d, args, "many_messages")["value"] == value

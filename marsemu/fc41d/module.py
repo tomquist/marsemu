@@ -82,6 +82,8 @@ class Fc41dConfig:
     ble_mac: str = "c8:47:8c:00:00:02"
     ssid: str = "EmuNet"
     password: str = "emulator"
+    #: these two were asked for: a build with its own network gets them, whatever the saved state says
+    network_given: bool = False
     rssi: int = -48
     ip: str = "192.168.1.50"
     gateway: str = "192.168.1.1"

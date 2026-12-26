@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional
 
 from ..fc41d.module import Fc41dConfig
-from ..fc41d.options import add_network_options, forward_ports
+from ..fc41d.options import add_network_options, forward_ports, network_config
 
 log = logging.getLogger("emu.venus3")
 
@@ -544,8 +544,8 @@ def cmd_venus3(args) -> int:
     v = cls(*images, pack=pack, stage=stage, realtime=args.realtime,
             control_kwargs={"network": net, "state_dir": args.state_dir, "external_module": args.module_serial,
                             "fc41d_firmware": args.fc41d_firmware,
-                            "fc41d": Fc41dConfig(ble_mac=args.ble_mac, wifi_mac=args.wifi_mac, ssid=args.ssid,
-                                                 password=args.wifi_password)},
+                            "fc41d": Fc41dConfig(ble_mac=args.ble_mac, wifi_mac=args.wifi_mac,
+                                                 **network_config(args))},
             parallel=not args.serial, **extra)
     mppt = getattr(v, "mppt", None)
     set_pv = v.set_pv if hasattr(v, "set_pv") else (mppt.set_pv if mppt else None)

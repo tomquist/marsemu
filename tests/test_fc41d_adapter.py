@@ -1,4 +1,5 @@
 """What surrounds the FC41D's own firmware: its flash, updates, bus and the servers' ends (no firmware needed)."""
+import argparse
 import socket
 import ssl
 import struct
@@ -15,7 +16,7 @@ from marsemu.core.machine import Machine
 from marsemu.fc41d.firmware import Fc41dFirmware, UnsupportedModuleFirmware, image_version, load_image, with_checksum
 from marsemu.fc41d.module import Fc41dConfig, MqttSession, cert_checksum
 from marsemu.fc41d.net import Network
-from marsemu.fc41d.options import module_port
+from marsemu.fc41d.options import add_network_options, module_port, network_config
 from marsemu.periph import n32g45x
 
 
@@ -419,6 +420,29 @@ def test_an_update_to_a_build_with_its_own_network_gets_the_asked_one():
     f.chip.updated = image(b"LibreTiny v1")
     f._chip_reset()
     assert (f.cfg.ssid, f.cfg.password) == ("MyNetwork", "MyPassword")
+
+
+def test_the_default_network_can_be_asked_for():
+    parser = argparse.ArgumentParser()
+    add_network_options(parser)
+    assert network_config(parser.parse_args([])) == {"ssid": Fc41dConfig.ssid, "password": Fc41dConfig.password,
+                                                     "network_given": False}
+    asked = network_config(parser.parse_args(["--ssid", Fc41dConfig.ssid]))
+    assert asked["network_given"] and Fc41dConfig(**asked).ssid == Fc41dConfig.ssid
+
+
+def test_a_client_that_connects_while_the_ports_close_is_let_go():
+    f = module()
+    port = f.forward(6053)
+    with f._clients_lock:                       # the accepting thread is about to register it
+        s = socket.create_connection(("127.0.0.1", port))
+        time.sleep(0.1)
+        servers, f._forwards = f._forwards, []
+    s.settimeout(5)
+    assert s.recv(10) == b"" and not f._clients
+    s.close()
+    for server in servers:
+        server.close()
 
 
 def test_connected_clients_are_let_go_with_the_ports():

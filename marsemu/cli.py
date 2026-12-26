@@ -15,7 +15,7 @@ import time
 from . import __version__
 from .emulator import Emulator
 from .fc41d.module import Fc41dConfig
-from .fc41d.options import add_network_options, forward_ports
+from .fc41d.options import add_network_options, forward_ports, network_config
 from .fc41d.net import Network
 from .profiles import PROFILES, default_device_type, detect, find_type_tables, load_base, ota_header, strip_header
 
@@ -425,8 +425,8 @@ def cmd_run(args) -> int:
             st, _, body = resp.partition(":")
             status, body = int(st or 200), body.encode()
         net.add_http_rule(pat, status, body)
-    cfg = Fc41dConfig(version=args.fc41d_version, ble_mac=args.ble_mac, wifi_mac=args.wifi_mac, ssid=args.ssid,
-                      password=args.wifi_password, wifi_provisioned=not args.no_wifi)
+    cfg = Fc41dConfig(version=args.fc41d_version, ble_mac=args.ble_mac, wifi_mac=args.wifi_mac,
+                      **network_config(args), wifi_provisioned=not args.no_wifi)
     emu = Emulator(args.firmware, profile=args.profile, network=net, fc41d=cfg, state_dir=args.state_dir,
                    uid=bytes.fromhex(args.uid) if args.uid else None, watchdog=not args.no_watchdog,
                    fc41d_uart=args.fc41d_uart, device_type=args.device_type,
@@ -627,7 +627,7 @@ def cmd_ui(args) -> int:
                 network=lambda: Network(mqtt=args.mqtt, broker=broker, broker_auth=auth),
                 defaults={"pv": [float(x) for x in args.pv.split(",")], "load": args.load, "soc": args.soc,
                           "speed": args.speed},
-                module={"ssid": args.ssid, "password": args.wifi_password}, module_ports=args.module_port)
+                module=network_config(args), module_ports=args.module_port)
     serve(app, args.host, args.port)
     shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     print(f"marsemu dashboard at http://{shown}:{args.port}/  (firmware folder: {fw_dir})", flush=True)

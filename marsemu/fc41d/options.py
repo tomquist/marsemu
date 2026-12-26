@@ -7,15 +7,22 @@ from .module import Fc41dConfig
 
 
 def add_network_options(parser, ports: bool = True) -> None:
-    parser.add_argument("--ssid", default=Fc41dConfig.ssid, help="name of the emulated Wi-Fi network (default %(default)s)")
-    parser.add_argument("--wifi-password", default=Fc41dConfig.password, metavar="PASSWORD",
+    parser.add_argument("--ssid", help=f"name of the emulated Wi-Fi network (default {Fc41dConfig.ssid})")
+    parser.add_argument("--wifi-password", metavar="PASSWORD",
                         help="its WPA2 password, for module firmware with a network built in, such as ESPHome's "
-                             "(default %(default)s)")
+                             f"(default {Fc41dConfig.password})")
     if ports:
         parser.add_argument("--module-port", action="append", default=[], type=module_port,
                             metavar="[[HOST:]PORT:]MODULE_PORT",
                             help="with --fc41d-firmware: make a TCP port of the module reachable on this computer "
                                  "(6053: ESPHome's API, 8892: its updates; repeatable)")
+
+
+def network_config(args) -> dict:
+    """The :class:`Fc41dConfig` fields for these options."""
+    return {"ssid": Fc41dConfig.ssid if args.ssid is None else args.ssid,
+            "password": Fc41dConfig.password if args.wifi_password is None else args.wifi_password,
+            "network_given": args.ssid is not None or args.wifi_password is not None}
 
 
 def module_port(spec: str) -> Tuple[str, int, int]:

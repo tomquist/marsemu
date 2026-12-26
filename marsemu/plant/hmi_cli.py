@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
-from ..fc41d.options import add_network_options
+from ..fc41d.options import add_network_options, network_config
 
 log = logging.getLogger("emu.hmi")
 
@@ -128,7 +128,7 @@ def cmd_hmi(args) -> int:
               grid_v=args.grid_v, grid_hz=args.grid_hz, ambient_c=args.temp, realtime=args.realtime,
               control_kwargs={"network": net, "state_dir": args.state_dir, "external_module": args.module_serial,
                             "fc41d_firmware": args.fc41d_firmware,
-                            "fc41d": Fc41dConfig(ssid=args.ssid, password=args.wifi_password)})
+                            "fc41d": Fc41dConfig(**network_config(args))})
     e = dev.control
     forward_ports(e, args.module_port)
     if args.ble_port:
