@@ -309,6 +309,7 @@ def test_tls_ends_here_with_a_certificate_for_the_asked_name():
     stream, got = Stream(conn), []
     stream.on_data = got.append
     ctx = ssl.create_default_context(cadata=server_certificate(conn.host))
+    ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN   # trust it without its issuer (the default from Python 3.13)
     inp, out = ssl.MemoryBIO(), ssl.MemoryBIO()
     client = ctx.wrap_bio(inp, out, server_hostname=conn.host)
     for _ in range(6):
