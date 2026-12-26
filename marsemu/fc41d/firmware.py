@@ -403,13 +403,7 @@ class Fc41dFirmware(Fc41d):
         if len(a) >= 2:
             self._sess(a[1]).cfg[unq(a[0])] = a[2:]
 
-    def see_QHTTPGET(self, a):
-        self._net_used()
-
-    see_QHTTPPOST = see_QHTTPGET
-
     def see_QMTOPEN(self, a):
-        self._net_used()
         s = self._sess(a[0])
         s.host, s.port = unq(a[1]), int(a[2])
 
@@ -423,7 +417,6 @@ class Fc41dFirmware(Fc41d):
         self.emit("ota", url)
 
     def see_QIOPEN(self, a):
-        self._net_used()
         num = [int(x) if x.isdigit() else 0 for x in a[3:6]] + [0, 0, 0]
         s = Socket(int(a[0]), unq(a[1]).upper(), unq(a[2]) if len(a) > 2 else "", *num[:3])
         self.sockets[s.sid] = s
@@ -483,11 +476,6 @@ class Fc41dFirmware(Fc41d):
         self.got_ip = True
         self.ip_t = self.m.clock.seconds
         self.emit("wifi", "got_ip")
-        self.later(self.cfg.wifi_reannounce_ms, self._reannounce_check, "wifi-re")
-
-    def _reannounce(self) -> None:
-        # the access point throws the module out once; it reconnects and says so
-        self.ap.disconnect()
 
     def wifi_disconnect(self) -> None:
         self.ap.disconnect()
@@ -500,7 +488,6 @@ class Fc41dFirmware(Fc41d):
 
     # -------------------------------------------------------------- connections
     def _tcp(self, conn: TcpConnection) -> None:
-        self._net_used()
         host, port = conn.host, conn.local[1]
         for s in self.mqtt.values():
             if s.host.lower() == host and s.port == port and s.idx not in self.brokers:

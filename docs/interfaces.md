@@ -339,6 +339,9 @@ there. What to know:
   updated until you give another package. A firmware that checks signatures
   (202506241541 and later) takes only a signed package, such as the HMI-5's
   202512040649, and answers `ERROR` to others.
+* The module is on the network about two seconds after it starts, and firmware
+  that misses the message goes online at its own next try. The Jupiter's (143)
+  takes about 95 virtual seconds for that; with the model, marsemu repeats the message.
 * The first start of a module takes a few seconds longer: marsemu stores the
   Wi-Fi network with the module's own commands, as the app would have.
 * The module adds about 0.4 s of computing per virtual second while it joins
