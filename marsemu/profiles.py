@@ -269,10 +269,10 @@ def set_b2500_soc(emu, soc_pct: float) -> bool:
 
 register(Profile(
     "b2500-v1", "Saturn/B2500 v1 (HMB-x), N32G452, bootloader + app at 0x08002800",
-    device_type="HMB-1", flash_kb=256, setup=[seed_b2500_v1_config, seed_b2500_config]))
+    device_type="HMB-1", flash_kb=256, fc41d_power=("C", 15), setup=[seed_b2500_v1_config, seed_b2500_config]))
 register(Profile(
     "b2500-v2", "Saturn/B2500 v2 (HMA/HMF/HMK-x), N32G452, bootloader + app at 0x08002800",
-    device_type="HMA-1", flash_kb=256, setup=[seed_hma_record, seed_b2500_config]))
+    device_type="HMA-1", flash_kb=256, fc41d_power=("C", 15), setup=[seed_hma_record, seed_b2500_config]))
 register(Profile(
     "b2500-v3", "B2500 v2 hardware revision with app at 0x08007800 (HMA V222+, HMJ-x)",
     device_type="HMA-1", flash_kb=256, fc41d_power=("C", 15), setup=[seed_hma_record, seed_b2500_config]))
