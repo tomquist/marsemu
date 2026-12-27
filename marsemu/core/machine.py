@@ -495,6 +495,7 @@ class Machine:
         self.exc_count += 1
         if self._skip:                      # it interrupts a wait
             self._end_skip()
+            self._stall_ev.cancel()         # else it ends the next one early
         uc = self.uc
         nv = self.nvic
         r = self.rr_many(ENTRY_REGS)
@@ -763,8 +764,9 @@ class Machine:
         effects, would do nothing for ``turns`` turns of ``period`` cycles but
         count down register number ``counter`` (of :data:`ALL_REGS`; or several, a
         tuple), if any, and the ``words`` of RAM at these addresses: the CPU
-        sleeps instead, and the counters get what the turns take off."""
-        if turns > 0 and self.running and not self._early and not self.nvic.pend_set:
+        sleeps instead, and the counters get what the turns take off.  An interrupt
+        that is masked, or not urgent enough for the running handler, doesn't end that."""
+        if turns > 0 and self.running and not self._early:
             self.stall(turns * period, load=True)
             regs = counter if isinstance(counter, tuple) else () if counter is None else (counter,)
             self._skip = (self.clock.cycles, period, turns, regs, words)
@@ -804,6 +806,7 @@ class Machine:
         self._stall_until = 0
         if self._skip:
             self._end_skip()
+            self._sleeping = False
         if self._stalled:
             self._stalled = False
             self._sleeping = False
@@ -935,6 +938,9 @@ class Machine:
                 self._early_pc = None
                 if self._stop or self._reset_req or self._sleeping or self._locked:
                     return True
+                if self._skip:
+                    self._stall_req = False
+                    return True
             self.clock.advance(self.cpi)
             nxt = self.nvic.best_pending(self._exec_priority()) if self.nvic.pend_set else None
             if nxt is not None:
@@ -1030,6 +1036,9 @@ class Machine:
                 target = min(self._flash_until, nd if nd is not None else self._flash_until)
                 clock.cycles = max(clock.cycles + 1, target if end is None else min(target, end))
                 continue
+            if self._skip:
+                self._sleeping = True       # also with an interrupt pending that can't be taken now
+                self._stall_req = False
             if self._sleeping:
                 # WFI: jump to the next timed event (or end of budget)
                 target = nd if nd is not None else end
@@ -1138,7 +1147,7 @@ class Machine:
                     self._early_pc = None
                     if self._stall_req:
                         self._stall_req = False
-                        if not self.nvic.pend_set and not self._stop and not self._reset_req:
+                        if not self.nvic.pend_set and not self._stop and not self._reset_req and not self._skip:
                             self._sleeping = self._stalled = True
                     break
                 if npc in table:

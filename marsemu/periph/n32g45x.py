@@ -1823,9 +1823,9 @@ class I2c(Base):
         self._ack_next = False      # ACKEN when the byte on the bus began, for ACKPOS
         self._acks = False          # ACKEN was set since the block is on
         self._seen = 0              # STS1 when it was last read
-        self._polled: dict = {}     # polling loops: register -> what the last turn looked like
+        self._polled: dict = {}     # polling loops: as in _loops -> what the last turn looked like
         self._tries = 0
-        self._loops: dict = {}      # recognised ones: (register, status, SP, LR, PC) -> see _skip
+        self._loops: dict = {}      # recognised ones: (register, status, SP, LR, PC) -> (cycles, counters)
 
     def pclk(self) -> int:
         """The block's APB clock, from the RCC prescalers."""
@@ -1860,7 +1860,7 @@ class I2c(Base):
             self._seen = v
         elif off == self.STS2:
             s1 = self.regs.get(self.STS1, 0)
-            if s1 & self.ADDRF and (self._seen & self.ADDRF or not self.m.strict):
+            if s1 & self._seen & self.ADDRF:    # not one that came in after the read of STS1
                 self.regs[self.STS1] = s1 & ~self.ADDRF
                 self._go()
         return v
@@ -2138,54 +2138,51 @@ class I2c(Base):
     def _wait_polled(self, off: int) -> None:
         """A loop that does nothing but wait for the bus need not run (see
         :meth:`Usart._wait_polled`): three turns a few instructions apart that find
-        the same status.  Its time-out counts down in registers or in RAM near an
-        address that a register holds, the way the vendors' code does it; one that
-        cannot be seen does not run out.  On the chip a turn takes longer than the
+        the same status, in a handler too.  Its time-out counts down in registers or
+        in RAM near an address that a register holds, the way the vendors' code does
+        it; one that cannot be seen does not run out.  On the chip a turn takes longer than the
         one cycle per instruction here: twice that and an APB access (an estimate)."""
         m = self.m
-        if not m.running or m.nvic.active:
+        if not m.running:
             return
         # what a loop may look at, whichever register it reads now
         s = self.regs.get(self.STS1, 0), self.regs.get(self.STS2, 0), self.regs.get(self.CTRL1, 0)
-        call = (off, s, *m.rr_many(ALL_REGS[13:]))      # with SP, LR and PC
-        loop = self._loops.get(call)
-        if loop is not None:                            # seen before: it waits with this status
-            self._skip(*loop)
-            return
-        if self._tries > 40:
-            return
-        self._tries += 1
         now, regs = m.now(), m.rr_many(ALL_REGS)
-        last = self._polled.get(off)
-        step = now - last[0] if last is not None and last[2] == s and last[1][13:] == regs[13:] else 0
+        call = (off, s, *regs[13:])                     # with SP, LR and PC
+        loop, last = self._loops.get(call), self._polled.get(call)
+        if loop is None:
+            if self._tries > 40:
+                return
+            self._tries += 1
+        step = now - last[0] if last is not None else 0
         if step > 200:
             step = 0
-        if not step or step != last[3]:
-            self._polled[off] = now, regs, s, step, self._ram_near(regs) if step else None
+        if loop is not None:                            # seen before: it waits with this status
+            ram = {a: m.r32(a) for a in loop[2]}
+        else:
+            ram = self._ram_near(regs) if step else {}
+        self._polled[call] = now, regs, step, ram
+        if not step:
             return
-        ram = last[4]
-        counters = tuple(i for i in range(13) if last[1][i] - regs[i] == 1)
-        words = tuple(a for a, w in self._ram_near(regs).items() if ram.get(a, w) - w == 1)
-        self._polled.clear()
-        if len(self._loops) > 100:
-            self._loops.clear()
-        self._loops[call] = loop = (2 * step + 3 * m.clock.hz // self.pclk(), counters, words,
-                                    self._apart(counters, words)[1])
-        self._skip(*loop)
-
-    def _apart(self, counters: tuple, words: tuple) -> Tuple[int, list]:
-        """The lowest of the counters, and how far each is above it."""
-        m = self.m
-        v = [m.rr(ALL_REGS[i]) for i in counters] + [m.r32(a) for a in words]
-        low = min(v, default=1 << 32)
-        return low, [x - low for x in v]
-
-    def _skip(self, period: int, counters: tuple, words: tuple, apart: list) -> None:
-        turns = (self._ev.when - self.m.clock.cycles) // period     # the wait counts from the slice's start
+        if loop is None:
+            if step != last[2]:
+                return
+            if len(self._loops) > 100:
+                self._loops.clear()
+            self._loops[call] = loop = (
+                step, tuple(i for i in range(13) if last[1][i] - regs[i] == 1),
+                tuple(a for a, w in ram.items() if last[3].get(a, w) - w == 1))
+        # The place alone doesn't tell: a shared function may wait for a flag that is there
+        # already, or for a caller that counts elsewhere.  So the turn before has to fit.
+        known, counters, words = loop
+        if step != known or any(last[1][i] - regs[i] != 1 for i in counters) \
+                or any(last[3].get(a, 0) - ram[a] != 1 for a in words):
+            return
+        period = 2 * step + 3 * m.clock.hz // self.pclk()
+        turns = -(-(self._ev.when - m.clock.cycles) // period)      # the wait counts from the slice's start
         if turns > 2:
-            low, now_apart = self._apart(counters, words)
-            if now_apart == apart:      # else the first turn, which has not loaded them yet
-                self.m.skip_loop(period, min(turns, low - 2), counters, words)
+            left = min([regs[i] for i in counters] + [ram[a] for a in words], default=1 << 32)
+            m.skip_loop(period, min(turns, left - 2), counters, words)
 
     def _ram_near(self, regs) -> Dict[int, int]:
         """The words of RAM that a loop may keep its counter in: behind the registers' addresses."""
@@ -2293,6 +2290,8 @@ class Spi(Base):
             v = self._configure(v)
         old = self.regs.get(off, 0)
         self.regs[off] = v
+        if off == 0x04 and v & ~old & 1:
+            self._fetch_unread()
         if off == 0x04 and v & ~old & 2 and self.dma_tx is not None:
             self.dma_tx.request()
 
@@ -2310,6 +2309,9 @@ class Spi(Base):
             self.m.violation("spi", self.name + " fault", f"{self.name} is enabled as a master with SSMEN but without "
                              "SSEL: a mode fault turns it off")
             self.update_irq()
+        elif self.m.strict and v & 0x40 and self.regs.get(0x00, 0) & 0x40 and (v ^ self.regs[0x00]) & 0x800:
+            self.m.violation("spi", self.name + " DATFF", f"{self.name}: the firmware changes the frame size (DATFF) "
+                             "while the block is enabled")
         was, self._on, self._wide = self._on, v & 0x44 == 0x44, bool(v & 0x800)
         if self._on and not was and self.m.strict and self.dma_tx is not None:
             self.regs[0x00] = v
@@ -2333,11 +2335,18 @@ class Spi(Base):
     def _received(self, data) -> None:
         """Frames came in: to the receive DMA channel if one is on, else to DAT."""
         ch = self.dma_rx if self.regs.get(0x04, 0) & 1 else None
+        rest = data
         if ch is not None and ch.active() and ch.paddr == self.base + 0x0C:
-            self.regs[0x0C] = data[-1]
+            if ch.ndtx or not self.F1_RULES:
+                self.regs[0x0C] = data[-1]
             self.regs[0x08] = self.regs.get(0x08, 0) | 2
+            # what a finished channel does not fetch any more stays in DAT (N32G45x)
+            rest = data[ch.ndtx:] if self.F1_RULES and not ch.cfg() & 0x20 else ()
             ch.push_many(data)
+        if not rest:
+            pass
         elif self.F1_RULES:                     # DAT keeps what is unread
+            data = rest
             sts = self.regs[0x08]
             if not sts & 1:
                 self.regs[0x0C] = data[0]
@@ -2372,6 +2381,16 @@ class Spi(Base):
 
     def dma_to_memory(self, ch) -> None:
         self.dma_rx = ch        # filled by what the transmit side clocks in
+        self._fetch_unread()
+
+    def _fetch_unread(self) -> None:
+        """A frame that nobody read is the first that the receive DMA channel fetches."""
+        ch = self.dma_rx
+        if self.regs[0x08] & 1 and self.regs.get(0x04, 0) & 1 and self.F1_RULES and ch is not None and ch.active() \
+                and ch.ndtx and ch.paddr == self.base + 0x0C:
+            self.regs[0x08] &= ~1
+            self._over_read = True
+            ch.push(self.regs.get(0x0C, 0))
 
 
 # --------------------------------------------------------------------------- IWDG

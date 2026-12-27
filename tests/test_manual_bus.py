@@ -126,6 +126,16 @@ def test_i2c_flags_come_when_the_bus_is_done(monkeypatch):
     assert b.r(STS1) == 0 and b.r(STS2) == 0 and b.slave.log == ["w", "stop"]
 
 
+def test_an_address_flag_that_comes_between_the_reads_of_sts1_and_sts2_is_not_lost(monkeypatch):
+    b = Bus(monkeypatch)
+    b.w(CTRL1, EN | ACK | START)
+    b.bits(1)
+    b.w(DAT, 0xA0)
+    assert b.r(STS1) == 0
+    b.bits(9)
+    assert b.r(STS2) == 7 and b.r(STS1) == 0x82 and b.r(STS2) == 7 and b.r(STS1) == 0x80
+
+
 # wait until STARTBF is set or r2 (or the word at r1) has counted down: r4 = 2 or 1
 IN_REGISTER = bytes.fromhex("0848 0949 094a 0160 4369 db07 03d4 013a fad1 0124 fee7 0224 fee7".replace(" ", ""))
 IN_RAM = bytes.fromhex("0848 0949 094a 0160 0949 0a60 4369 db07 05d4 0a68 013a 0a60 f8d1 0124 fee7 0224 fee7"
@@ -143,6 +153,67 @@ def test_a_polling_loop_with_a_time_out_that_is_too_short_fails(code, limit, res
     left = m.r32(RAM) if code is IN_RAM else m.reg("r2")
     assert left == 0 if result == 1 else 1700 < left < 1990
     assert m.bus.get("I2C1").regs[STS1] == 1
+
+
+# two reads of STS1 in a turn, as HAL's drivers do it: STARTBF (r4 = 2) or ACKFAIL, else r2 counts down (r4 = 1)
+TWO_READS = struct.pack("<16H", 0x4808, 0x4909, 0x4A09, 0x6001, 0x6943, 0x07DD, 0xD406, 0x6943, 0x055D, 0xD401,
+                        0x3A01, 0xD1F7, 0x2401, 0xE7FE, 0x2402, 0xE7FE)
+
+
+def time_out_of_100(code, before=b""):
+    """A machine with ``code``, whose time-out of 100 turns is long enough on the chip for a start at 100 kHz, but
+    not if a turn takes one cycle per instruction."""
+    return machine(code=before + code.ljust(0x24, b"\0") + struct.pack("<4I", 0x40005400, EN | ACK | START, 100, RAM))
+
+
+def test_a_polling_loop_that_reads_the_status_twice_is_recognised():
+    m = time_out_of_100(TWO_READS)
+    m.run(cycles=20_000)
+    assert m.reg("r4") == 2
+
+
+def test_a_polling_loop_in_a_handler_is_recognised():
+    m = time_out_of_100(SPIN)
+    m.load_flash(struct.pack("<16I", 0x20010000, 0x08000201, *[0x08000101] * 14).ljust(0x100, b"\xff")
+                 + IN_REGISTER.ljust(0x24, b"\0") + struct.pack("<4I", 0x40005400, EN | ACK | START, 100, RAM)
+                 .ljust(0x100 - 0x24, b"\xff") + b"\x00\xdf" + SPIN)          # svc 0
+    m.reset()
+    m.run(cycles=20_000)
+    assert m.nvic.active == [11] and m.reg("r4") == 2
+
+
+@pytest.mark.parametrize("exits", [False, True])
+@pytest.mark.parametrize("when", [20, 700])
+def test_a_masked_interrupt_does_not_disturb_a_polling_loop(when, exits):
+    m = time_out_of_100(IN_REGISTER, b"\x72\xb6\x00\xbf")                   # cpsid i ; nop
+    if exits:                                               # the way whole images are run
+        m.install_unmask_exits(m.read(0x08000100, 0x24) + b"\x62\xb6", 0x08000100)
+    m.nvic.enabled[16 + 40] = True
+    m.clock.at(when, lambda: m.nvic.set_pending(16 + 40))
+    m.run(cycles=20_000)
+    assert m.reg("r4") == 2 and m.nvic.pending[16 + 40]
+    assert 20 < m.reg("r2") < 60                            # each skipped turn was taken off once
+
+
+def test_a_known_polling_loop_whose_flag_is_there_does_not_sleep():
+    """One place waits for BSF and RXDATNE in turn; the status is the same when RXDATNE is there already."""
+    # ldr r2,[r0,#STS2] ; r1 = BSF ; loop: ldr r3,[r0,#STS1] ; tst r3,r1 ; beq loop ; ldr r3,[r0,#DAT] ; eors r1,r5 ; b loop
+    m = machine(code=struct.pack("<10HI", 0x4804, 0x6982, 0x2104, 0x2544, 0x6943, 0x420B, 0xD0FC, 0x6903, 0x4069, 0xE7F9,
+                                 0x40005400))
+    i2c = m.bus.get("I2C1")
+    i2c.devices[0x50] = Slave()
+    for off, v in ((CLKCTRL, 720), (CTRL1, EN), (CTRL1, EN | ACK | START), (DAT, 0xA1)):
+        i2c.write32(off, v)
+    i2c.read32(STS1)
+    times, read = [], i2c.read32
+
+    def read32(off):
+        if off == DAT:
+            times.append(m.now())
+        return read(off)
+    i2c.read32 = read32
+    m.run(cycles=20 * 9 * BIT)
+    assert len(times) >= 18 and max(b - a for a, b in zip(times[::2], times[1::2])) < 50
 
 
 def test_a_polling_loop_that_has_what_it_waits_for_goes_on():
@@ -477,6 +548,25 @@ def test_spi_keeps_two_frames_going(monkeypatch):
     assert spi.read32(0x08) == 0x42 and spi.read32(0x0C) == 0x23
 
 
+def test_spi_receive_dma_fetches_an_unread_frame_first():
+    m = machine()
+    spi = spi1(m)
+    spi.write32(0x0C, 0x9F)                                 # a command whose answer nobody reads
+    spi.write32(0x04, 3)
+    d, off = dma(m, 2, 0x80 | 1, 2, spi.base + 0x0C)
+    assert d.read32(off + 4) == 1 and spi.read32(0x08) == 2
+    d.write32(0x08 + 0x14 * 2 + 12, RAM + 0x100)
+    for i, v in ((4, 2), (8, spi.base + 0x0C), (0, 0x80 | 0x10 | 1)):
+        d.write32(0x08 + 0x14 * 2 + i, v)
+    m.clock.cycles += 2 * spi.frame_cycles()
+    m.clock.run_due()
+    assert m.read(RAM, 2) == b"\x21\x22"                    # one behind, as on the chip
+    assert spi.read32(0x08) & 1 and spi.read32(0x0C) == 0x23    # the finished channel leaves it
+    spi.write32(0x0C, 0)
+    spi.write32(0x0C, 0)
+    assert spi.read32(0x08) & 0x41 == 0x41 and spi.read32(0x0C) == 0x24
+
+
 def test_spi_with_16_bit_frames():
     for lsb_first, order in ((0, [0x12, 0x34]), (0x80, [0x34, 0x12])):
         m = machine()
@@ -514,6 +604,8 @@ def test_strict_spi_master_without_ssel_is_a_mode_fault():
     assert spi.read32(0x08) & 0x20 and spi.read32(0x00) == 0x200 and len(m.violations()) == 1
     spi.write32(0x00, MASTER)
     assert not spi.read32(0x08) & 0x20 and spi.read32(0x00) == MASTER
+    spi.write32(0x00, MASTER | 0x800)                       # the frame size, while enabled
+    assert len(m.violations()) == 2
 
 
 def test_the_stm32_spi_keeps_its_own_rules():

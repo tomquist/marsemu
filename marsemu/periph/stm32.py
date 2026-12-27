@@ -319,12 +319,13 @@ class UsartV2(n32.Usart):
         return {irq: on}
 
 
-# --------------------------------------------------------------------------- I2C (v2)
+# --------------------------------------------------------------------------- SPI (v2)
 class SpiV2(n32.Spi):
     """The newer STM32 SPI: receive FIFO and other frame-size bits, so none of the N32's rules."""
     F1_RULES = False
 
 
+# --------------------------------------------------------------------------- I2C (v2)
 class I2cV2(Base):
     def __init__(self, machine, name, base):
         self.devices: Dict[int, I2cDevice] = {}

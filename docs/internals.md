@@ -90,6 +90,7 @@ How exact the DMA, the ADC and the serial blocks are:
   gives; transmit DMA waits for its request bit. A frame the CPU writes to the
   data register takes no time, unless the previous answer is unread: then (N32G45x) it
   ends after its time, and if the answer is still unread it is lost and sets `OVER`.
+  An unread frame is also the first that a receive DMA channel fetches.
   Not modelled: hardware NSS, receive-only and one-wire modes, CRC, slave mode.
 * **UART transmit**: a byte takes its time on the line and arrives at the other end
   when its frame ends. TXE is set while the data register (the 8-byte FIFO of the newer
@@ -168,10 +169,11 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   as shipped firmware loses some then), and so are those that arrive while the receiver is off.
 * *I2C*: a disabled block (`EN`) ignores starts and data; there is no start with `CLKFREQ`
   outside 2 to 36 or too small a `CLKCTRL` (a `CLKFREQ` that is not the APB clock is a
-  note); `CLKCTRL` and `TMRISE` can only be written while disabled; `STARTBF` and `ADDRF`
-  need their read of `STS1`, else the bus stands still; a read that ends without a NACK is
-  listed; an address where marsemu knows no device is not acknowledged (a note).
-* *SPI*: no frame without `SPIEN` and `MSEL`; `SSMEN` without `SSEL` is a mode fault.
+  note); `CLKCTRL` and `TMRISE` can only be written while disabled; `STARTBF` needs its read
+  of `STS1`, and data wait until `ADDRF` is cleared, else the bus stands still; a read that
+  ends without a NACK is listed; an address where marsemu knows no device is not acknowledged (a note).
+* *SPI*: no frame without `SPIEN` and `MSEL`; `SSMEN` without `SSEL` is a mode fault; the frame
+  size (`DATFF`) can only change while disabled.
 * *unmodelled*: a wait loop ended only because marsemu made up a register's value; an
   address at which it knows no peripheral is a note.
 * *power stage* (B2500): an enable pin counts only as an output of the port, and
