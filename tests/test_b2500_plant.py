@@ -612,7 +612,7 @@ def test_extension_packs_and_inverters_can_be_unplugged(b2500_bench):
 
 
 @pytest.mark.parametrize("name,value", [("cell15", 3000), ("cell1", "nack"), ("cell1", True), ("cell1", 9000), ("ext1", "off"),
-                                        ("afe", 5), ("pv_v0", 4096), ("ntc1", "nan"), ("current", [1]), ("volts", 1)])
+                                        ("afe", 5), ("pv_v0", 4096), ("ntc1", "nan"), ("current", [1]), ("ntc1", [1]), ("volts", 1)])
 def test_unknown_faults_are_refused(b2500_bench, name, value):
     b = b2500_bench()
     with pytest.raises(ValueError, match=name):
@@ -739,3 +739,25 @@ def test_dashboard_snapshot_agrees_with_status(b2500_file):
         assert sorted(snap["mcu"]["adc"].values()) == sorted(st["adc"].values())
     finally:
         s.stop()
+
+
+def test_ambient_reaches_the_extension_packs(b2500_file, monkeypatch):
+    from marsemu.ui.session import B2500Session
+    d = run_cli(monkeypatch, b2500_file, "-t", "0.1", "--temp", "-5", "--extension-packs", "2")
+    assert [q.ambient_c for q in d.plant.ext_packs] == [-5, -5]
+    s = B2500Session(b2500_file, ambient_c=10.0, extension_packs=1)
+    try:
+        assert s.plant.ext_packs[0].ambient_c == 10.0
+    finally:
+        s.stop()
+
+
+def test_over_temperature_fault_ends_with_the_run(b2500_file, tmp_path):
+    from marsemu.ui.session import B2500Session
+    s = B2500Session(b2500_file, state_dir=str(tmp_path), ambient_c=22.0)
+    s.faults["heat"] = True
+    s.pack.temp_c = 75.0
+    s.stop()
+    s = B2500Session(b2500_file, state_dir=str(tmp_path), ambient_c=22.0)
+    s.stop()
+    assert s.pack.temp_c == pytest.approx(22.0, abs=0.5)

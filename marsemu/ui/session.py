@@ -405,6 +405,8 @@ class DeviceSession:
             self._thread.join(timeout=10)
         if hasattr(self.emu.fc41d, "close_forwards"):
             self.emu.fc41d.close_forwards()
+        if self.faults["heat"] and self.pack is not None:       # the fault ends with the run: don't save it
+            self.pack.temp_c = self.ambient_c
         try:
             self.dev.close()
         except Exception:                                        # noqa: BLE001 - closing is best effort
@@ -584,6 +586,8 @@ class B2500Session(DeviceSession):
 
     def _set_ambient(self, c: float) -> None:
         self.plant.heatsink_c = c + 3.0
+        for q in self.plant.ext_packs:
+            q.ambient_c = c
 
     def _apply_device(self, c: dict) -> bool:
         op = c.get("op")

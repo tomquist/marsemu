@@ -798,7 +798,7 @@ class B2500Plant:
             if value not in words[name]:
                 raise ValueError(f"{name}: expected {' or '.join(words[name])}, not {value!r}")
             return name, value
-        if name.startswith("ntc") and value in NTC_FAULT_KOHM:
+        if name.startswith("ntc") and isinstance(value, str) and value in NTC_FAULT_KOHM:
             return name, value
         lo, hi, unit = ((0, 4095, "ADC counts") if name in self.adc_layout else (0, 5000, "mV") if name.startswith("cell")
                         else (-50, 150, "degC, open or short") if name.startswith("ntc") else (-250, 250, "A"))
@@ -929,8 +929,8 @@ class B2500:
         self.control = Emulator(firmware, **(control_kwargs or {}))
         self.sim.add_emulator(self.control)
         if isinstance(extension_packs, int):
-            soc = pack.soc if pack is not None else 0.5
-            extension_packs = [LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH, soc=soc)
+            like = {"soc": 0.5} if pack is None else {"soc": pack.soc, "temp_c": pack.temp_c, "ambient_c": pack.ambient_c}
+            extension_packs = [LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH, **like)
                                for _ in range(extension_packs)]
         self.plant = B2500Plant(self.control, pack, list(pv) + [0.0] * (2 - len(pv)), inverter_w,
                                 heatsink_c=heatsink_c, extension_packs=extension_packs, afe_protection=afe_protection,

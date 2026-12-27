@@ -1877,7 +1877,7 @@ $("startBtn").addEventListener("click", async () => {
     await post("api/start", { image: chosen, bms: ch && (ch.needs_bms || ch.bms_optional) ? $("bmsSel").value || undefined : undefined,
       mppt: ch && ch.mppt_optional && !$("mpptPick").hidden ? $("mpptSel").value || undefined : undefined,
       fc41d: $("fcSel").value || undefined,
-      pv: [+$("oPvA").value, +$("oPvB").value, ...(ch && ch.pv_inputs >= 4 ? [+$("oPvC").value, +$("oPvD").value] : [])], load: +$("oLoadS").value, soc: +$("oSoc").value,
+      pv: [+$("oPvA").value, +$("oPvB").value, ...(ch && ch.pv_inputs >= 4 ? [+$("oPvC").value, +$("oPvD").value] : [])], load: +$("oLoadS").value, soc: $("oSoc").value === "" ? undefined : +$("oSoc").value,
       packs: ch && ch.packs ? +$("oPacks").value : undefined, batteries: ch && ch.model === "CT002 / CT003" ? +$("oBats2").value : undefined });
     // don't wait for the stream to tell: a proxy (Home Assistant's ingress, a phone that
     // paused the page) can hold it up, and the start screen would look as if nothing happened
