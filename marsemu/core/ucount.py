@@ -72,8 +72,12 @@ class Counter:
 
     def __init__(self, uc):
         off = counter_offset()
+        self.uc = uc
         self.ok = off is not None
         self._v = ctypes.c_uint64.from_address(uc._uch.value + off) if self.ok else None
+
+    def start(self, pc: int, until: int, count: int) -> None:
+        self.uc.emu_start(pc, until, count=count)
 
     def value(self) -> Optional[int]:
         return self._v.value if self.ok else None

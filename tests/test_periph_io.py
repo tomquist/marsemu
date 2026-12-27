@@ -613,6 +613,19 @@ def test_bytes_written_before_a_dma_block_go_first():
     assert b"".join(x for _, x in out) == b"ABcd"
 
 
+def test_an_answer_of_the_receiver_goes_behind_a_byte_that_waits():
+    m = n32()
+    u, out = _sent(m)
+    u.tx_listeners.append(lambda d: d == b"ab" and u.write32(u.O_TDR, 0x59))
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"ab")
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, bc + 2)
+    u.write32(u.O_TDR, 0x58)
+    pass_time(m, 6 * bc)
+    assert out == [(t0 + 2 * bc, b"ab"), (t0 + 3 * bc, b"X"), (t0 + 4 * bc, b"Y")]
+
+
 def test_a_receiver_may_reset_the_usart():
     m = n32()
     u, out = _sent(m)

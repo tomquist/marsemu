@@ -8,6 +8,8 @@ device.  In strict mode (N32G45x boards, ``Emulator(strict=True)``, ``--strict``
 * an access to memory that is not there is a bus error, the SRAM has the size of
   the part and starts with random content, system memory is read-only and the
   flash keeps its content when it refuses a store or an erase;
+* unaligned accesses that the CPU cannot do, FPU instructions while the CPACR leaves it off and
+  system registers used by unprivileged code are faults;
 * a peripheral whose clock is off, or whose reset bit stays set, ignores writes
   and reads as 0;
 * the clock tree has to give the frequency marsemu runs at, within the chip's
@@ -24,12 +26,16 @@ some before it turns the clock on.  No entry does not prove that a firmware work
 strict mode does not cover."""
 from __future__ import annotations
 
+import logging
 import random
 from typing import Dict, Optional, Tuple
 
 from unicorn import UC_PROT_EXEC, UC_PROT_READ
 
 from .bus import Peripheral
+
+log = logging.getLogger("emu.strict")
+
 
 class NotSupported(ValueError):
     """Strict mode was asked for on a chip it does not know."""
@@ -142,6 +148,10 @@ def enable(machine, seed: int = 0) -> None:
     m.uc.mem_protect(0x1FFF0000, 0x10000, UC_PROT_READ | UC_PROT_EXEC)
     m.bus.gate = ClockGate(m)
     m.bus.get("RTC").power_on()
+    m.nvic.arm_guard()
+    if m.guard is None:
+        log.warning("strict mode without the C extension core._guard (no C compiler at install time?): unaligned "
+                    "accesses, a disabled FPU and unprivileged code are not checked")
     flash = m.bus.get("FLASH")
     # option bytes (0x1FFFF800), with OPTPG and OPTWRE set (vendor's n32g45x.h)
     m.option_store = lambda addr: (0x1FFFF800 <= addr < 0x1FFFF820 and

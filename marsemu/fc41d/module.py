@@ -217,6 +217,7 @@ class Fc41d(UartDevice):
         self.epoch = getattr(self, "epoch", 0) + 1
         self._out_end_ms = self._sent_end_ms    # when the output so far has left; what was queued is discarded
         self._mqtt_recv_next_ms = 0.0
+        self._results: List[Tuple[bytes, Optional[Callable[[], bool]]]] = []     # see send_after_reply
         self.wifi_up = False
         self.got_ip = False
         self.ble_init = 0
@@ -312,21 +313,31 @@ class Fc41d(UartDevice):
         bc = getattr(self.uart, "byte_cycles", None)
         return bc() * 1000.0 / self.m.clock.hz if bc else 10_000 / 115200
 
-    def send_after_reply(self, data: bytes, delay_ms: float) -> None:
+    def send_after_reply(self, data: bytes, delay_ms: float, valid: Optional[Callable[[], bool]] = None) -> None:
         """Send an unsolicited result after ``delay_ms``, but not before the
         output already queued (a command's reply) has left the UART plus
-        ``urc_gap_ms``."""
+        ``urc_gap_ms``, nor before the results that wait for that already.  It is
+        dropped if ``valid`` says no by then."""
         epoch = self.epoch
 
+        def due():
+            if epoch == self.epoch:
+                self._results.append((data, valid))
+                if len(self._results) == 1:
+                    go()
+
         def go():
-            if epoch != self.epoch:
-                return
-            wait = self._out_end_ms + self.cfg.urc_gap_ms - self.m.clock.seconds * 1000.0
-            if wait > 0:
-                self.m.clock.after_ms(wait, go, "fc41d-urc")
-            else:
-                self.send(data, 0)
-        self.m.clock.after_ms(max(delay_ms, 0.0), go, "fc41d-urc")
+            while epoch == self.epoch and self._results:
+                wait = self._out_end_ms + self.cfg.urc_gap_ms - self.m.clock.seconds * 1000.0
+                if wait > 0:
+                    self.m.clock.after_ms(wait, go, "fc41d-urc")
+                    return
+                result, ok = self._results[0]
+                if ok is None or ok():
+                    self.send(result, 0)
+                if epoch == self.epoch:
+                    self._results.pop(0)
+        self.m.clock.after_ms(max(delay_ms, 0.0), due, "fc41d-urc")
 
     def round_trip_ms(self, ms: float) -> float:
         """How long a round trip that usually takes ``ms`` takes this time (the spread is a guess)."""
@@ -1301,7 +1312,7 @@ class Fc41d(UartDevice):
                 hdr += f',"{addr[0]}",{addr[1]}'
             urc = f"\r\n{hdr}\r\n".encode() + data + b"\r\n"
             if self.cfg.reply_ms:
-                self.send_after_reply(urc, self.cfg.reply_ms)
+                self.send_after_reply(urc, self.cfg.reply_ms, lambda: self.sockets.get(sid) is s)
             else:
                 self.send(urc)
         elif s.mode == 2:
