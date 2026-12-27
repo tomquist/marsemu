@@ -1,6 +1,8 @@
 """The DMA, ADC, SPI and USART models on their registers, without firmware."""
 import struct
 
+import pytest
+
 from marsemu.core.machine import Machine
 from marsemu.periph import n32g45x, stm32
 
@@ -485,14 +487,96 @@ def test_uart_dma_block_arrives_when_its_last_byte_has_left():
     assert out[0][1] == b"\5"
 
 
-def test_a_loop_that_polls_the_uart_sleeps_until_the_byte_has_left():
-    # r0 = USART1 ; r2 = 0x55 ; loop: str r2,[r0,#4] ; wait: ldr r1,[r0] ; lsls r1,r1,#24 ; bpl wait ; b loop
-    prog = struct.pack("<8HI", 0x4803, 0x2255, 0x6042, 0x6801, 0x0609, 0xD5FC, 0xE7FA, 0xBF00, 0x40013800)
+#: r0 = USART1 ; r2 = 0x55 ; loop: str r2,[r0,#4] ; wait: OP ; ldr r1,[r0] ; lsls r1,r1,#24 ; bpl wait ; b loop
+def _sender(op: int = 0xBF00) -> bytes:
+    return struct.pack("<8HI", 0x4803, 0x2255, 0x6042, op, 0x6801, 0x0609, 0xD5FB, 0xE7F9, 0x40013800)
+
+
+@pytest.mark.parametrize("op, reg, skips", [(0xBF00, None, True), (0x3D01, "r5", True), (0x3601, "r6", False)],
+                         ids=["nop", "counts down", "counts up"])
+@pytest.mark.parametrize("tick", [False, True])
+def test_a_skipped_wait_leaves_what_the_loop_would_have_left(op, reg, skips, tick):
+    def run(skip):
+        # SysTick every 3001 cycles: its handler (bx lr) interrupts the waits
+        m = n32({15: 0x500} if tick else {}, {0x400: _sender(op), 0x500: b"\x70\x47"})
+        u, out = _sent(m)
+        reads, read32 = [], u.read32
+        u.read32 = lambda off: reads.append(off) or read32(off)
+        if not skip:
+            u._wait_polled = lambda sts: None
+        if tick:
+            m.bus.write(0xE000E014, 3000)
+            m.bus.write(0xE000E018, 0)
+            m.bus.write(0xE000E010, 7)
+        bc = u.byte_cycles()
+        m.run(cycles=50 * bc)
+        n = m.clock.cycles // bc
+        assert abs(len(out) - n) <= 1
+        gaps = {b - a for (a, _), (b, _) in zip(out[1:], out[2:])}
+        assert max(gaps) - min(gaps) < 100 and min(gaps) >= bc
+        return len(reads), (reg and m.reg(reg)), m.nvic.irq_count[15]
+    (few, a, ticks), (many, b, ticks2) = run(True), run(False)
+    assert (few < many / 20) if skips and not tick else few <= many
+    assert abs(ticks - ticks2) <= 1 and (ticks > 100) is tick
+    if reg:
+        turns = min(a, (1 << 32) - a), min(b, (1 << 32) - b)
+        assert turns[1] > 10_000 and abs(turns[0] / turns[1] - 1) < 0.02
+
+
+def test_a_wait_times_out_after_as_many_turns_as_on_the_chip():
+    # r0 = USART1 ; r5 = 200 ; str r2,[r0,#4] ; wait: subs r5,#1 ; beq out ; ldr r1,[r0] ; lsls r1,r1,#25 (TC) ;
+    # bpl wait ; out: adds r6,#1 ; b .
+    prog = struct.pack("<11HHI", 0x4805, 0x25C8, 0x6042, 0x3D01, 0xD003, 0x6801, 0x0649, 0xD5FA, 0xBF00, 0x3601, 0xE7FE,
+                       0xBF00, 0x40013800)
     m = n32({}, {0x400: prog})
+    u = m.bus.get("USART1")
+    m.run(cycles=u.byte_cycles() // 2)
+    assert m.reg("r5") == 0 and m.reg("r6") == 1
+
+
+def test_a_masked_interrupt_does_not_stop_a_loop_that_polls_the_uart():
+    # cpsid i, nop, then the sender
+    m = n32({}, {0x400: struct.pack("<2H", 0xB672, 0xBF00) + _sender()})
     u, out = _sent(m)
-    assert u.base == 0x40013800
-    bc = u.byte_cycles()
-    before = m.clock.cycles
-    m.run(cycles=50 * bc)
-    n = (m.clock.cycles - before) // bc
-    assert abs(len(out) - n) <= 1 and {b - a for (a, _), (b, _) in zip(out[1:], out[2:])} == {bc}
+    m.run(cycles=100)                                       # interrupts are off from here on
+    m.nvic.enabled[16 + 6] = True
+    m.nvic.set_pending(16 + 6)
+    stops = m.early_stops
+    m.run(cycles=20 * u.byte_cycles())
+    assert len(out) >= 18 and m.early_stops - stops < 200
+
+
+def test_a_byte_written_during_a_dma_block_goes_behind_it():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"abcdef")
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 6, u.addr_dat, RAM)
+    pass_time(m, 2 * bc)
+    u.write32(u.O_TDR, 0x21)
+    pass_time(m, 9 * bc // 2)
+    assert not u.read32(0) & u.TC
+    pass_time(m, bc)
+    assert out == [(t0 + 6 * bc, b"abcdef"), (t0 + 7 * bc, b"!")] and u.read32(0) & u.TC
+
+
+def test_a_stopped_dma_block_ends_with_the_byte_on_the_line():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"abcdef")
+    d = dma_setup(m, 4, 0x80 | 0x10 | 1, 6, u.addr_dat, RAM)
+    pass_time(m, bc * 5 // 2)
+    d.write32(0x08 + 0x3C, 0)
+    assert not u.read32(0) & u.TC
+    pass_time(m, bc)
+    assert out == [(t0 + 3 * bc, b"abc")] and u.read32(0) & u.TC
+    u.write32(u.O_TDR, 0x31)
+    pass_time(m, bc)
+    assert [x for _, x in out] == [b"abc", b"1"]
+
+
+def test_a_slow_uart_is_slow():
+    u = (m := n32()).bus.get("USART1")
+    u.write32(u.O_BRR, u.pclk() // 2400)
+    assert abs(u.byte_cycles() / m.clock.hz - 10 / 2400) < 1e-4

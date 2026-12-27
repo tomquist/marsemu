@@ -19,6 +19,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from unicorn import UcError
 
 from ..core.bus import Peripheral
+from ..core.machine import ALL_REGS
 
 log = logging.getLogger("emu.periph")
 
@@ -455,8 +456,8 @@ class Usart(Base):
         self._tx_ev = None
         self._tx_hold: deque = deque()
         self._tx_dma = None
-        #: a loop that polls the status register: (pc, cycles, status, reads)
-        self._polled = (0, 0, 0, 0)
+        #: a loop that polls the status register: when, registers, status, (cycles, counter) of a turn, equal turns
+        self._polled = (0, None, 0, None, 0)
         #: fallback peripheral-clock divider when the RCC is not the N32 model (see pclk)
         self.pclk_div = 1 if name in self.APB2_UARTS else 2
         super().__init__(machine, name, base)
@@ -498,7 +499,7 @@ class Usart(Base):
 
     def byte_cycles(self) -> int:
         # 10 bits per frame at the configured baud
-        b = min(max(self.baud(), 9600), 2_000_000)
+        b = min(self.baud(), 2_000_000)
         return self.m.clock.us_to_cycles(10_000_000 / b)
 
     def level(self):
@@ -526,16 +527,32 @@ class Usart(Base):
         return self.regs.get(off, 0)
 
     def _wait_polled(self, sts: int) -> None:
-        """A loop that does nothing but wait for a frame to leave need not run:
-        the CPU sleeps until the frame ends (or an interrupt comes)."""
-        ev = self._tx_ev or self._tx_dma and self._tx_dma[0]
-        if ev is None or not self.m.running:
+        """A loop that does nothing but wait for the byte the CPU wrote to leave need
+        not run (see :meth:`Machine.skip_loop`).  It reads the same status at
+        the same distance, a few instructions apart, and changes no register
+        but one that counts down to a time-out, the way the vendors' code
+        waits.  Handlers always run: what they wait for may be another flag."""
+        m = self.m
+        if self._tx_ev is None or not m.running or m.nvic.active:
             return
-        pc, now, (pc0, t0, sts0, n) = self.m.pc, self.m.clock.cycles, self._polled
-        n = n + 1 if pc == pc0 and sts == sts0 and now - t0 < 200 else 0
-        self._polled = pc, now, sts, n
-        if n >= 3:
-            self.m.stall(ev.when - now, load=True)
+        now, regs = m.now(), m.rr_many(ALL_REGS)
+        t0, regs0, sts0, step0, n = self._polled
+        step = None
+        if sts == sts0 and now - t0 < 200 and regs0:
+            diff = [i for i, r in enumerate(regs) if r != regs0[i]]
+            if not diff:
+                step = now - t0, None
+            elif len(diff) == 1 and regs0[diff[0]] - regs[diff[0]] == 1:
+                step = now - t0, diff[0]
+        n = n + 1 if step and step == step0 else 0
+        if n >= 2:
+            period, counter = step
+            turns = (self._tx_ev.when - now) // period
+            if counter is not None:
+                turns = min(turns, regs[counter] - 2)       # the time-out itself is the loop's business
+            m.skip_loop(period, turns, counter)
+            step, n = None, 0
+        self._polled = now, regs, sts, step, n
 
     def write32(self, off, v):
         if off == self.O_TDR:
@@ -578,8 +595,8 @@ class Usart(Base):
         if self._tx_off():
             return
         self._clr(self.TC)
-        if self._tx_ev is None:
-            self._tx_frame(b)
+        if self._tx_ev is None and self._tx_dma is None:
+            self._tx_frame(b, self.m.now())
         elif len(self._tx_hold) < self.tx_depth():
             self._tx_hold.append(b)
         else:
@@ -589,21 +606,23 @@ class Usart(Base):
         else:
             self.update_irq()
 
-    def _tx_frame(self, b: int) -> None:
+    def _tx_frame(self, b: int, start: int) -> None:
         def end():
             self._tx_ev = None
             if self._tx_hold:
-                self._tx_frame(self._tx_hold.popleft())
+                self._tx_frame(self._tx_hold.popleft(), self.m.clock.cycles)
                 self._set(self.TXE)
             else:
-                self._set(self.TXE | self.TC)
+                self._set(self.TXE if self._tx_dma else self.TXE | self.TC)
             self._tx(bytes((b,)))
             self.update_irq()
-        self._tx_ev = self.m.clock.after(self.byte_cycles(), end, self.name + "-tx")
+        self._tx_ev = self.m.clock.at(start + self.byte_cycles(), end, self.name + "-tx")
 
     def _tx(self, data: bytes) -> None:
         if self.m.strict:
             data = self._line(data)
+        if not data:
+            return
         self.tx_total += len(data)
         if self.device:
             self.device.on_tx(data)
@@ -682,27 +701,43 @@ class Usart(Base):
             self.update_irq()
 
     def dma_from_memory(self, ch, data: bytes) -> int:
-        if self._tx_dma is not None:                # the channel was stopped and started again
-            self._tx_dma[0].cancel()
-            self._tx_dma[1]()
+        clock, bc, start = self.m.clock, self.byte_cycles(), self.m.now()
+        if self._tx_dma is not None:                # what is left of a stopped block goes first
+            ev, _, block, _ = self._tx_dma
+            ev.cancel()
+            self._tx_dma = None
+            self._tx(block)
+            start = max(start, ev.when)
         self._clr(self.TC)
         if self._tx_off():
             data = b""
-        clock, bc, gen, start = self.m.clock, self.byte_cycles(), ch.gen, self.m.clock.cycles
         if self._tx_ev is not None:                 # behind the bytes the CPU wrote
             start = self._tx_ev.when + bc * len(self._tx_hold)
 
         def done():
+            block = self._tx_dma[2]
             self._tx_dma = None
-            on = ch.gen == gen
             # a circular channel goes on without a gap: no TC between its passes
-            self._set(self.TXE if on and ch.cfg() & 0x21 == 0x21 else self.TXE | self.TC)
-            # a stopped channel sent the bytes up to then
-            self._tx(data if on else data[:max(0, -((start - ch.stopped) // bc))])
+            more = self._tx_hold or ch.active() and ch.cfg() & 0x20
+            self._set(self.TXE if more else self.TXE | self.TC)
+            self._tx(block)
+            if self._tx_hold and self._tx_ev is None:
+                self._tx_frame(self._tx_hold.popleft(), clock.cycles)
             self.update_irq()
         end = start + bc * len(data)
-        self._tx_dma = clock.at(end, done, self.name + "-txc"), done
+        self._tx_dma = clock.at(end, done, self.name + "-txc"), done, data, start
         return end - clock.cycles
+
+    def dma_stopped(self) -> None:
+        """The channel was disabled: the byte on the line still leaves, the rest does not."""
+        if self._tx_dma is None:
+            return
+        ev, done, data, start = self._tx_dma
+        now, bc = self.m.now(), self.byte_cycles()
+        n = min(len(data), max(0, -((start - now) // bc)))
+        if n < len(data):
+            ev.cancel()
+            self._tx_dma = self.m.clock.at(start + n * bc, done, self.name + "-txc"), done, data[:n], start
 
     def dma_to_memory(self, ch) -> None:
         self.dma_rx = ch
@@ -725,7 +760,6 @@ class DmaChannel:
         self.half_transfer = True
         #: counts the starts and stops: an event of an earlier transfer finds it changed
         self.gen = 0
-        self.stopped = 0            # when (cycles)
         self._sink = None
         self._waiting = False
         self._first = 0             # item a waiting transfer goes on from
@@ -884,8 +918,10 @@ class DmaChannel:
     def stop(self) -> None:
         """The channel was disabled: nothing of its transfer happens any more."""
         self.gen += 1
-        self.stopped = self.dma.m.clock.cycles
         self._waiting = False
+        stopped = getattr(getattr(self._sink, "__self__", None), "dma_stopped", None)
+        if stopped is not None:
+            stopped()
 
     def request(self) -> None:
         """The peripheral turned its transmit requests on: go on with a transfer that waits for them."""

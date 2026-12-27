@@ -184,6 +184,7 @@ class Fc41d(UartDevice):
         self.m = machine
         self.cfg = config or Fc41dConfig()
         self._extra_ms = 0.0
+        self._out_end_ms = 0.0
         self._latency = random.Random(self.cfg.latency_seed)
         self.net = network or Network()
         self.net.attach(self)
@@ -281,11 +282,13 @@ class Fc41d(UartDevice):
         """Queue bytes from the module to the MCU."""
         if self.uart is None or not self.powered:
             return
-        d = self.cfg.reply_ms + self._extra_ms if delay_ms is None else delay_ms
-        now_ms = self.m.clock.seconds * 1000.0
-        # when this output has left the UART: a held URC waits for it (send_after_reply)
-        self._out_end_ms = (max(getattr(self, "_out_end_ms", 0.0), now_ms + max(d, 0.0))
-                            + len(data) * self._byte_ms())
+        now_ms, length = self.m.clock.seconds * 1000.0, len(data) * self._byte_ms()
+        d = max(delay_ms or 0.0, 0.0)
+        if delay_ms is None:
+            d = self.cfg.reply_ms + self._extra_ms
+            if self.cfg.reply_ms:                   # commands are answered one after the other
+                d = max(d, self._out_end_ms - now_ms)
+            self._out_end_ms = now_ms + d + length  # an unsolicited result waits for it (send_after_reply)
         if self.keep_transcript:
             self.transcript.append((self.m.clock.seconds, "<", bytes(data)))
 
@@ -293,6 +296,7 @@ class Fc41d(UartDevice):
 
         def go():
             if epoch == self.epoch:  # a module reset discards queued output
+                self._out_end_ms = max(self._out_end_ms, self.m.clock.seconds * 1000.0 + length)
                 self.uart.inject(data)
         if d <= 0:
             go()
@@ -312,7 +316,7 @@ class Fc41d(UartDevice):
         def go():
             if epoch != self.epoch:
                 return
-            wait = getattr(self, "_out_end_ms", 0.0) + self.cfg.urc_gap_ms - self.m.clock.seconds * 1000.0
+            wait = self._out_end_ms + self.cfg.urc_gap_ms - self.m.clock.seconds * 1000.0
             if wait > 0:
                 self.m.clock.after_ms(wait, go, "fc41d-urc")
             else:
@@ -334,7 +338,12 @@ class Fc41d(UartDevice):
         self.line("ERROR", delay_ms)
 
     def urc(self, text: str, delay_ms: float = 0.0) -> None:
-        self.line(text, (delay_ms or self.cfg.reply_ms) + self._extra_ms)
+        delay = (delay_ms or self.cfg.reply_ms) + self._extra_ms
+        if self.cfg.reply_ms:
+            atlog.debug("<< %s", text)
+            self.send_after_reply(b"\r\n" + text.encode("latin1") + b"\r\n", delay)
+        else:
+            self.line(text, delay)
 
     def on_tx(self, data: bytes) -> None:
         if not self.powered:

@@ -77,9 +77,11 @@ How exact the DMA, the ADC and the serial blocks are:
 * **UART transmit**: a byte takes its time on the line and arrives at the other end
   when its frame ends. TXE is set while the data register (the 8-byte FIFO of the newer
   STM32 USARTs in FIFO mode) has room, TC once the line is quiet. With DMA the other
-  end gets the block when its last byte has left; a stopped channel sent the bytes up
-  to then. A loop that only waits for a frame to end doesn't run: the CPU sleeps until
-  then or until an interrupt.
+  end gets the block when its last byte has left; a stopped channel still sends the
+  byte it is at. A loop outside interrupt handlers that does nothing but wait for the
+  byte the CPU wrote to leave runs only a few times: the CPU sleeps until then or until
+  an interrupt, and a register that the loop counts down to a time-out gets what the
+  skipped turns would have taken off.
 * **UART receive**: bytes arrive at the baud rate, but one that finds the
   previous byte unread waits (as with flow control) instead of being lost, and so do
   bytes that arrive while the receiver is off. `uart.rx_overruns` counts the
@@ -231,7 +233,8 @@ same way. The gap (6 ms) and the reply times of the slow commands
 (`Fc41d.SLOW_REPLIES`, e.g. 36 ms for a publish) were measured with the module's own
 firmware on the emulated chip, not on a device. The network's response times are
 always the same unless `--latency-seed N` (`Emulator(latency_seed=N)`) varies them at
-random; when a firmware is sensitive to timing, try several. The offline
+random (the HTTP results and the built-in meter's answers; with `--fc41d-firmware` only
+the latter); when a firmware is sensitive to timing, try several. The offline
 cloud answers what [Marsrelay](https://github.com/tomquist/marsrelay) answers.
 
 The CT00x meters do not upload certificates: theirs are loaded into the module

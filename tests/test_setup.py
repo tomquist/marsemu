@@ -85,3 +85,51 @@ def test_latency_varies_only_with_a_seed():
         return [f.round_trip_ms(300) for _ in range(5)]
     assert trips(None) == [300] * 5
     assert trips(1) == trips(1) != trips(2) and all(90 <= t <= 1200 for t in trips(1))
+
+
+def test_a_lost_meter_command_is_sent_again():
+    sent, _ = _b2500(lambda s: f"cs=0,md=1,ct_t={3 if s.count('cd=27,meter=3,mac=112233445566') > 1 else 7},c1=4")
+    assert sent.count("cd=27,meter=3,mac=112233445566") == 2
+
+
+def test_a_mode_someone_else_chose_is_left_alone():
+    def answer(s):
+        answer.n += 1
+        return "cs=0,md=1,c1=8" if answer.n < 3 else "cs=0,md=0,c1=11"
+    answer.n = 0
+    sent, _ = _b2500(answer)
+    assert "cd=18,md=0" not in sent and sent.count("cd=18,md=1") == 1
+
+
+def _module():
+    from marsemu.core.machine import Machine
+    from marsemu.fc41d.module import Fc41d, Fc41dConfig
+    from marsemu.fc41d.net import Network
+    from marsemu.periph import n32g45x
+    m = Machine()
+    n32g45x.build(m)
+    f, out = Fc41d(m, Network(), Fc41dConfig()), []
+    f.attach(SimpleNamespace(inject=lambda d: out.append((m.clock.ms, bytes(d)))))
+    f.powered = True
+
+    def wait(ms):
+        m.clock.advance(m.clock.ms_to_cycles(ms))
+        m.clock.run_due()
+    return f, out, wait
+
+
+def test_the_module_answers_a_publish_slowly_and_everything_else_after_it():
+    from marsemu.fc41d.module import Socket
+    f, out, wait = _module()
+    f.sockets[1] = Socket(1, "UDP SERVICE", "", 0, 5, 1)
+    with f._answering("QMTPUB"):
+        f.ok()
+    f.command("AT+QVERSION")
+    f.socket_received(1, b"data", ("192.168.1.2", 5))
+    f.socket_closed(1)
+    for _ in range(400):
+        wait(0.5)
+    text = [d for _, d in out]
+    assert abs(out[0][0] - 36) < 1 and text[0] == b"\r\nOK\r\n"
+    assert b"+QVERSION" in text[1] and text[2] == b"\r\nOK\r\n" and b'"recv"' in text[3] and b'"closed"' in text[4]
+    assert out[3][0] - out[2][0] >= 6

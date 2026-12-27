@@ -43,7 +43,8 @@ def add_debug_options(p) -> None:
     g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",
                    help="with --strict: another random content of the RAM at power-on")
     g.add_argument("--latency-seed", type=int, metavar="SEED",
-                   help="vary the network's response times at random (default: always the same)")
+                   help="vary the response times of the network's HTTP servers and of the built-in meter at random "
+                        "(default: always the same)")
 
 
 def emulator_options(args) -> dict:

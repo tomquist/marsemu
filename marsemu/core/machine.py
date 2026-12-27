@@ -28,6 +28,8 @@ EXCP_NOCP, EXCP_INVSTATE, EXCP_UNALIGNED = 17, 18, 22
 FRAME_REGS = (A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3, A.UC_ARM_REG_R12, A.UC_ARM_REG_LR)
 FP_REGS = tuple(getattr(A, f"UC_ARM_REG_S{i}") for i in range(16))
 FP_FRAME_REGS = FP_REGS + (A.UC_ARM_REG_FPSCR,)
+ALL_REGS = tuple(getattr(A, f"UC_ARM_REG_R{i}") for i in range(13)) + (A.UC_ARM_REG_SP, A.UC_ARM_REG_LR,
+                                                                         A.UC_ARM_REG_PC)
 ENTRY_REGS = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_CONTROL, A.UC_ARM_REG_SP) + FRAME_REGS + (A.UC_ARM_REG_XPSR,)
 #: ICI/IT in the xPSR
 IT_BITS = 0x0600FC00
@@ -160,6 +162,7 @@ class Machine:
         self._stall_until = 0
         self._stall_sp = 0
         self._stall_resume = False
+        self._skip: Optional[tuple] = None
 
         # --- memory -------------------------------------------------------
         self.flash = ctypes.create_string_buffer(b"\xff" * flash_size, flash_size)
@@ -480,6 +483,8 @@ class Machine:
     def _take(self, exc: int, return_pc: int) -> None:
         """Exception entry: stack a frame and branch to the vector."""
         self.exc_count += 1
+        if self._skip:                      # it interrupts a wait
+            self._end_skip()
         uc = self.uc
         nv = self.nvic
         r = self.rr_many(ENTRY_REGS)
@@ -706,13 +711,34 @@ class Machine:
             self._early_pc = (pc, size)
             self.uc.emu_stop()
 
+    def now(self) -> int:
+        """The clock's cycles, from inside a peripheral access including those
+        of the running slice, which :attr:`clock` gets at its end."""
+        done = self.counter.value() if self.running else 0
+        return self.clock.cycles + min(done or 0, self.slice_cycles // self.cpi) * self.cpi
+
+    def skip_loop(self, period: int, turns: int, counter: Optional[int] = None) -> None:
+        """The running code, at the load of a register without read side
+        effects, would do nothing for ``turns`` turns of ``period`` cycles but
+        count down register number ``counter`` (of :data:`ALL_REGS`), if any:
+        the CPU sleeps instead, and the counter gets what the turns take off."""
+        if turns > 0 and self.running and not self._early and not self.nvic.pend_set:
+            self.stall(turns * period, load=True)
+            self._skip = (self.clock.cycles, period, turns, counter)
+
+    def _end_skip(self) -> None:
+        (start, period, turns, counter), self._skip = self._skip, None
+        turns = min(turns, max(0, self.clock.cycles - start) // period)
+        if counter is not None and turns:
+            self.rw(ALL_REGS[counter], self.rr(ALL_REGS[counter]) - turns & 0xFFFFFFFF)
+
     def stall(self, cycles: int, load: bool = False) -> None:
         """The running code waits ``cycles`` for a peripheral (a polled bus
         transfer that the model completes at once).  Called from an MMIO store:
         the CPU sleeps until then, an interrupt wakes it early, so polling
         loops cost neither wall time nor a distorted poll rate.  ``load``:
         from the load of a register without read side effects instead, which
-        is executed again after the wait."""
+        is executed again after the wait; an interrupt ends that wait for good."""
         if not self.running or self._early or cycles <= 0:
             return
         pc = self.rr(A.UC_ARM_REG_PC)
@@ -723,13 +749,15 @@ class Machine:
         self._early_pc = (pc, size)
         self._stall_req = True
         # interrupts run during the wait; returning to this context waits on
-        self._stall_until = self.clock.cycles + cycles
+        self._stall_until = 0 if load else self.clock.cycles + cycles
         self._stall_sp = self.rr(A.UC_ARM_REG_SP)
         self._stall_ev = self.clock.after(cycles, self._stall_end, "stall")
         self.uc.emu_stop()
 
     def _stall_end(self) -> None:
         self._stall_until = 0
+        if self._skip:
+            self._end_skip()
         if self._stalled:
             self._stalled = False
             self._sleeping = False
