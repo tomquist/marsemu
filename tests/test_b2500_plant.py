@@ -6,8 +6,8 @@ from marsemu.plant.b2500 import HMA_V232_LAYOUT, RSENSE_OHM, out_i_to_adc, pv_i_
 from marsemu.plant.battery import LfpPack
 
 
-def pack(soc=0.5, **kw):
-    return LfpPack(cells_n=14, capacity_ah=50.0, soc=soc, **kw)
+def pack(soc=0.5, capacity_ah=50.0, **kw):
+    return LfpPack(cells_n=14, capacity_ah=capacity_ah, soc=soc, **kw)
 
 
 def test_energy_balance_from_pv_and_outputs(b2500_bench):
@@ -200,13 +200,13 @@ def test_extension_packs_carry_on_when_the_main_pack_is_cut_off(b2500_bench):
 
 # -- the ends of the battery
 def test_an_empty_pack_stops_delivering(b2500_bench):
-    b = b2500_bench(pack=pack(0.0))
+    b = b2500_bench(pack=pack(0.0, 10.0), afe_protection=False)
     b.output_ma(5000)
     b.pins(14, 15)
-    b.run(400)
+    b.run(100)
     st = b.plant.status()
     assert b.pack.current_a == 0 and st["out_w"] == [0, 0] and st["soc"] == 0
-    assert b.pack.discharged_ah == pytest.approx(0.02 * 50, rel=0.01), "2 % below empty, not out of nothing"
+    assert b.pack.discharged_ah == pytest.approx(0.02 * 10, rel=0.01), "2 % below empty, not out of nothing"
     assert b.pack.min_cell_v() < 2.0
     b.plant.set_pv([300, 0])                          # sun: it charges again
     b.pins(6)
@@ -215,18 +215,18 @@ def test_an_empty_pack_stops_delivering(b2500_bench):
 
 
 def test_a_full_pack_stops_absorbing(b2500_bench):
-    b = b2500_bench(pack=pack(1.0), pv=[600, 600])
+    b = b2500_bench(pack=pack(1.0, 10.0), afe_protection=False, pv=[600, 600])
     b.pins(6, 7)
-    b.run(400)
+    b.run(100)
     assert b.pack.current_a == 0 and sum(b.plant.status()["pv_w"]) < 5
-    assert b.pack.charged_ah == pytest.approx(0.03 * 50, rel=0.01) and b.pack.max_cell_v() > 4.0
+    assert b.pack.charged_ah == pytest.approx(0.03 * 10, rel=0.01) and b.pack.max_cell_v() > 4.0
 
 
 def test_an_empty_extension_pack_leaves_the_load_to_the_main_pack(b2500_bench):
-    b = b2500_bench(pack=pack(0.5), extension_packs=[pack(0.0)])
+    b = b2500_bench(pack=pack(0.5, 10.0), extension_packs=[pack(0.0, 10.0)])
     b.output_ma(5000)
     b.pins(14, 15)
-    b.run(500)
+    b.run(150)
     assert b.plant.ext_packs[0].current_a == 0
     assert b.pack_power() == pytest.approx(b.bus_power(), rel=0.02)
 
@@ -241,3 +241,23 @@ def test_a_status_only_read_sees_the_current_direction(b2500_bench):
     b.plant.set_pv([0, 0])
     b.run(2)
     assert b.afe_read(0x43, 3)[2] & 0xC0 == 0
+
+
+@pytest.mark.parametrize("soc", [0.0, 1.0])
+def test_the_front_end_ends_charge_and_discharge_by_itself(b2500_bench, soc):
+    """OV and UV protection through the whole plant: the FET opens, the current
+    stops, and the pack keeps the other direction."""
+    b = b2500_bench(pack=pack(soc, 10.0), pv=[600, 600] if soc else [0, 0])
+    b.afe_write(0x02, 0x62, 0xF8, 0x62, 0xDA, 110, 117)   # OV 3.80/3.65 V, UV 2.20/2.34 V, 1 s
+    b.output_ma(5000)
+    b.pins(*((6, 7) if soc else (14, 15)))
+    b.run(60)
+    st = b.plant.status()
+    assert st["afe_trips"] == (["OV"] if soc else ["UV"]) and st["i_a"] == 0
+    assert b.afe_read(0x43, 1) == [1 if soc else 2]
+    assert 3.6 < b.pack.max_cell_v() < 4.0 if soc else 1.8 < b.pack.min_cell_v() < 2.4
+    b.pins(*((14, 15) if soc else (6, 7)))
+    b.plant.set_pv([0, 0] if soc else [300, 300])
+    b.run(90)
+    st = b.plant.status()
+    assert st["afe_trips"] == [] and st["fets"] == 3 and (st["i_a"] < -5 if soc else st["i_a"] > 5)

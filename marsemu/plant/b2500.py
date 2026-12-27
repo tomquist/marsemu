@@ -446,7 +446,7 @@ class B2500Plant:
 
     def __init__(self, emu, pack: Optional[LfpPack] = None, pv: Sequence[float] = (0.0, 0.0),
                  inverter_w: Sequence[float] = (400.0, 400.0), heatsink_c: float = 25.0,
-                 extension_packs: Sequence[LfpPack] = ()):
+                 extension_packs: Sequence[LfpPack] = (), afe_protection: bool = True):
         self.emu = emu
         m = emu.machine
         self.m = m
@@ -460,7 +460,8 @@ class B2500Plant:
             if q.runaway is None:
                 q.runaway = True
         self.ext = [ExtensionPack(emu, k + 1, p) for k, p in enumerate(self.ext_packs)]
-        self.afe = Sh367309()
+        self.afe = Sh367309(protection=afe_protection)
+        self._afe_t = 0.0
         self.afe.measure = self._measure
         m.bus.get("I2C2").devices[self.afe.address] = self.afe
         self.arrays = [PvArray(p) for p in pv]
@@ -570,12 +571,15 @@ class B2500Plant:
                 self.out[k].enabled = bool(gb.pin_out(14 + k))     # PB14/PB15: outputs
 
     def _measure(self, afe: Sh367309) -> None:
+        self._sense(afe)
+        afe.tick()
+
+    def _sense(self, afe: Sh367309) -> None:
         afe.set_cells_mv([v * 1000 for v in self.pack.cell_voltages])
         r = afe_ntc_kohm(self.pack.temp_c)
         for k in range(3):
             afe.set_ntc_kohm(k, r)
         afe.set_current(self.pack.current_a, RSENSE_OHM)
-        afe.tick()
 
     # -- physics
     def _schedule(self) -> None:
@@ -606,6 +610,11 @@ class B2500Plant:
         total_ah = sum(q.capacity_ah for q in live)
         for q in [self.pack] + self.ext_packs:
             q.step(dt, q.current_for_power(p * q.capacity_ah / total_ah) if any(q is x for x in live) else 0.0)
+        self._afe_t += dt
+        if self._afe_t > self.afe.CYCLE_S - dt / 2:
+            self._sense(self.afe)
+            self.afe.cycle(self._afe_t)
+            self._afe_t = 0.0
         self._refresh_adc()
 
     def _packs(self, charge: bool) -> List[LfpPack]:
@@ -641,6 +650,7 @@ class B2500Plant:
             "pack_v": round(self.pack.voltage, 2),
             "i_a": round(self.pack.current_a, 2),
             "fets": self.afe.fets(),
+            "afe_trips": sorted(self.afe.trips),
             **({"ext": [{"soc": round(q.soc * 100, 2), "pack_v": round(q.voltage, 2), "i_a": round(q.current_a, 2)}
                         for q in self.ext_packs]} if self.ext_packs else {}),
         }
@@ -661,8 +671,10 @@ class B2500:
 
     def __init__(self, firmware, *, pack: Optional[LfpPack] = None, pv: Sequence[float] = (0.0, 0.0),
                  inverter_w: Sequence[float] = (400.0, 400.0), control_kwargs: Optional[dict] = None,
-                 slice_s: float = 0.02, realtime: bool = False, extension_packs: Sequence = (), **_):
-        """``extension_packs``: up to two :class:`LfpPack`, or a number (packs like the main one, same SOC)."""
+                 slice_s: float = 0.02, realtime: bool = False, extension_packs: Sequence = (),
+                 afe_protection: bool = True, **_):
+        """``extension_packs``: up to two :class:`LfpPack`, or a number (packs like the main one, same SOC).
+        ``afe_protection``: the front end trips on its own thresholds (see :mod:`marsemu.periph.sh367309`)."""
         from ..emulator import Emulator
         from .cosim import CoSim
 
@@ -674,7 +686,7 @@ class B2500:
             extension_packs = [LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH, soc=soc)
                                for _ in range(extension_packs)]
         self.plant = B2500Plant(self.control, pack, list(pv) + [0.0] * (2 - len(pv)), inverter_w,
-                                extension_packs=extension_packs)
+                                extension_packs=extension_packs, afe_protection=afe_protection)
         self.pack = self.plant.pack
         from ..b2500bus import BusMonitor
         #: the battery status the firmware broadcasts on its extension-pack bus (UART5)
