@@ -80,7 +80,10 @@ class Emulator:
                  fc41d_uart: Optional[str] = None, device_type: Optional[str] = None,
                  idle_skip: bool = True, external_module: Optional[str] = None,
                  fc41d_firmware=None, strict: bool = False, strict_seed: int = 0,
-                 latency_seed: Optional[int] = None, worn_flash: bool = False):
+                 latency_seed: Optional[int] = None, worn_flash: bool = False,
+                 lsi_hz: Optional[int] = None):
+        if lsi_hz is not None and lsi_hz <= 0:
+            raise ValueError("lsi_hz must be positive")
         if latency_seed is not None:
             fc41d = replace(fc41d or Fc41dConfig(), latency_seed=latency_seed)
         #: the FC41D's own firmware (.rbl) to run in place of the module's model
@@ -109,6 +112,8 @@ class Emulator:
         self.machine = m = Machine(hz=p.hz, flash_size=p.flash_kb * 1024,
                                    sram_size=(p.sram_kb if strict else max(p.sram_kb, 256)) * 1024,
                                    cpi=cpi or p.cpi)
+        if lsi_hz is not None:
+            m.lsi_hz = lsi_hz
         self.uid = uid or hashlib.sha1(image).digest()[:12]
         if p.soc == "stm32g4":
             from .periph import stm32
@@ -117,7 +122,8 @@ class Emulator:
             from .periph import stm32
             stm32.build_f0(m, uid=self.uid, flash_kb=p.flash_kb)
         else:
-            n32g45x.build(m, uid=self.uid, flash_kb=p.flash_kb)
+            n32g45x.build(m, uid=self.uid, flash_kb=p.flash_kb, sram_kb=p.sram_kb)
+            m.bus.get("RCC").hse_hz = p.hse_hz
         m.bus.get("FLASH").worn = worn_flash
         if strict:
             from .core.strict import enable
@@ -175,7 +181,7 @@ class Emulator:
                 m.bus.get(n).default = p.adc_default
         for (adc, ch), v in p.adc.items():
             m.bus.get(adc).values[ch] = v
-        m.bus.get("IWDG").enabled = watchdog
+        m.bus.get("IWDG").enabled = m.bus.get("WWDG").enabled = watchdog
         for fn in p.setup:
             fn(self)
         if not os.environ.get('EMU_NO_UNMASK'):

@@ -27,6 +27,8 @@ class Nvic(Peripheral):
     def __init__(self, machine, base=0xE0000000):
         super().__init__(machine, "PPB", base)
         self.irq_names: dict[int, str] = {}
+        #: SYST_CALIB, if the chip's is known
+        self.st_calib: int | None = None
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -54,6 +56,8 @@ class Nvic(Peripheral):
         self.st_ctrl = 0
         self.st_load = 0
         self.st_val_base = 0      # cycle at which counter was (re)loaded
+        self.st_top = 0           # with this value, LOAD at that time
+        self.st_held = 0          # the count while it is off
         self.st_event = None
         self.st_countflag = False
         self.dwt_ctrl = 0x40000000
@@ -118,35 +122,38 @@ class Nvic(Peripheral):
 
     # --------------------------------------------------------------- SysTick
     def _st_period(self) -> int:
-        per = (self.st_load & 0xFFFFFF) + 1
-        if not (self.st_ctrl & 4):  # external reference clock = HCLK/8
-            per *= 8
-        return per
+        return (self.st_top + 1) * self._st_div()
 
-    def _st_restart(self) -> None:
+    def _st_div(self) -> int:
+        return 1 if self.st_ctrl & 4 else 8     # external reference clock = HCLK/8
+
+    def _st_restart(self, count: int = 0) -> None:
+        """Go on from ``count`` (0: from LOAD), or hold it if the counter is off.  From
+        memory (ARMv7-M): LOAD is taken over at 0 and by a write to VAL only."""
         if self.st_event:
             self.st_event.cancel()
             self.st_event = None
-        if self.st_ctrl & 1 and self.st_load:
-            self.st_val_base = self.m.clock.cycles
-            self.st_event = self.m.clock.after(self._st_period(), self._st_fire, "systick")
+        self.st_held = count
+        if self.st_ctrl & 1 and (self.st_load or count):
+            self.st_top = self.st_load
+            self.st_val_base = self.m.clock.cycles + ((count - self.st_top) * self._st_div() if count else 0)
+            self.st_event = self.m.clock.at(self.st_val_base + self._st_period(), self._st_fire, "systick")
 
     def _st_fire(self) -> None:
         ev = self.st_event
-        if ev is None or ev.when > self.m.clock.cycles or not self.st_ctrl & 1 or not self.st_load:
+        if ev is None or ev.when > self.m.clock.cycles or not self.st_ctrl & 1:
             return      # scheduled before a reset or a restart: not the running counter's event
         self.st_countflag = True
         if self.st_ctrl & 2:
             self.set_pending(SYSTICK)
-        self.st_val_base = self.m.clock.cycles
-        self.st_event = self.m.clock.after(self._st_period(), self._st_fire, "systick")
+        self.st_val_base, self.st_top = self.m.clock.cycles, self.st_load
+        self.st_event = self.m.clock.after(self._st_period(), self._st_fire, "systick") if self.st_load else None
 
     def _st_val(self) -> int:
-        if not (self.st_ctrl & 1) or not self.st_load:
-            return 0
-        div = 1 if self.st_ctrl & 4 else 8
-        elapsed = (self.m.clock.cycles - self.st_val_base) // div
-        return (self.st_load & 0xFFFFFF) - (elapsed % ((self.st_load & 0xFFFFFF) + 1))
+        if self.st_event is None:
+            return self.st_held if not self.st_ctrl & 1 else 0
+        elapsed = (self.m.clock.cycles - self.st_val_base) // self._st_div()
+        return self.st_top - (elapsed % (self.st_top + 1) if elapsed > 0 else elapsed)
 
     # -------------------------------------------------------------- registers
     def read32(self, off: int) -> int:
@@ -160,7 +167,7 @@ class Nvic(Peripheral):
         if a == 0xE000E018:
             return self._st_val()
         if a == 0xE000E01C:
-            return 0x40000000 | (self.m.clock.hz // 8 // 100)
+            return self.st_calib if self.st_calib is not None else 0x40000000 | (self.m.clock.hz // 8 // 100)
         if 0xE000E100 <= a < 0xE000E180 or 0xE000E180 <= a < 0xE000E200:
             idx = ((a - 0xE000E100) % 0x80) // 4
             return self._bits(self.enabled, idx)
@@ -219,11 +226,14 @@ class Nvic(Peripheral):
     def write32(self, off: int, v: int) -> None:
         a = self.base + off
         if a == 0xE000E010:
+            if (v ^ self.st_ctrl) & 5:
+                count = self._st_val()
+                self.st_ctrl = v & 7
+                self._st_restart(count)
             self.st_ctrl = v & 7
-            self._st_restart()
         elif a == 0xE000E014:
             self.st_load = v & 0xFFFFFF
-            if self.st_ctrl & 1:
+            if self.st_ctrl & 1 and self.st_event is None:
                 self._st_restart()
         elif a == 0xE000E018:
             self.st_countflag = False

@@ -52,11 +52,18 @@ when the APB is divided, as on the chip; the UARTs' baud rates follow the same
 APB clocks), timer-triggered ADC sequences (HRTIM too on the STM32G4), I2C state
 machines with pluggable slaves (a transfer costs its bus time), CAN/FDCAN,
 CORDIC, flash with persistence, IWDG resets, an RTC on virtual time with alarms and wake-up timer (24-hour
-format only; the alarms' mask bits and init mode from memory of the STM32
-manuals, sub-second alarms not modelled). After a
+format only; sub-second alarms not modelled; on the STM32 the alarms' mask bits
+and init mode are from memory of its manuals). The N32G45x's RTC
+runs at the rate its clock source and prescaler give. After a
 watchdog or software reset the RCC's status register shows the cause next to
-the pin flag, and no power-on (bit positions and the pin flag from memory of the
-STM32 manuals); the B2500 HMJ-2 checks its watchdog flag at every start.
+the pin flag, and no power-on (on the STM32 from memory of its
+manuals); the B2500 HMJ-2 checks its watchdog flag at every start.
+The watchdog's first period counts from 0xFFF unless the firmware feeds it before
+the start, and a new reload value counts from the next feed. It runs from the
+low-speed oscillator, 40 kHz here, which may be anything from 30 to 60 kHz on an
+N32G45x: `--lsi-hz 60000` (`Emulator(..., lsi_hz=60000)`) shows whether a firmware feeds
+it often enough on a fast one, 30000 whether its RTC copes with a slow one. The
+window watchdog is modelled on the N32G45x only.
 The backup domain (LSE and RTC settings, the backup registers) survives such a
 reset and is cleared by BDSFTRST, except for the calendar, which runs on: the
 Venus controls set the RTC up only when their backup register is empty. Register
@@ -142,9 +149,20 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   location that is not erased is dropped and sets the error flags; a store of another
   size than the flash programs (32 bits on the N32) is a bus error; so is none of this
   allowed with the internal oscillator off, or the controller written while it is busy.
-* *clocks*: a peripheral whose clock is off in the RCC ignores writes and reads as 0; a
-  rising reset bit resets it (it is not held in reset). The access itself is only a note and does not
-  change the exit code, as shipped firmware makes some.
+* *clocks*: a peripheral whose clock is off in the RCC ignores writes and reads as 0. The
+  access itself is only a note and does not change the exit code, as shipped firmware
+  makes some. The same goes for a peripheral whose reset bit stays set, but that is listed.
+  Oscillators and PLL take their time to start. Listed are: a switch to a clock that is
+  off, a change to one in use, HCLK above 144, PCLK1 above 36 or PCLK2 above 72 MHz, and
+  an HCLK that is not the 144 MHz marsemu always runs at, 0.25 s after the clocks were last
+  right (the crystal is `Profile.hse_hz`, 8 MHz).
+* *gpio*: configuring a pin that the port's lock register has frozen, and an output on a
+  pin that `SW_JTAG_CFG` leaves to the debug port.
+* *rtc*: the backup domain needs `PWR_CTRL.DBKP`; the RTC needs its keys and init mode, and
+  stands still without a clock; it starts at 2000-01-01 instead of the host's date, and
+  its interrupts need EXTI lines 17 and 20. A second that is more than 3 % off is listed.
+* *watchdog*: prescaler and reload value need the key 0x5555 and the last write to be done.
+* *power*: WFI or WFE with SLEEPDEEP set (it only sleeps here).
 * *serial ports*: sending needs the transmitter on; a baud rate that is 4 % or more off
   the module's 115200 or the extension packs' 9600 gives garbage; bytes nobody reads
   in time are lost (`strict_rx`; only a note while a flash operation holds the CPU,
@@ -158,7 +176,7 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
 An empty list is no proof that a firmware works on a device. Not covered: the time
 instructions take, alignment and
 division faults, DMA to a peripheral without a clock, the clocks and set-up of the external memory
-and the QSPI window, pin multiplexing, timer modes, the clock tree, the
+and the QSPI window, pin multiplexing, timer modes, the low-power modes, the
 front end's EEPROM, and everything the plant models simplify. The
 4 % are from memory of similar chips' manuals. On
 a whole device with several MCUs only the control board is strict.
@@ -313,6 +331,13 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
   carried out, with one warning each in the log: a store or an erase while the
   flash is locked, a store without the program bit, or over a cell that was not
   erased (a wild pointer, usually).
+* N32G45x: the low-power modes (STOP, STANDBY) are plain sleep; the LSE is ready at
+  once (2 s on a device); the LSI cannot be measured with TIM5; a pin's own output or
+  pull makes no EXTI edge; SAC, RNGC and the comparators' filter have no model; code
+  rewritten through one address of the SRAM (0x10000000 is a second one) may run on
+  unchanged at the other. How long IWDG_STS shows an update, and which RTC registers
+  the keys protect, is not in the manual.
+* The window watchdog of the STM32 is a register file.
 * GDB single-steps in thread context; exceptions taken while stopped are
   delivered on the next continue.
 

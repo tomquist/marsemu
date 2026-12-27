@@ -25,7 +25,10 @@ def add_debug_options(p) -> None:
                    "HMJ-2 for builds for the HMJ board, else the profile's)")
     g.add_argument("--uid", help="MCU unique ID as 24 hex digits (default: derived from the image)")
     g.add_argument("--gdb", metavar="PORT", type=int, help="halt at reset and serve the GDB remote protocol")
-    g.add_argument("--no-watchdog", action="store_true", help="IWDG expiry does not reset (handy when debugging)")
+    g.add_argument("--no-watchdog", action="store_true", help="a watchdog that expires does not reset (handy when debugging)")
+    g.add_argument("--lsi-hz", type=int, metavar="HZ",
+                   help="frequency of the MCU's low-speed oscillator, which clocks the watchdog (default 40000; the "
+                        "N32G45x's datasheet allows 30000 to 60000; Cortex-M images only)")
     g.add_argument("--inject", action="append", default=[], metavar="T:TOPIC=PAYLOAD",
                    help="at virtual second T deliver an MQTT message, e.g. '30:+/App/+/ctrl=cd=1' "
                         "(+ in the topic is replaced by the firmware's subscription)")
@@ -59,6 +62,8 @@ def emulator_options(args) -> dict:
         out["device_type"] = args.device_type
     if args.latency_seed is not None:
         out["latency_seed"] = args.latency_seed
+    if args.lsi_hz is not None:
+        out["lsi_hz"] = args.lsi_hz
     if args.worn_flash:
         out["worn_flash"] = True
     if args.strict:

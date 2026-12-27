@@ -8,8 +8,10 @@ device.  In strict mode (N32G45x boards, ``Emulator(strict=True)``, ``--strict``
 * an access to memory that is not there is a bus error, the SRAM has the size of
   the part and starts with random content, system memory is read-only and the
   flash keeps its content when it refuses a store or an erase;
-* a peripheral whose clock is off ignores writes and reads as 0, and a pulse on
-  its reset bit resets it;
+* a peripheral whose clock is off, or whose reset bit stays set, ignores writes
+  and reads as 0;
+* the clock tree has to give the frequency marsemu runs at, within the chip's
+  limits; the watchdog's settings, the RTC and the backup domain are write protected;
 * the serial ports send only with their transmitter on, garble what goes over a
   line whose other end has another baud rate, and lose bytes that nobody reads.
 
@@ -82,13 +84,23 @@ class _ClockOff(Peripheral):
         self.write(off, 4, value)
 
 
+class _InReset(_ClockOff):
+    """Stands in for a peripheral while its reset bit is set."""
+
+    def _note(self, what: str, off: int) -> None:
+        if self.m.running:
+            self.m.violation("clock", f"{self.name} reset", f"{self.name}: {what} while its reset bit is still set "
+                             f"(first {self.reg_name(off)})")
+
+
 class ClockGate:
-    """Routes the CPU's accesses past the peripherals whose clock is off."""
+    """Routes the CPU's accesses past the peripherals whose clock is off or that are held in reset."""
 
     def __init__(self, machine):
         self.m = machine
         self.rcc = machine.bus.get("RCC")
         self.off = {n: _ClockOff(machine.bus.get(n)) for n in CLOCKS if n in machine.bus.peripherals}
+        self.held = {n: _InReset(p.p) for n, p in self.off.items() if n not in NO_RESET}
         self.rcc.watchers.append(self._written)
 
     def enabled(self, name: str) -> bool:
@@ -96,7 +108,13 @@ class ClockGate:
         return bool(self.rcc.regs.get(reg, 0) >> bit & 1)
 
     def __call__(self, p: Peripheral) -> Peripheral:
-        return self.off[p.name] if p.name in self.off and not self.enabled(p.name) else p
+        if p.name not in self.off:
+            return p
+        if not self.enabled(p.name):
+            return self.off[p.name]
+        reg, bit = CLOCKS[p.name]
+        # the reset bits sit where the enable bits do
+        return self.held[p.name] if p.name in self.held and self.rcc.regs.get(RESET_OF[reg], 0) >> bit & 1 else p
 
     def _written(self, off: Optional[int], old: int, new: int) -> None:
         """The RCC was written, or reset (``off`` None)."""
@@ -105,8 +123,8 @@ class ClockGate:
             return
         for en, rst in RESET_OF.items():
             if off == rst:
+                self.m.bus.forget_routes()
                 for name, (reg, bit) in CLOCKS.items():
-                    # the reset bits sit where the enable bits do
                     if reg == en and new & ~old & 1 << bit and name in self.m.bus.peripherals \
                             and name not in NO_RESET:
                         self.m.bus.get(name).reset()
@@ -119,6 +137,7 @@ def enable(machine, seed: int = 0) -> None:
     m.write(m.sram_base, random.Random(seed).randbytes(m.sram_size))
     m.uc.mem_protect(0x1FFF0000, 0x10000, UC_PROT_READ | UC_PROT_EXEC)
     m.bus.gate = ClockGate(m)
+    m.bus.get("RTC").power_on()
     flash = m.bus.get("FLASH")
     # option bytes (0x1FFFF800), with OPTPG and OPTWRE set (vendor's n32g45x.h)
     m.option_store = lambda addr: (0x1FFFF800 <= addr < 0x1FFFF820 and

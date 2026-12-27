@@ -47,6 +47,7 @@ def test_bitband_reads_one_high_gpio_pin():
     m, img = make(thumb(0xE7FE))
     boot(m, img)
     gpio = m.bus.get("GPIOB")
+    gpio.regs.update({0x00: 0x44444444, 0x04: 0x44444444})     # inputs: analog after a reset, which reads 0
     gpio.float_level = 0
     gpio.inputs[9] = 1
     pid = 0x42000000 + (gpio.base + 0x08 - 0x40000000) * 32
@@ -64,7 +65,8 @@ def test_mmio_trace_shows_bitband_accesses(tmp_path):
     cpu_access(m, LDR, pod14)
     t.f.close()
     lines = [ln.split()[2:] for ln in open(tmp_path / "t")]
-    assert lines == [["wb", "GPIOB.POD", "4", "00004000"], ["rb", "GPIOB.POD", "4", "00004000"]]
+    # PB4 is 1 after a reset
+    assert lines == [["wb", "GPIOB.POD", "4", "00004010"], ["rb", "GPIOB.POD", "4", "00004010"]]
 
 
 def _queued(m):
@@ -152,6 +154,7 @@ def test_reset_cause_flags(build, csr, rmvf):
     assert flags() == 0
     m.bus.write(0x40003004, 0)                         # the watchdog: 4 * 16 / 40 kHz
     m.bus.write(0x40003008, 15)
+    m.bus.write(0x40003000, 0xAAAA)                    # else the first period counts from 0xFFF
     m.bus.write(0x40003000, 0xCCCC)
     m.run(seconds=0.002)
     assert m.last_reset == "IWDG" and flags() == PIN | IWDG
