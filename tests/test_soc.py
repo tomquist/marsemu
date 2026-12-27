@@ -622,3 +622,14 @@ def test_rtc_interrupt_turned_on_after_the_alarm_comes_at_once():
         assert not m.nvic.pending[16 + irq]
         rtc.write32(ctrl, 0x2200)
         assert m.nvic.pending[16 + irq]
+
+
+def test_rtc_control_write_in_the_handler_does_not_repeat_the_interrupt():
+    for (m, rtc, ctrl, *_), irq in zip(_rtcs(), (41, 2, 41)):
+        rtc.write32(0x20 if ctrl == 8 else 0x48, 1 << 31 | 1 << 23 | 1 << 15 | 1 << 7)
+        rtc.write32(ctrl, 0x2200)
+        m.advance(2)
+        assert m.nvic.pending[16 + irq]
+        m.nvic.pending[16 + irq] = False                             # taken
+        rtc.write32(ctrl, 0x2200)                                    # before it clears the flag
+        assert not m.nvic.pending[16 + irq]

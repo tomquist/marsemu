@@ -1854,12 +1854,13 @@ class Rtc(Base):
         if off in (0x00, 0x04):
             self._write_calendar(off, v)
             return
+        turned_on = v & ~self.regs.get(off, 0)
         self.regs[off] = v
         if off in (0x08, 0x14):
             self._wkup()
         if off in (0x08, 0x1C, 0x20):
             self._arm_alarms()
-        if off == 0x08:                             # an interrupt turned on for a flag that is up
+        if off == 0x08 and turned_on & 0x7000:      # an interrupt turned on, maybe for a flag that is up
             self.update_irq()
 
     def _init_mode(self, on: bool) -> None:

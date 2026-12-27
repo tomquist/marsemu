@@ -752,10 +752,12 @@ class B2500Plant:
         solar = sum(c.dc_power for c in self.pv)
         # no pack to discharge: the outputs share what the PV leaves
         spare = math.inf if self._packs(charge=False) else max(0.0, solar - self.STANDBY_W)
+        alive = 1e-6 if spare > 0 else 0.0
         for k, o in enumerate(self.out):
-            # an even share, and what the outputs after it cannot use
+            # an even share, and what the outputs after it cannot use; one that takes
+            # nothing keeps its voltage as long as there is any PV
             rest = self.out[k + 1:]
-            dc_max = max(spare / (1 + len(rest)), spare - sum(x.demand for x in rest))
+            dc_max = max(spare / (1 + len(rest)), spare - sum(x.demand for x in rest), alive)
             o.step(dt, vb, dc_max) if self.v1 else o.step(dt, dc_max)
             spare += o.dc_power
         if through:

@@ -619,12 +619,13 @@ class RtcG4(n32.Rtc):
         if off in (0x00, 0x04):
             super().write32(off, v)
             return
+        turned_on = v & ~self.regs.get(off, 0)
         self.regs[off] = v
         if off in (0x18, 0x14):
             self._wkup_g4()
         if off in (0x18, 0x40, 0x48):
             self._arm_alarms()
-        if off == 0x18:
+        if off == 0x18 and turned_on & 0x7000:
             self.update_irq()
 
     def _wkup_g4(self):

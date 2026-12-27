@@ -827,3 +827,15 @@ def test_a_start_waits_for_the_run_before_to_be_saved(monkeypatch, tmp_path):
     app.start({"image": "x.bin"})
     t.join()
     assert log == ["load", "saving", "saved", "load"]
+
+
+@pytest.mark.parametrize("profile", ["b2500-v1", "b2500-v3"])
+def test_an_output_without_a_load_keeps_its_voltage_beside_one_that_takes_all(b2500_bench, profile):
+    b = b2500_bench(profile, pv=[300, 0])
+    b.output_ma(8000)
+    b.plant._packs = lambda charge: []
+    b.plant.override("inverter2", "off")
+    b.pins(6, 14, 15)
+    b.run(60)
+    first, second = (b.plant.out[::-1] if b.plant.out[0].power == 0 else b.plant.out)
+    assert first.power > 200 and second.power == 0 and second.v > 40
