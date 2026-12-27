@@ -200,6 +200,7 @@ def test_timers_run_at_their_apb_clock():
     for t in (t6, t1):
         t.write32(0x28, 1)
         t.write32(0x2C, 35999)
+        t.write32(0x14, 1)                    # UDGN: the prescaler takes effect
     assert t6.period() == 144_000 and t1.period() == 72_000
     m.bus.write(0x40021004, 0)                # undivided APBs: timers at HCLK
     assert t6.period() == 72_000

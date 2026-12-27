@@ -1220,6 +1220,34 @@ class DmaChannel:
                 self.dma.regs[self.off + 4] = self.total
                 self.pos = 0
 
+    def request_item(self, paddr: int) -> None:
+        """One request of a peripheral that is not the transfer's own end (a timer):
+        move one item between memory and ``paddr``."""
+        cfg, bus = self.cfg(), self.dma.m.bus
+        if not cfg & 1 or cfg & 0x4000 or not self.ndtx:
+            return
+        if not cfg & 0x10:
+            self.push(bus.read(paddr, self.psize()))
+            return
+        size = self.msize()
+        addr = self.maddr + self.pos * (size if cfg & 0x80 else 0)
+        try:
+            value = int.from_bytes(self.dma.m.read(addr, size), "little")
+        except UcError:
+            if self._bad_memory(addr):
+                return
+            raise
+        n = self.ndtx - 1
+        self.pos += 1
+        if n == 0 and cfg & 0x20:       # circular
+            self.pos = 0
+        self.dma.regs[self.off + 4] = n or (self.total if cfg & 0x20 else 0)
+        bus.write(paddr, value & (1 << 8 * self.psize()) - 1, self.psize())
+        if n == self.total // 2 and self.half_transfer:
+            self.flag(0x4)
+        if n == 0:
+            self.flag(0x2)
+
     def push_many(self, values) -> None:
         """Peripheral -> memory transfer of several items (an ADC sequence):
         the same as :meth:`push` for each, with one memory write per run of
@@ -1432,15 +1460,22 @@ class Timer(Base):
 
     A running timer keeps the cycle its counter was 0 at (``t0``).  Flags are
     raised when somebody looks; a clock event is only scheduled for an update
-    or compare match that an interrupt or DMA request listens to.  It counts up
-    in every mode: the direction, centre-aligned counting and the slave modes
-    are ignored.
+    or compare match that an interrupt or DMA request listens to.  The slave
+    modes are ignored.
 
-    From memory of the STM32 manuals: a channel in output mode raises its flag
-    when the counter reaches the compare value, whether the channel is enabled
-    or not.  The prescaler, and reload and compare values with their preload bit
-    set, take effect at the next update; while the timer is stopped they do at
-    once, which spares init code its UG."""
+    A channel in output mode raises its flag when the counter reaches the compare
+    value, whether the channel is enabled or not.  The prescaler, and reload and
+    compare values with their preload bit set, take effect at the next update.
+
+    The count is kept as a position in a *leg*: the ticks from one overflow or
+    underflow to the next, all of them in one direction.  The STM32 builds share
+    this class; there it counts up in every mode, and values written to a stopped
+    timer take effect at once (see :attr:`MANUAL` and :class:`N32Timer`)."""
+
+    #: follow the N32G45x manual in what was only compared with that one: the
+    #: repetition counter, UPDIS, the direction, a reload value of 0, values that
+    #: wait for an update in a stopped timer, too, and compare values beyond the reload
+    MANUAL = False
 
     #: compare channels, where not 4
     CHANNELS = {"TIM6": 0, "TIM7": 0, "TIM14": 1, "TIM15": 2, "TIM16": 1, "TIM17": 1}
@@ -1453,8 +1488,19 @@ class Timer(Base):
         self.overflows = 0
         #: values still in effect until the next update, where they differ from the register
         self.held: Dict[int, int] = {}
+        self._start_over()
         super().__init__(machine, name, base)
         self.register_levels()
+
+    def _start_over(self) -> None:
+        #: overflows to go before the one that makes an update event
+        self.rep = 0
+        #: the count is past the reload value: on to the end of the counter
+        self.past = False
+        #: counting down; centre-aligned
+        self.down = self.centre = False
+        #: DMA requests (bits as in STS) not sent yet
+        self.requests = 0
 
     def reset(self):
         super().reset()
@@ -1463,6 +1509,7 @@ class Timer(Base):
             self.ev.cancel()
         self.ev = None
         self.held = {}
+        self._start_over()
 
     def _irqname(self, kind: str) -> str:
         if self.name in ("TIM1", "TIM8"):
@@ -1475,7 +1522,8 @@ class Timer(Base):
         up = bool(sts & en & 1)
         cc = bool(sts & en & 0x1E)
         if len(self.irqs) <= 1:
-            return {n: up or cc for n in self.irqs} or {self.name: up or cc}
+            on = bool(sts & en & 0xFF)
+            return {n: on for n in self.irqs} or {self.name: on}
         out = {}
         for n in self.irqs:
             if "_UP" in n:
@@ -1483,7 +1531,7 @@ class Timer(Base):
             elif "_CC" in n:
                 out[n] = cc
             else:
-                out[n] = False
+                out[n] = bool(sts & en & (0x80 if "_BRK" in n else 0x60))
         return out
 
     #: the counter's width
@@ -1516,50 +1564,94 @@ class Timer(Base):
 
     def _top(self) -> int:
         """The count the counter wraps after."""
-        return self._active(0x2C, 0xFFFF) & self.COUNT_MASK
+        return self.COUNT_MASK if self.past else self._active(0x2C, 0xFFFF) & self.COUNT_MASK
+
+    def _blocked(self) -> bool:
+        """Manual: "When the AR value is null, the counter does not work"."""
+        return self.MANUAL and not self._top()
+
+    def _leg(self) -> int:
+        """Counts from one overflow or underflow to the next (centre-aligned: up to AR, or back to 0)."""
+        return self._top() + (not self.centre)
 
     def period(self) -> int:
-        return self._tick() * (self._top() + 1)
+        """Core clocks from one overflow or underflow to the next."""
+        return self._tick() * self._leg()
+
+    def _pos(self, count: int) -> int:
+        """Where in its leg the counter is at ``count``, and the count at a position."""
+        return self._top() - count if self.down else count
 
     def _set_count(self, count: int) -> None:
         """Continue from ``count`` (in a running timer)."""
-        self.t0 = self.m.clock.cycles - count * self._tick()
         self._check_top(count)
+        self.t0 = self.m.clock.cycles - self._pos(count) * self._tick()
 
     def _check_top(self, count: int) -> None:
-        if count > self._top():             # past the reload value: on to the end of the counter
-            self.held[0x2C] = self.COUNT_MASK
+        self.past = False
+        self.past = count > self._top() and not self.down and not self._blocked()
+
+    def _update_event(self) -> None:
+        """The preloaded values take effect."""
+        self.held.clear()
 
     def _advance(self) -> None:
         """Bring the count and the flags up to now."""
-        if not self.regs.get(0x00, 0) & self.CEN:
+        regs = self.regs
+        ctrl = regs.get(0x00, 0)
+        if not ctrl & self.CEN:
+            return
+        leg = self._leg()
+        if leg <= 1 and self._blocked():
             return
         elapsed = self.m.clock.cycles - self.t0
-        period = self.period()
-        if elapsed >= period:
-            self.overflows += 1
-            ctrl = self.regs[0x00]
-            flags = self._matches(self.regs.get(0x24, 0) + 1, self._top()) | (0 if ctrl & self.UDIS else 1)
-            self.held.clear()
-            if ctrl & self.OPM:
-                self.regs[0x00] = ctrl & ~self.CEN
-                self.regs[0x24] = 0
-                self.regs[0x10] = self.regs.get(0x10, 0) | flags | self._matches(0, 0)
-                return
-            self.t0 += period
-            elapsed -= period
-            period = self.period()
-            more = elapsed // period
-            self.overflows += more
-            self.t0 += more * period
-            count = elapsed % period // self._tick()
-            flags |= self._matches(0, self._top() if more else count)
-        else:
-            count = elapsed // self._tick()
-            flags = self._matches(self.regs.get(0x24, 0) + 1, count)
-        self.regs[0x24] = count
+        tick, last, flags = self._tick(), self._pos(regs.get(0x24, 0)), 0
+        updis = self.MANUAL and ctrl & self.UDIS
+        while elapsed >= (length := tick * leg):
+            n = elapsed // length
+            if self.past:
+                n = 1
+            elif not updis and (self.held or ctrl & self.OPM):      # the update may change what follows
+                n = min(n, self.rep + 1)
+            flags |= self._matches(last + 1, leg)
+            if n > 1:
+                flags |= self._matches(0, leg, self.centre)
+                if self.centre and n > 2:
+                    flags |= self._matches(0, leg)
+            self.overflows += n
+            self.t0 += n * length
+            elapsed -= n * length
+            last = -1
+            self.past = False
+            if self.centre and n & 1:
+                self._turn(not self.down)
+            update = n > self.rep
+            if not update:
+                self.rep -= n
+            else:
+                n -= self.rep + 1
+                if not updis:
+                    flags |= 0 if ctrl & self.UDIS else 1
+                    self._update_event()
+                    if ctrl & self.OPM:
+                        regs[0x00] &= ~self.CEN
+                        elapsed = 0
+                        break
+                if self.MANUAL:
+                    every = self._repeat() + 1
+                    self.rep = every - 1 - n % every
+            tick, leg = self._tick(), self._leg()
+            if self._blocked():
+                self.t0, elapsed = self.m.clock.cycles, 0
+                break
+        pos = elapsed // tick
+        if pos > last:
+            flags |= self._matches(last + 1, pos)
+            regs[0x24] = self._pos(pos)
         if flags:
-            self.regs[0x10] = self.regs.get(0x10, 0) | flags
+            regs[0x10] = regs.get(0x10, 0) | flags
+            if self.MANUAL and regs.get(0x0C, 0) & 0x1F00:
+                self._request(flags)
 
     def _catch_up(self) -> None:
         """Before an access: an event that is due but has not run yet comes first."""
@@ -1583,18 +1675,25 @@ class Timer(Base):
         when = None
         # only schedule real events when someone listens (IRQ or DMA);
         # otherwise the update flag is derived lazily from elapsed time
-        if self.regs.get(0x00, 0) & self.CEN:
-            wrap = self._top() + 1
+        if self.regs.get(0x00, 0) & self.CEN and not self._blocked():
+            wrap = self._leg()
+            waiting = self.held or self.past
             on = self.regs.get(0x0C, 0)
             on = (on | on >> 8) & 0x1E
             # a held value may bring a compare channel into range at the next update
-            counts = [wrap] if self._listened() or on and self.held else []
+            counts = [wrap] if on and waiting else []
+            if self._listened():
+                counts.append(wrap if self.past else wrap * (self.rep + 1))
             if on:
-                now = self.regs.get(0x24, 0)
+                now, top = self._pos(self.regs.get(0x24, 0)), self._top()
                 for flag, ccr in self._compares():
-                    if on & flag and ccr < wrap:
-                        # past it: next period, whose length is only known when nothing is held
-                        counts.append(ccr if ccr > now else wrap if self.held else wrap + ccr)
+                    if on & flag:
+                        at = self._position(ccr, top, self.down)
+                        if at is not None and at > now:
+                            counts.append(at)
+                        elif at is not None or self.centre:
+                            # past it: next leg, which is only known when nothing waits for the update
+                            counts.append(wrap if waiting or self.centre else wrap + at)
             if counts:
                 when = self.t0 + min(counts) * self._tick()
         if self.ev:
@@ -1628,12 +1727,33 @@ class Timer(Base):
                 out.append((flag, self._active(0x34 + 4 * i) & self.COUNT_MASK))
         return out
 
-    def _matches(self, first: int, last: int) -> int:
-        """Flags of the compare values the counter passed from ``first`` to ``last``."""
+    def _position(self, ccr: int, top: int, down: bool) -> Optional[int]:
+        """Where in a leg to or from ``top`` a compare value raises its flag, or None."""
+        if not self.centre:
+            if ccr > top:                   # at the overflow, says the manual
+                return top + 1 if self.MANUAL else None
+            return top - ccr if down else ccr
+        # centre-aligned (manual, figure 11-22): CAMSEL selects the direction that raises the flag, and
+        # a turning point belongs to the leg that starts there; what is beyond AR always does at AR
+        if ccr > top:
+            return 0 if down else None
+        if ccr == (0 if down else top):
+            return None
+        return (top - ccr if down else ccr) if self.regs.get(0x00, 0) >> (5 if down else 6) & 1 else None
+
+    def _matches(self, first: int, last: int, other: bool = False) -> int:
+        """Flags of the compare values passed between two positions of this leg (or of the ``other`` direction's)."""
         flags = 0
         if first <= last:
+            top = self._top()
+            if not self.centre and not self.down and last <= top:       # the usual case, fast
+                for flag, ccr in self._compares():
+                    if first <= ccr <= last:
+                        flags |= flag
+                return flags
             for flag, ccr in self._compares():
-                if first <= ccr <= last:
+                at = self._position(ccr, top, self.down != other)
+                if at is not None and first <= at <= last:
                     flags |= flag
         return flags
 
@@ -1663,12 +1783,12 @@ class Timer(Base):
 
     def _as_of_now(self, fn):
         """``fn()`` with the registers brought up to now; the timer itself is left as it was."""
-        saved = dict(self.regs), dict(self.held), self.t0, self.overflows
+        saved = dict(self.regs), dict(self.held), self.t0, self.overflows, self.rep, self.past, self.down, self.requests
         try:
             self._advance()
             return fn()
         finally:
-            regs, held, self.t0, self.overflows = saved
+            regs, held, self.t0, self.overflows, self.rep, self.past, self.down, self.requests = saved
             for d, old in ((self.regs, regs), (self.held, held)):
                 d.clear()
                 d.update(old)
@@ -1692,34 +1812,321 @@ class Timer(Base):
         if off == 0x14:  # EVTGEN
             if v & 1:  # UG: a new period, from 0
                 ctrl = self.regs.get(0x00, 0)
-                self.held.clear()
-                self.regs[0x24] = 0
-                self._set_count(0)
+                if not (self.MANUAL and ctrl & self.UDIS):
+                    self._update_event()
+                    self.rep = self._repeat()
+                self.past = False
+                if self.centre:
+                    self._turn(False)
+                self.regs[0x24] = self._pos(0)
+                self._set_count(self.regs[0x24])
                 if not ctrl & (self.UDIS | self.URS):
                     self.regs[0x10] = self.regs.get(0x10, 0) | 1
+                    self._request(1)
         elif off == 0x24:  # CNT
             self.regs[0x24] = v & self.COUNT_MASK
             if running:
-                self.held.pop(0x2C, None)
+                if not self.MANUAL:
+                    self.held.pop(0x2C, None)
                 self._set_count(self.regs[0x24])
-        elif running and self._preloaded(off):
+        elif (running or self.MANUAL) and self._preloaded(off):
             self.held.setdefault(off, old)
             self.regs[off] = v
         else:
+            pos = self._pos(self.regs.get(0x24, 0)) if self.down else 0
+            blocked = self._blocked()
             self.regs[off] = v
-            if off == 0x00 and (old ^ v) & self.CEN:
-                self.held.clear()
-                if v & self.CEN:
-                    self._set_count(self.regs.get(0x24, 0))
-            elif off == 0x2C and running:
-                self.held.pop(0x2C, None)
-                self._check_top(self.regs.get(0x24, 0))
+            if off == 0x00:
+                if self.MANUAL:
+                    self._new_mode(old, v)
+                if (old ^ v) & self.CEN:
+                    if not self.MANUAL:
+                        self.held.clear()
+                    if v & self.CEN:
+                        self._set_count(self.regs.get(0x24, 0))
+            elif off == 0x2C:
+                if running or self.MANUAL:
+                    self.held.pop(0x2C, None)
+                if running:
+                    count = self.regs.get(0x24, 0)
+                    self._check_top(count)
+                    if blocked:
+                        self._set_count(count)
+                    else:                   # counting down, the leg now starts elsewhere
+                        self.t0 -= (self._pos(count) - pos) * self._tick() if self.down else 0
+            elif self.MANUAL and self.held:
+                self.held.pop(off, None)
+                self._drop_held()
         self._schedule()
         if off in (0x0C, 0x14):
             self.update_irq()
 
+    # what only the N32's timers do, see N32Timer
+    def _repeat(self) -> int:
+        return 0
 
-class AdcTimer(Timer):
+    def _request(self, flags: int) -> None:
+        pass
+
+    def _turn(self, down: bool) -> None:
+        pass
+
+    def _new_mode(self, old: int, new: int) -> None:
+        pass
+
+    def _drop_held(self) -> None:
+        pass
+
+
+class N32Timer(Timer):
+    """TIM1-TIM8 as in the N32G45x user manual (chapters 11 to 13): on top of
+    :class:`Timer` the direction and centre-aligned counting, the repetition
+    counter, DMA requests, events by software and the lock bits (strict mode).
+
+    Inputs do not exist: no input capture (unless a board model calls
+    :meth:`capture`), no slave mode, no break input."""
+
+    MANUAL = True
+
+    #: where update and compare 1-4 ask for DMA: (controller, ((channel, CHSEL number), ...)).  The channel
+    #: is the one without DMA_CHMAPEN (manual, tables 8-4 and 8-5; numbers from DMA_CHSELx)
+    DMA_REQUESTS = {
+        "TIM1": ("DMA1", ((5, 24), (2, 7), (3, 12), (6, 30), (4, 17))),
+        "TIM2": ("DMA1", ((2, 8), (5, 26), (7, 35), (1, 3), (7, 36))),
+        "TIM3": ("DMA1", ((3, 14), (6, 31), None, (2, 9), (3, 13))),
+        "TIM4": ("DMA1", ((7, 37), (1, 4), (4, 20), (5, 27), None)),
+        "TIM5": ("DMA2", ((2, 10), (5, 23), (4, 17), (2, 9), (1, 0))),
+        "TIM6": ("DMA2", ((3, 15),)),
+        "TIM7": ("DMA2", ((4, 19),)),
+        "TIM8": ("DMA2", ((1, 3), (3, 13), (5, 22), (1, 2), (2, 6))),
+    }
+
+    def reset(self):
+        super().reset()
+        self.bkdt_written = False
+
+    def _repeat(self) -> int:
+        return self.regs.get(0x30, 0) & 0xFF if self.name in self.APB2_TIMERS else 0
+
+    def _update_event(self) -> None:
+        super()._update_event()
+        if self.regs.get(0x44, 0) & 0x4000 and self.name in self.APB2_TIMERS:   # AOEN sets MOEN
+            self.regs[0x44] |= 0x8000
+
+    def _turn(self, down: bool) -> None:
+        self.down = down
+        self.regs[0x00] = self.regs.get(0x00, 0) & ~0x10 | down << 4            # DIR shows it
+
+    def _new_mode(self, old: int, new: int) -> None:
+        top = self._top()
+        self._drop_held()
+        if old & new & self.CEN and new & 0x60 and not old & 0x60 and self.m.strict:
+            self.m.violation("timer", f"{self.name}+camsel", f"{self.name}: switched to centre-aligned counting while "
+                             "it runs, which the manual does not allow")
+        turned = (old ^ new) & 0x70 and self.CHANNELS.get(self.name, 4)
+        if turned:
+            self.centre = bool(new & 0x60)
+            self._turn(self.down if self.centre and old & 0x60 else bool(new & 0x10) and not self.centre)
+        if old & new & self.CEN and (turned or self._top() != top):
+            self._set_count(self.regs.get(0x24, 0))
+
+    def _drop_held(self) -> None:
+        """Without its preload bit a value does not wait any more."""
+        for off in [o for o in self.held if not self._preloaded(o)]:
+            del self.held[off]
+
+    def _listened(self) -> bool:
+        if self.regs.get(0x00, 0) & self.UDIS:
+            return False
+        return super()._listened() or bool(self.regs.get(0x04, 0) & 8 and self.regs.get(0x0C, 0) & 0x1E00)
+
+    def cycles_to(self, ch: int) -> Optional[int]:
+        """Core clocks to the next update event (``ch`` 0) or match of a compare channel, None if there is none."""
+        self._catch_up()
+        regs, ctrl = self.regs, self.regs.get(0x00, 0)
+        if not ctrl & self.CEN or self._blocked():
+            return None
+        now, tick, leg = self.m.clock.cycles - self.t0, self._tick(), self._leg()
+        left = leg * tick - now
+        if not ch:
+            if ctrl & self.UDIS:
+                return None
+            return left + self.rep * tick * ((self._active(0x2C, 0xFFFF) & self.COUNT_MASK) + (not self.centre))
+        if regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3:       # input capture
+            return None
+        cc, down = 0x30 + 4 * ch, self.down
+        ccr, top = self._active(cc) & 0xFFFF, self._top()
+        at = self._position(ccr, top, down)
+        # beyond the reload value the output has no edge
+        if at is not None and ccr <= top and at * tick > now:
+            return at * tick - now
+        # in a later leg, from the next update on with the values that wait for it
+        get = self._active
+        for i in range(self.rep + 3):
+            if i == self.rep and not ctrl & self.UDIS:
+                get = regs.get
+            down = down != self.centre
+            top, ccr = get(0x2C, 0xFFFF) & 0xFFFF, get(cc, 0) & 0xFFFF
+            if not top:
+                return None
+            tick = ((get(0x28, 0) & 0xFFFF) + 1) * self.core_cycles_per_tick()
+            at = self._position(ccr, top, down) if ccr <= top else None
+            stops = i == self.rep and ctrl & self.OPM and not ctrl & self.UDIS
+            if at is not None and not (stops and at):
+                return left + at * tick
+            if stops:
+                return None
+            left += (top + (not self.centre)) * tick
+        return None         # a later update may still bring it into range, but only after a write, which arms again
+
+    def pwm_duty(self, ch: int) -> float:
+        """The share of the time (0-1) that the pin of output channel ``ch`` (1-4) is high while the
+        counter runs and the output is on, from the values in effect: mode, polarity, compare
+        value, reload value, direction."""
+        self._catch_up()
+        mode = self.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (4 if ch & 1 else 12) & 7
+        if mode < 6:
+            duty = float(mode == 5)         # forced high; the others do not raise OCxREF by themselves
+        else:
+            ccr, top = self._active(0x30 + 4 * ch) & 0xFFFF, self._active(0x2C, 0xFFFF) & 0xFFFF
+            if self.centre:
+                duty = ccr / top if ccr < top else 1.0
+            else:
+                duty = min(1.0, (ccr + self.down) / (top + 1))
+            if mode == 7:
+                duty = 1.0 - duty
+        return 1.0 - duty if self.regs.get(0x20, 0) >> 4 * ch - 3 & 1 else duty      # CCxP
+
+    # -- DMA
+    def _request(self, flags: int) -> None:
+        on = self.regs.get(0x0C, 0) >> 8 & 0x1F
+        if self.regs.get(0x04, 0) & 8:      # CCDSEL: the channels ask at the update
+            flags = 0x1F if flags & 1 else 0
+        self.requests |= flags & on
+
+    def update_irq(self) -> None:
+        super().update_irq()
+        if self.requests:
+            requests, self.requests = self.requests, 0
+            for i in range(5):
+                if requests >> i & 1:
+                    self._dma(i)
+
+    def _dma(self, i: int) -> None:
+        """Serve one request: an item, or a burst through DADDR."""
+        name, routes = self.DMA_REQUESTS[self.name]
+        dma, bus = self.m.bus.peripherals.get(name), self.m.bus
+        if dma is None or i >= len(routes) or routes[i] is None:
+            return
+        default, number = routes[i]
+        if dma.regs.get(0xA8, 0) & 1:
+            channels = [c for c in dma.ch[1:] if dma.regs.get(c.off + 0x10, 0) & 0x3F == number]
+        else:
+            channels = [dma.ch[default]]
+        for c in channels:
+            if not c.active():
+                continue
+            if c.paddr == self.base + 0x4C:
+                dctrl = self.regs.get(0x48, 0)
+                for k in range((dctrl >> 8 & 0x1F) + 1):
+                    c.request_item(self.base + 4 * ((dctrl & 0x1F) + k))
+            # blocks that move their DMA data themselves (USART, ADC, ...) make their own requests
+            elif not hasattr(bus.owner(c.paddr), "dma_from_memory" if c.cfg() & 0x10 else "dma_to_memory"):
+                c.request_item(c.paddr + (c.pos * c.psize() if c.cfg() & 0x40 else 0))
+
+    # -- registers
+    def capture(self, ch: int) -> None:
+        if self.regs.get(0x10, 0) >> ch & 1:
+            self.regs[0x10] |= 0x100 << ch                  # CCxOCF
+        super().capture(ch)
+
+    def read32(self, off):
+        if off == 0x44:                                     # an update may have set MOEN
+            self._catch_up()
+        elif 0x34 <= off <= 0x40:
+            i = off - 0x34 >> 2
+            if self.regs.get(0x18 + (i >> 1) * 4, 0) >> (i & 1) * 8 & 3:        # an input: reading clears CCxITF
+                self.regs[0x10] = self.regs.get(0x10, 0) & ~(2 << i)
+        return super().read32(off)
+
+    def write32(self, off, v):
+        if off in (0x04, 0x18, 0x1C, 0x20, 0x44) and self.m.strict:
+            v = self._accepted(off, v)
+        super().write32(off, v)
+        if off == 0x14 and v & 0xFE:
+            self._generate(v)
+        elif off in (0x08, 0x18, 0x1C, 0x20, 0x44):
+            self._check_inputs(off, v)
+
+    def _generate(self, v: int) -> None:
+        """EVTGEN's events other than the update: compare, COM, trigger, break."""
+        if not self.CHANNELS.get(self.name, 4):             # TIM6 and TIM7 have none
+            return
+        flags = v & 0x1E
+        for ch in range(1, 5):
+            if v >> ch & 1 and self.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3:
+                self.regs[0x34 + 4 * (ch - 1)] = Timer.read32(self, 0x24)
+                if self.regs.get(0x10, 0) >> ch & 1:
+                    flags |= 0x100 << ch
+        flags |= v & 0x40
+        if self.name in self.APB2_TIMERS:
+            flags |= v & 0x80 | (v & 0x20 if self.regs.get(0x04, 0) & 1 else 0)
+            if v & 0x80:
+                self.regs[0x44] = self.regs.get(0x44, 0) & ~0x8000
+        self.regs[0x10] = self.regs.get(0x10, 0) | flags
+        self._request(flags & 0x1E)
+        self.update_irq()
+
+    def _accepted(self, off: int, v: int) -> int:
+        """What the chip takes of a write to a register with protected bits (strict mode)."""
+        old = self.regs.get(off, 0)
+        lock = self.regs.get(0x44, 0) >> 8 & 3 if self.name in self.APB2_TIMERS else 0
+        keep, why = 0, "locked by BKDT.LCKCFG"
+        if off == 0x44:
+            keep = 0x7CFF if lock > 1 else 0x70FF if lock else 0
+            if self.bkdt_written:                           # LCKCFG: once per reset
+                keep |= 0x300
+            self.bkdt_written = True
+        elif off == 0x04:
+            keep = 0x7F00 if lock else 0                    # OIx, OIxN
+        elif off == 0x20:
+            for i in range(4 if lock > 1 else 0):           # CCxP, CCxNP of the outputs
+                if not self.regs.get(0x18 + (i >> 1) * 4, 0) >> (i & 1) * 8 & 3:
+                    keep |= 0xA << 4 * i
+        else:
+            for i in (0, 1):
+                n = i + (2 if off == 0x1C else 0)
+                if lock > 2 and not old >> 8 * i & 3:
+                    keep |= 0x78 << 8 * i                   # OCxMD, OCxPEN
+                if self.regs.get(0x20, 0) >> 4 * n & 1:     # CCxSEL: only while the channel is off
+                    keep |= 3 << 8 * i
+                    if (old ^ v) >> 8 * i & 3:
+                        why = f"channel {n + 1} is on"
+        if (old ^ v) & keep:
+            self.m.violation("timer", f"{self.name}+{off:x}", f"{self.name}: the chip keeps bits 0x{(old ^ v) & keep:x} "
+                             f"of {self.reg_name(off)} ({why})")
+        return v & ~keep | old & keep
+
+    def _check_inputs(self, off: int, v: int) -> None:
+        """Say once what waits for a signal that is not modelled."""
+        what = None
+        if off == 0x08:
+            what = "slave mode" if v & 0x4007 else None
+        elif off == 0x44:
+            what = "break input" if v & 0x1000 and self.name in self.APB2_TIMERS else None
+        elif self.regs.get(0x20, 0) & 0x1111:
+            on, external = self.regs.get(0x20, 0), self.__dict__.get("external_cc", 0)
+            for i in range(4):
+                if on >> 4 * i & 1 and self.regs.get(0x18 + (i >> 1) * 4, 0) >> (i & 1) * 8 & 3 and not external >> i + 1 & 1:
+                    what = "input capture"
+        if what and what not in self.__dict__.setdefault("_said", set()):
+            self._said.add(what)
+            log.warning("%s: the %s is not modelled", self.name, what)
+            if self.m.strict:
+                self.m.violation("unmodelled", f"{self.name} {what}", f"{self.name}: the {what} is not modelled", note=True)
+
+
+class AdcTimer(N32Timer):
     """A timer that tells the ADCs it triggers when its count or period changes."""
 
     def __init__(self, machine, name, base):
@@ -1863,25 +2270,9 @@ class Adc(Base):
         """Cycles to the timer's next update (its TRGO in mode "update") or, for
         a compare channel, the next match (from memory), or None."""
         tim = self.m.bus.peripherals[timer]
-        tim._catch_up()
-        c1, top = tim.regs.get(0x00, 0), tim._top()
-        if not c1 & 1 or not top:
+        if not ch and (tim.regs.get(0x04, 0) >> 4) & 7 != 2:
             return None
-        now = self.m.clock.cycles - tim.t0
-        left = tim.period() - now
-        if not ch:
-            return left if (tim.regs.get(0x04, 0) >> 4) & 7 == 2 else None
-        if tim.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3:  # input capture
-            return None
-        at = tim._active(0x30 + 4 * ch) & 0xFFFF
-        if at <= top and at * tim._tick() > now:
-            return at * tim._tick() - now
-        # in the next period, by then with the values that wait for the update
-        at = tim.regs.get(0x30 + 4 * ch, 0) & 0xFFFF
-        if at > tim.regs.get(0x2C, 0xFFFF) & tim.COUNT_MASK or c1 & 8 and at:  # one-pulse mode: no next period
-            # a later update may still bring it into range, but only after a write, which arms again
-            return None
-        return left + at * ((tim.regs.get(0x28, 0) & 0xFFFF) + 1) * tim.core_cycles_per_tick()
+        return tim.cycles_to(ch)
 
     def _triggered(self, injected: int) -> None:
         self._trig_ev[injected] = None
