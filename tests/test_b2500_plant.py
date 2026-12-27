@@ -543,6 +543,7 @@ def test_front_end_measurements_can_be_overridden(b2500_bench):
     healthy = [word(r) for r in (CELL1 + 4, 0x46, 0x48, 0x6E)]
     for name, value in (("cell3", 2000), ("ntc1", "open"), ("ntc2", "short"), ("current", -10)):
         b.plant.override(name, value)
+    b.run(0.3)                                        # until the CADC's next conversion
     assert word(CELL1 + 4) * 5 / 32 == pytest.approx(2000, abs=0.2)
     assert word(0x46) > 32700 and word(0x48) == 0
     assert 200 * word(0x6E) / 21470 / RSENSE_OHM / 1000 == pytest.approx(-10, abs=0.02)
@@ -550,6 +551,7 @@ def test_front_end_measurements_can_be_overridden(b2500_bench):
     assert b.plant.status()["faults"] == {"cell3": 2000, "ntc1": "open", "ntc2": "short", "current": -10}
     for name in list(b.plant.overrides):
         b.plant.override(name, "clear")
+    b.run(0.3)
     assert [word(r) for r in (CELL1 + 4, 0x46, 0x48, 0x6E)] == pytest.approx(healthy, abs=5)
     assert "faults" not in b.plant.status()
 
@@ -861,6 +863,22 @@ def test_pa8_switches_the_front_ends_programming_voltage(b2500_bench):
     assert b.afe.regs[1] == 0x12
     b.afe.soft_reset()
     assert b.afe.regs[6] == 100 and b.afe.regs[1] == 0
+
+
+def test_the_front_ends_eeprom_is_kept_in_the_state_dir(b2500_file, tmp_path):
+    from marsemu import B2500
+    from marsemu.periph.sh36735 import crc8_07
+    kw = {"control_kwargs": {"profile": "b2500-v3", "state_dir": str(tmp_path)}}
+    for value in (100, 101):
+        b = B2500(b2500_file, **kw)
+        try:
+            afe = b.plant.afe
+            assert value == 100 or afe.regs[6] == 100
+            afe.start(False)
+            assert all([afe.write(x) for x in (6, value, crc8_07([0x34, 6, value]))])
+            b.control.save_state()
+        finally:
+            b.close()
 
 
 def test_the_firmware_reads_what_the_last_conversion_left(b2500_bench):

@@ -53,7 +53,10 @@ def test_sh367309_current_matches_firmware_scale():
     chip.set_current(-10.0, RSENSE_OHM)
     assert chip.regs[0x6E:0x70] == b"\0\0", "CADCON is off"
     chip.regs[0x40] |= 0x08
-    chip.set_current(-10.0, RSENSE_OHM)              # discharging 10 A
+    for _ in range(3):
+        chip.set_current(-10.0, RSENSE_OHM)          # discharging 10 A
+        assert chip.regs[0x6E:0x70] == b"\0\0", "a conversion takes 250 ms"
+        chip.cycle()
     raw = int.from_bytes(chip.regs[0x6E:0x70], "big", signed=True)
     assert raw < 0 and abs(-raw * 12 - 87 - 10000) < 120   # firmware: 12 mA/count - 87
     vadc = int.from_bytes(chip.regs[CUR:CUR + 2], "big", signed=True)

@@ -25,9 +25,9 @@ EEPROM (:attr:`Sh367309.eeprom`): writes program it, a reset loads it into the
 registers the chip works with (:attr:`Sh367309.regs`).  In strict mode a write only
 counts while VPRO has had its 8 V for 10 ms (the FETs are open and the protections
 off meanwhile, and the chip resets when the voltage goes), 35 ms after the write
-before it, and has no effect before that reset; otherwise every write is carried
-out and works at once, but is lost at the next reset if it came without VPRO on a
-board that has been seen to use it.
+before it and before the voltage goes, and has no effect before that reset;
+otherwise every write is carried out and works at once, but is lost at the next
+reset if it came without VPRO on a board that has been seen to use it.
 
 Balancing (:meth:`Sh367309.balancing`): with SCONF1 BAL set, the cells whose bits
 are set in BALANCEH/BALANCEL (cells 16-9 / 8-1), for at most a minute after a bit was
@@ -58,7 +58,7 @@ import json
 import logging
 import os
 import struct
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .n32g45x import I2cDevice
 from .sh36735 import crc8_07
@@ -171,6 +171,9 @@ class Sh367309(I2cDevice):
         self.state = "run"
         # strict mode's bus: last byte, start of the transfer, end of the write before, given up
         self._byte_t: Optional[float] = None
+        self._warm_until = 0.0
+        #: the EEPROM byte that is being programmed: when that ends, register, value before
+        self._burning: Optional[Tuple[float, int, int]] = None
         self._start_t = self._busy_t = 0.0
         self._timed_out = False
         self._reset()
@@ -206,8 +209,6 @@ class Sh367309(I2cDevice):
         self._sense_mv = amps * rsense_ohm * 1000
         if self._measuring:
             self.set16(CUR, self._sense_mv * 26837 / 200)
-            if self.regs[CONF] & 0x08:               # CADCON
-                self.set16(CADCD, self._sense_mv * 21470 / 200)
         if self._direction() != self._dir:           # a new one has to last (see cycle)
             self._dir = 0
         self._update_fets()
@@ -241,7 +242,8 @@ class Sh367309(I2cDevice):
             return
         self._watchdog(dt)
         new = self._direction()
-        self._dir_t = self._dir_t + dt if new and not self._dir else 0.0
+        self._dir_t = (self._dir_t if new == self._dir_new else 0.0) + dt if new and not self._dir else 0.0
+        self._dir_new = new
         if self._dir_t >= 2 * self.CYCLE_S - 1e-6:
             self._dir = new
         if self.state == "idle" and abs(self._sense_mv) > IDLE_MV:
@@ -263,6 +265,7 @@ class Sh367309(I2cDevice):
             cadc = self._cadc_t >= 0.25 - 1e-6
             if cadc:
                 self._cadc_t -= 0.25
+                self.set16(CADCD, self._sense_mv * 21470 / 200)
             if not self._balance_cycles and self._cells is not None:
                 self._convert_cells()
             self.tick(not self._balance_cycles, cadc)
@@ -425,6 +428,7 @@ class Sh367309(I2cDevice):
             was = self._programming()
             self.vpro, self._vpro_t = on, self._now()
             if was:
+                self._cut_short("VPRO taken away")
                 self._reset()
             self._update_fets()
         self.vpro = on
@@ -432,6 +436,15 @@ class Sh367309(I2cDevice):
     def _programming(self) -> bool:
         """Strict mode: the EEPROM can be written; the FETs are open and the protections off."""
         return self.vpro and self.strict and self._now() - self._vpro_t >= VPRO_S
+
+    def _cut_short(self, how: str) -> None:
+        """Strict mode: VPRO goes or a reset comes; a byte still being programmed keeps its old value (what
+        the chip leaves there is not specified)."""
+        if self._burning and self.strict and self._now() < self._burning[0]:
+            _, reg, self.eeprom[reg] = self._burning
+            self._refuse("cut short", f"{how} less than 35 ms after EEPROM register 0x{reg:02x} was written: not "
+                         "programmed yet")
+        self._burning = None
 
     def _program(self, reg: int, value: int) -> None:
         if self.strict and not self._programming():
@@ -444,6 +457,9 @@ class Sh367309(I2cDevice):
             return
         self.regs[BSTATUS3] &= ~0x10
         self._vpro_used |= self.vpro
+        if self.strict:
+            self._burning = self._now() + EEPROM_S, reg, self.eeprom[reg]
+            self._busy_t = self._burning[0]
         if self.vpro or not self._vpro_used:
             self.eeprom[reg] = value
             self.wear[reg] += 1
@@ -484,7 +500,7 @@ class Sh367309(I2cDevice):
         if self.strict:
             self._byte_t = self._start_t = self._now()
             self._timed_out = False
-            if self._warm:
+            if self._warm and self._start_t < self._warm_until:
                 self._refuse("warm-up", "addressed while it starts, up to 250 ms after a reset: no answer")
                 return False
         if self.state != "run":
@@ -494,8 +510,10 @@ class Sh367309(I2cDevice):
                 self.reading = True
                 reg, n = self.wire[1], self.wire[2]
                 self._prepare_read(reg, n)
-            elif self.strict:
-                self._refuse("read", "read without a register and a length before it")
+            else:
+                self._out = []
+                if self.strict:
+                    self._refuse("read", "read without a register and a length before it")
             self.wire.append(ADDR << 1 | 1)
         else:
             self.wire = [ADDR << 1]
@@ -524,8 +542,8 @@ class Sh367309(I2cDevice):
                 return False
             else:
                 self._write(w[1], w[2])
-                if self.strict:
-                    self._busy_t = self._now() + (EEPROM_S if w[1] < CONF else RAM_S)
+                if self.strict and w[1] >= CONF:
+                    self._busy_t = self._now() + RAM_S
         elif len(w) > 4 and self.strict:
             self._refuse("length", "more than one value in a write: not acknowledged")
             return False
@@ -596,19 +614,21 @@ class Sh367309(I2cDevice):
         hold = bool(t & CHARGE_TRIPS)
         forced = r[0] & 0x40 and self._dir == 0x40                               # SCONF1 ENMOS
         st = r[BSTATUS3] & 0x10 | self._dir | (8 if self._low else 0)
+        pre = c & 0x40 and self._pre and not no_charge and not hold              # keeps the charge FET open
         st |= 1 if c & 0x20 and not no_dsg else 0
-        st |= 2 if c & 0x10 and not no_charge and (not hold or forced) and not self._pre else 0
-        st |= 4 if c & 0x40 and not no_charge and not hold and self._pre else 0
+        st |= 2 if c & 0x10 and not no_charge and (not hold or forced) and not pre else 0
+        st |= 4 if pre else 0
         r[BSTATUS3] = st
 
     def soft_reset(self) -> None:
+        self._cut_short("soft reset")
         self._reset()
 
     def _reset(self) -> None:
         """Load the EEPROM and start over: nothing in force, FETs open and no measurements until the warm-up is over."""
         self._release(set(self.trips))
         self._timers: Dict[str, float] = {}
-        self._dir = 0
+        self._dir = self._dir_new = 0
         self._dir_t = self._wdt_t = self._cadc_t = self._charger_t = self._balance_t = 0.0
         self._auto_balance = 0
         #: cycles until the voltages are measured again, while balancing
@@ -620,6 +640,7 @@ class Sh367309(I2cDevice):
         self.regs[CONF] = 0x70                       # FETs on, CADC and watchdog off
         self.regs[BFLAG2] = 0x80                     # RST_FLG
         self._warm, self._pf_hold = WARM_UP_S, PF_HOLD_S
+        self._warm_until = self._now() + WARM_UP_S if self.machine else 0.0
         self._update_fets()
 
     def tick(self, vadc: bool = True, cadc: bool = True) -> None:

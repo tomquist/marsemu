@@ -163,7 +163,7 @@ def test_soft_reset_clears_the_protection_state():
     assert b.state() == (0, 0, 0) and b.chip.regs[BFLAG1] == 0, "warming up"
     b.set()
     b.run(0.2)
-    assert b.chip.fets() == 0
+    assert b.chip.fets() == 0 and b.read(0x4E, 2) == b"\0\0"
     b.run(0.1)
     assert b.state() == (0, 0, 3)
 
@@ -361,6 +361,16 @@ def test_state_detection_voltage_and_ctl_pin():
         assert b.chip.fets() == fets
 
 
+def test_a_direction_has_to_last():
+    b = Bench()
+    for amps in (5, -5) * 5:
+        b.set(amps=amps)
+        b.run(0.1)
+        assert not b.chip.regs[0x45] & 0xC0
+    b.run(0.1)
+    assert b.chip.regs[0x45] & 0xC0 == 0x40
+
+
 def test_unplugging_releases_over_currents():
     b = Bench(r02=0x6A)                               # LDRT 10: 1 s
     b.chip.load = True
@@ -406,9 +416,110 @@ def test_under_voltage_options():
     assert b.chip.regs[0x45] & 0x0F == CHG
     b.run(1)
     assert b.chip.regs[0x45] & 0x0F == 4, "the pre-charge FET instead of the charge FET"
+    b.write(CONF, 0x30)                               # without PCHMOS
+    assert b.chip.regs[0x45] & 0x0F == CHG
+    b.write(CONF, 0x70)
     b.set(mv=900)
     b.run(1)
     assert b.chip.regs[0x45] & 0x0F == 8
+
+
+def test_pre_charge_and_the_charging_ban_need_their_bits_and_their_time():
+    b = Bench(r00=0x0E, r01=0x00, r09=100, r0A=50)    # neither ENPCH nor E0VB
+    b.set(mv=900)
+    b.run(5)
+    assert b.chip.trips == {"UV"} and b.chip.regs[0x45] & 0x0F == CHG
+    b = Bench(r00=0x8E, r01=0x80, r09=100, r0A=50)
+    b.set(mv=900)
+    b.run(0.9)
+    assert not b.chip.regs[0x45] & 8
+    b.run(0.1)
+    assert b.chip.regs[0x45] & 8, "ten cycles"
+    b = Bench(r00=0x8E, r09=100)
+    b.set(mv=1900, temp=65)
+    b.run(3)
+    assert b.chip.trips == {"UV", "OTC"} and b.chip.regs[0x45] & 0x0F == 0, "no pre-charge when hot"
+
+
+def test_unplugging_releases_every_discharge_over_current():
+    for amps, name in ((-55, "OCD1"), (-70, "OCD2"), (-230, "SC")):
+        b = Bench()
+        b.set(amps=amps)
+        b.run(0.1 if name == "SC" else 4)
+        assert name in b.chip.trips
+        b.set()
+        b.chip.load = False
+        b.run(1.1)
+        assert not b.chip.trips
+
+
+def test_what_keeps_idle_and_sleep_away():
+    b = Bench()
+    b.set(mv=4400)
+    b.write(CONF, 0x71)
+    b.run(0.5)
+    assert b.chip.state == "run", "a protection's delay is running"
+    b.run(0.6)
+    assert b.chip.trips == {"OV"} and b.chip.regs[CONF] == 0x70
+    b = Bench(r01=0x80, r0A=100, r06=90)              # L0V above the under-voltage
+    b.set(mv=1900)
+    b.run(1.5)
+    b.write(CONF, 0x71)
+    b.run(1)
+    assert not b.chip.trips and b.chip.state == "run" and b.chip.regs[CONF] == 0x70
+    b = Bench()
+    b.chip.charger = True
+    b.write(CONF, 0x72)
+    assert b.chip.state == "run" and b.chip.regs[CONF] == 0x70
+
+
+def test_the_alarm_pin_tells_what_woke_the_chip():
+    b, causes = Bench(), []
+    b.chip.alarm = causes.append
+    b.write(CONF, 0x72)
+    b.chip.charger = True
+    b.run(0.5)
+    b.chip.charger = None
+    b.set()
+    b.write(CONF, 0x71)
+    b.run(0.1)
+    assert b.chip.state == "idle"
+    b.set(amps=-5)
+    b.run(0.1)
+    assert [c for c in causes if c != "VADC"] == ["charger", "current"]
+    b.set()
+    b.write(CONF, 0x72)
+    b.read(CONF, 1)
+    assert "start" not in causes
+
+
+def test_only_valid_writes_feed_the_watchdog():
+    b = Bench()
+    b.write(0x72, 3)
+    b.write(CONF, 0x74)
+    b.run(3)
+    b.write(0x72, 3)
+    b.run(3)
+    assert b.chip.fets() == 3
+    b.chip.start(False)
+    assert not all([b.chip.write(x) for x in (0x72, 3, 0)])
+    causes = []
+    b.chip.alarm = causes.append
+    b.run(6)
+    assert b.chip.trips == {"WDT"} and causes.count("WDT") == 1
+    b.write(BFLAG1, 0)
+    b.run(3.8)
+    assert b.chip.fets() == 3, "it counts from the release"
+
+
+def test_no_balancing_while_the_chip_does_not_measure():
+    b = Bench(r00=0x1E, r10=0x24, r0B=195, r02=0xF3, r03=0xFF)
+    b.write(0x42, 1)
+    assert b.chip.balancing() == 1
+    b.set(mv=3920)
+    b.run(9)
+    b.write(0x42, 1)
+    assert b.chip.trips == {"PF"} and b.chip.balancing() == 0
 
 
 # -- the EEPROM and strict mode
@@ -454,11 +565,15 @@ def test_eeprom_needs_vpro_and_a_reset():
     b.run(0.1)
     assert b.chip.fets() == 0, "no FETs while programming"
     b.set(mv=4400)
+    b.chip.set_current(-300, RSENSE_OHM)
     b.run(60)
-    assert not b.chip.trips
+    assert not b.chip.trips and b.read(0x4E + 10, 2) != b"\x6e\x00", "neither measured nor protected"
+    b.set()
     assert b.send(6, 100) and len(b.found) == 2
     assert b.read(6, 1) == b"\x64" and b.chip.regs[6] == old and not b.chip.regs[0x45] & 0x10
+    b.t += 0.035
     b.vpro(False)
+    assert len(b.found) == 2
     assert b.chip.regs[6] == 100 and b.chip.regs[BFLAG2] == 0x80
     b.run(0.3)
     assert b.send(6, 110) and b.send(0xEA, 0xC0) and b.chip.regs[6] == 100
@@ -476,6 +591,54 @@ def test_eeprom_bytes_need_35_ms_and_wear_out():
     assert not b.found
     b.send(7, 0)
     assert b.found == [("wear", False)] and b.chip.wear[7] == 101
+
+
+def test_an_eeprom_byte_is_lost_if_vpro_or_the_chip_goes_too_soon():
+    for end, key in ((lambda b: b.vpro(False), "cut short"), (lambda b: b.send(0xEA, 0xC0), "cut short")):
+        b = Chip()
+        old = b.chip.eeprom[6]
+        b.vpro(True)
+        b.send(6, 100)
+        b.t -= 0.03                                   # send() waits 50 ms first
+        end(b)
+        assert b.found == [(key, False)] and b.chip.regs[6] == b.chip.eeprom[6] == old
+
+
+def test_a_refused_eeprom_write_does_not_delay_the_next():
+    b = Chip()
+    b.send(1, b.chip.eeprom[1] | 0x10)
+    assert b.found == [("VPRO DIS_PF", True)] and not b.chip.eeprom[1] & 0x10
+    b.t -= 0.045                                      # 5 ms later
+    assert b.send(CONF, 0x70) and len(b.found) == 1
+    b.t -= 0.0495                                     # 0.5 ms
+    assert not b.send(CONF, 0x40) and b.found[1:] == [("pause", False)] and b.chip.regs[CONF] == 0x70
+
+
+def test_strict_mode_answers_250_ms_after_a_reset():
+    b = Chip()
+    b.send(0xEA, 0xC0)
+    b.run(0.2)
+    b.t += 0.249
+    assert not b.chip.start(False)
+    b.t += 0.002                                      # wherever the 100 ms cycles stand
+    assert b.chip.start(False)
+    assert b.found == [("warm-up", False)]
+
+
+def test_a_read_without_a_register_gets_no_stale_data():
+    b = Chip()
+    b.chip.start(False)
+    b.chip.write(CONF), b.chip.write(1)
+    b.chip.start(True), b.chip.stop()
+    b.send(CONF, 0x70)
+    b.chip.start(True)
+    assert b.found == [("read", False)] and b.chip.read() == 0xFF
+    b.chip.stop()
+    b.t += 1
+    b.chip.start(False)
+    for x in (BFLAG1, 0, crc8_07([0x34, BFLAG1, 0])):
+        assert b.chip.write(x)
+    assert not b.chip.write(0) and b.found[1:] == [("length", False)]
 
 
 def test_eeprom_content_outlives_the_chip(tmp_path):
@@ -528,3 +691,18 @@ def test_strict_mode_lists_what_the_bus_refuses():
     assert not b.found
     b.chip.clocked(400_000)
     assert b.found == [("SCL", False)]
+    b.chip.clocked(5_000)
+    assert len(b.found) == 2
+
+
+def test_the_i2c_unit_tells_its_clock(monkeypatch):
+    from test_manual_bus import CLKCTRL, CTRL1, EN, Bus
+    for ccr, found in ((180, []), (45, ["SCL"])):     # 100 and 400 kHz
+        chip = Sh367309()
+        b = Bus(monkeypatch, strict=True, slave=chip)
+        chip.machine = b.m
+        b.w(CTRL1, 0)
+        b.w(CLKCTRL, ccr)
+        b.w(CTRL1, EN)
+        b.address(0)
+        assert [k[1] for k in b.m._violations if k[0] == "front end"] == found

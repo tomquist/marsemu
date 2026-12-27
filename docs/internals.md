@@ -234,7 +234,8 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   ends without a NACK is listed; an address where marsemu knows no device is not acknowledged (a note).
 * *front end* (B2500, SH367309): its EEPROM (`afe.eeprom`) can only be written 10 ms after VPRO got its
   voltage (PA8 on the board), 35 ms after the write before; the FETs are open and the protections off
-  as long as the voltage is on, and the new values work after the reset that follows. More than 100
+  as long as the voltage is on, and the new values work after the reset that follows. A byte is lost, and
+  listed, if the voltage goes or a soft reset comes within 35 ms of its write. More than 100
   writes to a byte are listed. Listed and refused are a wrong checksum, a second value in a write, a RAM write within
   1 ms of the last one, writes to read-only registers, any access in the 250 ms after a reset, and
   a transfer that stands still for 25 ms; listed only are an SCL outside 10 to 100 kHz, a read without a
