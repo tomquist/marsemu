@@ -37,13 +37,13 @@ def add_debug_options(p) -> None:
                         "value, e.g. 0x20001234:2 (LEN default 4; Cortex-M images only)")
     g.add_argument("--report-unmodelled", action="store_true",
                    help="list at exit what the firmware used that is not modelled (also with -v; Cortex-M images only)")
-
-
     g.add_argument("--strict", action="store_true",
                    help="refuse what the chip refuses (accesses to missing memory, peripherals without a clock, wrong "
                         "baud rates, ...), list it at exit and exit with 3 (N32G45x boards)")
     g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",
                    help="with --strict: another random content of the RAM at power-on")
+    g.add_argument("--latency-seed", type=int, metavar="SEED",
+                   help="vary the network's response times at random (default: always the same)")
 
 
 def emulator_options(args) -> dict:
@@ -53,6 +53,8 @@ def emulator_options(args) -> dict:
         out["uid"] = bytes.fromhex(args.uid)
     if args.device_type:
         out["device_type"] = args.device_type
+    if args.latency_seed is not None:
+        out["latency_seed"] = args.latency_seed
     if args.strict:
         out.update(strict=True, strict_seed=args.strict_seed)
     return out

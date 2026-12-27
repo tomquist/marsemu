@@ -249,6 +249,9 @@ class UsartV2(n32.Usart):
     def rx_fifo(self) -> bool:
         return bool(self.regs.get(self.O_CR1, 0) & (1 << 29))
 
+    def tx_depth(self) -> int:
+        return 8 if self.regs.get(self.O_CR1, 0) & (1 << 29) else 1     # FIFO mode (from memory)
+
     def _fifo_flags(self, v):
         # FIFO mode: our receive "FIFO" holds one byte, so the RX threshold
         # flag follows RXFNE and the TX threshold flag follows TXFNF
@@ -263,6 +266,7 @@ class UsartV2(n32.Usart):
     def read32(self, off):
         if off == self.O_STS:
             v = self._fifo_flags(self.regs.get(off, 0))
+            self._wait_polled(v)
             c1 = self.regs.get(self.O_CR1, 0)
             v = (v & ~((1 << 21) | (1 << 22))) | ((c1 & 8) << 18) | ((c1 & 4) << 20)
             return v

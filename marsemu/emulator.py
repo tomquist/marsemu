@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+from dataclasses import replace
 from typing import Callable, Dict, List, Optional
 
 from .core.machine import Machine
@@ -78,7 +79,10 @@ class Emulator:
                  uid: Optional[bytes] = None, watchdog: bool = True, cpi: Optional[int] = None,
                  fc41d_uart: Optional[str] = None, device_type: Optional[str] = None,
                  idle_skip: bool = True, external_module: Optional[str] = None,
-                 fc41d_firmware=None, strict: bool = False, strict_seed: int = 0):
+                 fc41d_firmware=None, strict: bool = False, strict_seed: int = 0,
+                 latency_seed: Optional[int] = None):
+        if latency_seed is not None:
+            fc41d = replace(fc41d or Fc41dConfig(), latency_seed=latency_seed)
         #: the FC41D's own firmware (.rbl) to run in place of the module's model
         if isinstance(fc41d_firmware, (str, os.PathLike)):
             fc41d_firmware = open(fc41d_firmware, "rb").read()

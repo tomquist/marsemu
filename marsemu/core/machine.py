@@ -706,16 +706,18 @@ class Machine:
             self._early_pc = (pc, size)
             self.uc.emu_stop()
 
-    def stall(self, cycles: int) -> None:
+    def stall(self, cycles: int, load: bool = False) -> None:
         """The running code waits ``cycles`` for a peripheral (a polled bus
         transfer that the model completes at once).  Called from an MMIO store:
         the CPU sleeps until then, an interrupt wakes it early, so polling
-        loops cost neither wall time nor a distorted poll rate."""
+        loops cost neither wall time nor a distorted poll rate.  ``load``:
+        from the load of a register without read side effects instead, which
+        is executed again after the wait."""
         if not self.running or self._early or cycles <= 0:
             return
         pc = self.rr(A.UC_ARM_REG_PC)
-        size = self._store_size(pc)
-        if not size:
+        size = 0 if load else self._store_size(pc)
+        if not size and not load:
             return
         self._early = True
         self._early_pc = (pc, size)

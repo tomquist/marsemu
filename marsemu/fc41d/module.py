@@ -14,8 +14,10 @@ from __future__ import annotations
 import binascii
 import logging
 import queue
+import random
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -116,9 +118,12 @@ class Fc41dConfig:
     #: a URC waits until the reply to a command has left the UART, plus this
     #: gap, as on a real module (URCs are held while a command executes);
     #: glued to a reply, the firmwares parse the reply and drop the URC
-    urc_gap_ms: float = 20.0
+    urc_gap_ms: float = 6.0
     #: delay of the +QHTTPGET/+QHTTPPOST result after OK (a network round trip)
     http_ms: float = 300.0
+    #: vary the network round trips (HTTP results, answers of the modelled meter) at
+    #: random with this seed; None: always the same
+    latency_seed: Optional[int] = None
     #: "ready" banner after power-on / AT+QRST
     boot_banner: str = "ready"
     boot_ms: int = 300
@@ -178,6 +183,8 @@ class Fc41d(UartDevice):
     def __init__(self, machine, network: Optional[Network] = None, config: Optional[Fc41dConfig] = None):
         self.m = machine
         self.cfg = config or Fc41dConfig()
+        self._extra_ms = 0.0
+        self._latency = random.Random(self.cfg.latency_seed)
         self.net = network or Network()
         self.net.attach(self)
         self.uart = None
@@ -274,7 +281,7 @@ class Fc41d(UartDevice):
         """Queue bytes from the module to the MCU."""
         if self.uart is None or not self.powered:
             return
-        d = self.cfg.reply_ms if delay_ms is None else delay_ms
+        d = self.cfg.reply_ms + self._extra_ms if delay_ms is None else delay_ms
         now_ms = self.m.clock.seconds * 1000.0
         # when this output has left the UART: a held URC waits for it (send_after_reply)
         self._out_end_ms = (max(getattr(self, "_out_end_ms", 0.0), now_ms + max(d, 0.0))
@@ -312,6 +319,10 @@ class Fc41d(UartDevice):
                 self.send(data, 0)
         self.m.clock.after_ms(max(delay_ms, 0.0), go, "fc41d-urc")
 
+    def round_trip_ms(self, ms: float) -> float:
+        """How long a round trip that usually takes ``ms`` takes this time (the spread is a guess)."""
+        return ms if self.cfg.latency_seed is None else ms * self._latency.uniform(0.3, 4.0)
+
     def line(self, text: str, delay_ms: Optional[float] = None) -> None:
         atlog.debug("<< %s", text)
         self.send(b"\r\n" + text.encode("latin1") + b"\r\n", delay_ms)
@@ -323,7 +334,7 @@ class Fc41d(UartDevice):
         self.line("ERROR", delay_ms)
 
     def urc(self, text: str, delay_ms: float = 0.0) -> None:
-        self.line(text, delay_ms if delay_ms else self.cfg.reply_ms)
+        self.line(text, (delay_ms or self.cfg.reply_ms) + self._extra_ms)
 
     def on_tx(self, data: bytes) -> None:
         if not self.powered:
@@ -489,7 +500,8 @@ class Fc41d(UartDevice):
         atlog.debug(">> %s<%d bytes>", pfx + ",".join(fields), len(payload))
         self.emit("at", pfx + ",".join(fields) + f",<{len(payload)} bytes>")
         self.last_cmd_t = self.m.clock.seconds
-        getattr(self, "inline_" + pfx[3:-1])(header, payload)
+        with self._answering(pfx[3:-1]):
+            getattr(self, "inline_" + pfx[3:-1])(header, payload)
         return True
 
     # ------------------------------------------------------------- commands
@@ -528,10 +540,26 @@ class Fc41d(UartDevice):
             self.ok()
             return
         try:
-            fn(mode, args)
+            with self._answering(name):
+                fn(mode, args)
         except (IndexError, ValueError) as e:
             log.warning("bad arguments for %s: %s (%s)", name, line, e)
             self.error()
+
+    #: ms from the end of a command to its reply, where it is not about ``reply_ms``: measured with the
+    #: module's own firmware (FC41D 202512040635) on the emulated BK7231N, not on a device
+    SLOW_REPLIES = {"QMTPUB": 36.0, "QBLENAME": 56.0, "QIOPEN": 8.5, "QBLEADVSTART": 8.5, "QMTSUB": 7.5,
+                    "QMTCONN": 6.5, "QISEND": 5.5, "QHTTPGET": 5.5, "QMTOPEN": 5.0}
+
+    @contextmanager
+    def _answering(self, name: str):
+        """What is sent in here answers the command ``name``."""
+        if self.cfg.reply_ms:
+            self._extra_ms = max(0.0, self.SLOW_REPLIES.get(name, 0.0) - self.cfg.reply_ms)
+        try:
+            yield
+        finally:
+            self._extra_ms = 0.0
 
     # ---- system --------------------------------------------------------
     def power_on(self) -> None:
@@ -1149,10 +1177,10 @@ class Fc41d(UartDevice):
                 return
             self.http_resp = data
             if self.http_cfg.get("output") == 1:
-                self.urc(f"+QHTTP{method}: 0,{status},{len(data)}", self.cfg.http_ms)
+                self.urc(f"+QHTTP{method}: 0,{status},{len(data)}", self.round_trip_ms(self.cfg.http_ms))
                 self.send(f'\r\n+QHTTPURC: "recv",{len(data)}\r\n'.encode() + data + b"\r\n")
             else:
-                self.urc(f"+QHTTP{method}: 0,{status},{len(data)}", self.cfg.http_ms)
+                self.urc(f"+QHTTP{method}: 0,{status},{len(data)}", self.round_trip_ms(self.cfg.http_ms))
         self.net.http(method, url, dict(self.http_cfg["headers"]), body, lambda st, d: self.post(lambda: done(st, d)))
 
     def at_QHTTPREAD(self, mode, args):
@@ -1256,7 +1284,11 @@ class Fc41d(UartDevice):
             hdr = f'+QIURC: "recv",{sid},{len(data)}'
             if s.kind == "UDP SERVICE" and addr:
                 hdr += f',"{addr[0]}",{addr[1]}'
-            self.send(f"\r\n{hdr}\r\n".encode() + data + b"\r\n")
+            urc = f"\r\n{hdr}\r\n".encode() + data + b"\r\n"
+            if self.cfg.reply_ms:
+                self.send_after_reply(urc, self.cfg.reply_ms)
+            else:
+                self.send(urc)
         elif s.mode == 2:
             self.send(data)
         else:

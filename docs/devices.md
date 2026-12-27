@@ -437,6 +437,20 @@ the PV2 voltage the firmware reads is the output's, and `status()` counts the
 panel's power once (`passthrough` says so). Whether the board's PV2 current
 sensor sees that power is not known; it reads 0 here.
 
+The setup sends `cd=3,md=0` (discharge while charging), the meter (`cd=27`) and
+the adaptive mode (`cd=18,md=1`), again until the status shows them. Two things keep
+the outputs off for good, and both are the firmware's own doing:
+
+* HMJ-2 110 comes up with `cs=1`, charge first and then discharge: in adaptive mode it
+  gives nothing until the battery is full.
+* HMJ-2 116 compares the phases before and after a probe at full output. When it gets no
+  meter values for about 20 s meanwhile, the detection fails (`c1=11` in the status) and
+  is not repeated until the mode is selected again; the setup says so and does that.
+  Such a gap can follow when two messages of the module arrive within some 10 ms: the
+  firmware misses one and stops asking the meter for about 15 s. That happens
+  with the module's own firmware (`--fc41d-firmware`) as well; how often on a device is
+  not known.
+
 All of them start from the pack's state of charge: the profiles seed the
 settings record at 0x0803F000 the way the factory does, and the plant puts
 the SOC there. With `--state-dir` the packs' charge and temperature are kept in

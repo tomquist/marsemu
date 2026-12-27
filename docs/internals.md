@@ -74,11 +74,12 @@ How exact the DMA, the ADC and the serial blocks are:
   transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
   gives; transmit DMA waits for its request bit. Frames the CPU writes to the
   data register take no time.
-* **UART transmit**: bytes the CPU writes to the data register arrive at once and
-  leave TXE and TC set, so polled and interrupt-driven senders take no time. With
-  DMA the flags come after the bytes' time on the line, but the other end has the
-  whole block from the start (see DMA above). Replies can therefore come earlier than
-  on a real bus, and RS-485 turnaround timing can't be judged.
+* **UART transmit**: a byte takes its time on the line and arrives at the other end
+  when its frame ends. TXE is set while the data register (the 8-byte FIFO of the newer
+  STM32 USARTs in FIFO mode) has room, TC once the line is quiet. With DMA the other
+  end gets the block when its last byte has left; a stopped channel sent the bytes up
+  to then. A loop that only waits for a frame to end doesn't run: the CPU sleeps until
+  then or until an interrupt.
 * **UART receive**: bytes arrive at the baud rate, but one that finds the
   previous byte unread waits (as with flow control) instead of being lost, and so do
   bytes that arrive while the receiver is off. `uart.rx_overruns` counts the
@@ -136,7 +137,7 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   channels and outputs on.
 
 An empty list is no proof that a firmware works on a device. Not covered: the time
-instructions, flash operations and UART transmission take, alignment and
+instructions and flash operations take, alignment and
 division faults, DMA to a peripheral without a clock, the clocks and set-up of the external memory
 and the QSPI window, pin multiplexing, timer modes, the clock tree, the
 front end's EEPROM, and everything the plant models simplify. The
@@ -225,7 +226,12 @@ Two details only show up after minutes of running. The Hame module answers
 positional form; and the `+QHTTPGET`/`+QHTTPPOST` result comes a network round
 trip after `OK`. Either one wrong, and a B2500 loses its CT meter. An incoming
 MQTT message (`+QMTRECV`) waits until a command's reply has left the UART, as
-on the module: glued to the reply, the firmwares drop it. The offline
+on the module: glued to the reply, the firmwares drop it. Datagrams wait in the
+same way. The gap (6 ms) and the reply times of the slow commands
+(`Fc41d.SLOW_REPLIES`, e.g. 36 ms for a publish) were measured with the module's own
+firmware on the emulated chip, not on a device. The network's response times are
+always the same unless `--latency-seed N` (`Emulator(latency_seed=N)`) varies them at
+random; when a firmware is sensitive to timing, try several. The offline
 cloud answers what [Marsrelay](https://github.com/tomquist/marsrelay) answers.
 
 The CT00x meters do not upload certificates: theirs are loaded into the module

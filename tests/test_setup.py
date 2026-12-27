@@ -32,3 +32,56 @@ def test_mode_is_sent_again_until_the_device_answers():
     assert _device(0.0) == ["cd=2,md=0"]
     assert _device(5.0) == ["cd=2,md=0"] * 2
     assert _device(1e9) == ["cd=2,md=0"] * 4
+
+
+def _b2500(answer):
+    """Set up a stand-in B2500 whose status is ``answer(commands so far)``; the commands and messages."""
+    from marsemu.plant.b2500 import B2500
+    from marsemu.plant.cosim import CoSim
+    sim, handlers, sent, said = CoSim(), {}, [], []
+
+    def inject(topic, cmd):
+        sent.append(cmd)
+        if cmd == "cd=1":
+            handlers["mqtt_publish"]("dev", answer(sent).encode())
+    dev = B2500.__new__(B2500)
+    dev.sim, dev.plant = sim, SimpleNamespace(v1=False)
+    dev.control = SimpleNamespace(image=b"meter=", on=lambda k, fn: handlers.setdefault(k, fn), mqtt_inject=inject)
+    configure_self_consumption(dev, say=said.append)
+    handlers["mqtt_subscribe"]("ctrl")
+    sim.run(300)
+    return sent, said
+
+
+def test_b2500_commands_are_sent_again_until_the_status_shows_them():
+    sent, _ = _b2500(lambda s: "cs=0,md=1,c1=4" if s.count("cd=18,md=1") >= 3 else "cs=1,md=0,c1=0")
+    assert sent.count("cd=3,md=0") == sent.count("cd=18,md=1") == 3
+    sent, said = _b2500(lambda s: "cs=1,md=1,c1=4")             # still charges first
+    assert sent.count("cd=3,md=0") == 6 and "did not take" in said[-1]
+
+
+def test_a_failed_b2500_phase_detection_is_reported_and_started_again():
+    sent, said = _b2500(lambda s: f"cs=0,md=1,c1={4 if 'cd=18,md=0' in s else 11}")
+    assert sent.count("cd=18,md=0") == 1 and any("phase detection failed" in x for x in said)
+    sent, said = _b2500(lambda s: "cs=0,md=1,c1=11")
+    assert sent.count("cd=18,md=0") == 2 and "again: the outputs stay off" in said[-1]
+
+
+def test_a_b2500_without_a_detection_state_is_left_alone():
+    sent, _ = _b2500(lambda s: "cs=0,md=1")
+    assert "cd=18,md=0" not in sent and sent.count("cd=1") <= 16
+
+
+def test_latency_varies_only_with_a_seed():
+    from marsemu.core.machine import Machine
+    from marsemu.fc41d.module import Fc41d, Fc41dConfig
+    from marsemu.fc41d.net import Network
+    from marsemu.periph import n32g45x
+    m = Machine()
+    n32g45x.build(m)
+
+    def trips(seed):
+        f = Fc41d(m, Network(), Fc41dConfig(latency_seed=seed))
+        return [f.round_trip_ms(300) for _ in range(5)]
+    assert trips(None) == [300] * 5
+    assert trips(1) == trips(1) != trips(2) and all(90 <= t <= 1200 for t in trips(1))

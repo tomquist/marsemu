@@ -97,6 +97,8 @@ class House:
 
 def _after(emu, seconds: float, fn) -> None:
     """Run ``fn`` now, or ``seconds`` of the device's emulated time from now."""
+    if getattr(getattr(emu.fc41d, "cfg", None), "latency_seed", None) is not None:
+        seconds = emu.fc41d.round_trip_ms(1000 * seconds or 15.0) / 1000      # 15 ms: a guess for a home Wi-Fi
     if seconds > 0:
         emu.fc41d.later(seconds * 1000.0, fn, "ct-reply")
     else:
@@ -371,9 +373,55 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
             device.sim.after(8.0, lambda: e.mqtt_inject(t, "cd=58,dt=1"))
             return
         if isinstance(device, B2500):
-            # the meter command resets the discharge mode: adaptive (md=1) after it
-            e.mqtt_inject(t, f"cd=27,meter=3,mac={ct_mac}")
-            device.sim.after(2.0, lambda: e.mqtt_inject(t, "cd=18,md=1"))
+            # the meter command resets the discharge mode: adaptive (md=1) after it.
+            # The firmware loses commands now and then, more while it connects to its
+            # cloud, so ask for the status (cd=1) and send them again until it shows them
+            # HMJ-2 110 comes up in "charge first, then discharge" (cs=1), in which it
+            # gives nothing until the battery is full: select charging while discharging
+            status: Dict[str, str] = {}
+
+            def published(_t, p) -> None:
+                f = dict(x.split("=", 1) for x in bytes(p).decode("latin1").split(",") if "=" in x)
+                if "md" in f and "cs" in f:
+                    status.clear()
+                    status.update(f)
+            e.on("mqtt_publish", published)
+
+            def send(left: int) -> None:
+                if status.get("md") == "1" and status.get("cs") == "0":
+                    # leave it alone meanwhile: after a status it polls the meter late
+                    status.clear()
+                    device.sim.after(40.0, lambda: watch(8, 2))
+                    return
+                if not left:
+                    say("the B2500 did not take the setup commands")
+                    return
+                e.mqtt_inject(t, "cd=3,md=0")
+                device.sim.after(2.0, lambda: e.mqtt_inject(t, f"cd=27,meter=3,mac={ct_mac}"))
+                device.sim.after(4.0, lambda: e.mqtt_inject(t, "cd=18,md=1"))
+                device.sim.after(6.0, lambda: e.mqtt_inject(t, "cd=1"))
+                device.sim.after(8.0, lambda: send(left - 1))
+
+            def watch(left: int, again: int) -> None:
+                """Follow the phase detection (c1, HMJ-2 116): 11 = failed, e.g. when the meter was away
+                during it.  The firmware stays there, outputs off, until the mode is selected anew."""
+                state = status.get("c1")
+                if state == "4" or not left:
+                    return
+                if state == "11":
+                    if not again:
+                        say("the phase detection failed again: the outputs stay off")
+                        return
+                    say("the phase detection failed and the outputs stay off; selecting the mode again "
+                        "(cd=18,md=0, then cd=18,md=1), as a user would have to")
+                    status.clear()
+                    e.mqtt_inject(t, "cd=18,md=0")
+                    device.sim.after(8.0, lambda: e.mqtt_inject(t, "cd=18,md=1"))
+                    device.sim.after(48.0, lambda: watch(8, again - 1))
+                    return
+                e.mqtt_inject(t, "cd=1")
+                device.sim.after(15.0, lambda: watch(left - 1, again))
+            send(6)
             return
         # Jupiter: automatic = md=1, meter via cd=16; Venus: md=0, cd=18
         mode, meter_cd = ("1", 16) if isinstance(device, Jupiter) else ("0", 18)

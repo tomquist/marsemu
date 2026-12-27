@@ -94,7 +94,7 @@ def test_circular_uart_transmit_goes_on_until_the_channel_is_disabled():
         assert d.read32(0) == 0x7000
         assert not u.read32(u.O_STS) & u.TC                # the line never goes idle
         m.write(RAM + 2, b"CD")
-        pass_time(m, 4 * half - 1)
+        pass_time(m, 4 * half)
         assert b"".join(sent) == b"abcd" + 2 * b"ABCD"
         d.write32(0x08 + 0x3C, 0)
         d.write32(0x04, 0xF000)
@@ -407,3 +407,92 @@ def test_circular_spi_dma_goes_on_with_the_half_that_waited():
     spi.write32(0x04, 2)
     pass_time(m, 2 * spi.frame_cycles())
     assert bytes(got[:6]) == b"ABCDAB"
+
+
+# ------------------------------------------------------------------ USART transmit
+def _sent(m, name="USART1"):
+    u, out = m.bus.get(name), []
+    u.tx_listeners.append(lambda d: out.append((m.clock.cycles, d)))
+    return u, out
+
+
+def test_polled_uart_bytes_take_their_time_on_the_line():
+    for m in (n32(), g4()):
+        u, out = _sent(m)
+        bc, t0 = u.byte_cycles(), m.clock.cycles
+        for b in range(100):
+            while not u.read32(u.O_STS) & u.TXE:
+                pass_time(m, 100)
+            u.write32(u.O_TDR, b)
+        while not u.read32(u.O_STS) & u.TC:
+            pass_time(m, 100)
+        assert b"".join(d for _, d in out) == bytes(range(100))
+        assert 100 * bc <= m.clock.cycles - t0 < 101 * bc and out[-1][0] - t0 == 100 * bc
+
+
+def test_uart_txe_goes_down_with_the_second_byte_and_tc_comes_after_the_last():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    u.write32(u.O_TDR, 1)
+    assert u.read32(0) & 0xC0 == u.TXE
+    u.write32(u.O_TDR, 2)
+    assert u.read32(0) & 0xC0 == 0
+    pass_time(m, bc)
+    assert u.read32(0) & 0xC0 == u.TXE
+    pass_time(m, bc)
+    assert u.read32(0) & 0xC0 == 0xC0 and out == [(t0 + bc, b"\1"), (t0 + 2 * bc, b"\2")]
+
+
+def test_g4_uart_fifo_takes_eight_bytes_behind_the_first():
+    m = g4()
+    u, out = _sent(m)
+    u.write32(u.O_CR1, 1 << 29 | 9)
+    for b in range(9):
+        assert u.read32(u.O_STS) & u.TXE
+        u.write32(u.O_TDR, b)
+    assert not u.read32(u.O_STS) & u.TXE
+    pass_time(m, 9 * u.byte_cycles())
+    assert len(out) == 9 and u.read32(u.O_STS) & u.TC
+
+
+def test_uart_dma_block_arrives_when_its_last_byte_has_left():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"abcdef")
+    u.write32(u.O_TDR, 0x21)                               # still on the line when the DMA starts
+    d = dma_setup(m, 4, 0x80 | 0x10 | 1, 6, u.addr_dat, RAM)
+    pass_time(m, 7 * bc)
+    assert out == [(t0 + bc, b"!"), (t0 + 7 * bc, b"abcdef")] and d.read32(0) == 0x7000
+    # stopped on the way: what has been started leaves
+    out.clear()
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 6, u.addr_dat, RAM)
+    pass_time(m, bc * 5 // 2)
+    d.write32(0x08 + 0x3C, 0)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, 20 * bc)
+    assert [x for _, x in out] == [b"abc", b"ab"]
+    # a reset cuts everything off
+    out.clear()
+    u.write32(u.O_TDR, 1)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    u.reset()
+    pass_time(m, 20 * bc)
+    assert out == []
+    u.write32(u.O_TDR, 5)
+    pass_time(m, bc)
+    assert out[0][1] == b"\5"
+
+
+def test_a_loop_that_polls_the_uart_sleeps_until_the_byte_has_left():
+    # r0 = USART1 ; r2 = 0x55 ; loop: str r2,[r0,#4] ; wait: ldr r1,[r0] ; lsls r1,r1,#24 ; bpl wait ; b loop
+    prog = struct.pack("<8HI", 0x4803, 0x2255, 0x6042, 0x6801, 0x0609, 0xD5FC, 0xE7FA, 0xBF00, 0x40013800)
+    m = n32({}, {0x400: prog})
+    u, out = _sent(m)
+    assert u.base == 0x40013800
+    bc = u.byte_cycles()
+    before = m.clock.cycles
+    m.run(cycles=50 * bc)
+    n = (m.clock.cycles - before) // bc
+    assert abs(len(out) - n) <= 1 and {b - a for (a, _), (b, _) in zip(out[1:], out[2:])} == {bc}

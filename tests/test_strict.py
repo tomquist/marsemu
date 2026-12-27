@@ -127,7 +127,8 @@ def test_a_uart_with_its_transmitter_off_sends_nothing():
     m = chip()
     u, got = uart(m, cr1=0x2004), []
     u.tx_listeners.append(got.append)
-    u._tx(b"x")
+    u.write32(u.O_TDR, 0x55)
+    m.run(seconds=0.001)
     assert got == [] and kinds(m) == [("uart", False)]
 
 

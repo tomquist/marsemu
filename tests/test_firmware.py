@@ -1274,7 +1274,11 @@ def test_b2500_holds_its_output_while_a_detecting_battery_reports_discharge():
     connect_house(b, house, meter=meter)
     configure_self_consumption(b)
     try:
-        b.run(120)                  # well past its phase detection and settling
+        b.run(100)
+        settled = 0                 # past its phase detection, which may fail once and run again
+        while settled < 3 and b.time < 260:
+            b.run(10)
+            settled = settled + 1 if abs(house.grid()["A"]) < 15 else 0
         assert abs(house.grid()["A"]) < 15, f"never covered the load: {b.status()}"
         steady = b.ac_power
         # a reply that keeps asking for 100 W more, with a detecting battery discharging
@@ -1301,7 +1305,11 @@ def test_ui_session_b2500_steers_and_logs_every_bus():
     s.start()
     try:
         deadline = time.time() + 600
-        while s.read()["snapshot"]["t"] < 80 and time.time() < deadline:
+        # the phase detection may fail once (the firmware loses a module message and with it
+        # the meter for 15 s); the setup then selects the mode again
+        settled = 0
+        while (t := s.read()["snapshot"]["t"]) < 240 and settled < 10 and time.time() < deadline:
+            settled = settled + 1 if t > 80 and abs(s.read()["snapshot"]["grid"]) < 60 else 0
             time.sleep(0.5)
         r = s.read()
     finally:
