@@ -595,7 +595,7 @@ def cmd_venus3(args) -> int:
             parallel=not args.serial, **extra)
     if args.cmd == "b2500" and temp_given:           # also when the rest is resumed
         for q in [v.pack] + v.plant.ext_packs:
-            q.temp_c = args.temp
+            q.temp_c = q.ambient_c = args.temp
     set_faults = None
     if args.cmd == "b2500":
         try:
@@ -690,7 +690,7 @@ def cmd_venus3(args) -> int:
         if args.seconds is None:
             while not v.sim.halted:
                 v.run(60)
-        else:
+        elif not v.sim.halted:      # as another MCU may have while gdb was attached
             v.run(args.seconds)
     except KeyboardInterrupt:
         pass

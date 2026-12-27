@@ -156,3 +156,32 @@ def test_gdb_gets_a_crash_as_a_stop(gdb):
     g = gdb(d.control, sim=d.sim)
     assert g.handle("c") == "S05"
     assert d.sim.halted is None and d.control.machine.pc == BASE + 0x500
+
+
+def test_gdb_gets_a_crash_as_a_stop_with_the_watchdog_running(gdb):
+    d = device(IWDG_THEN_UDF, UDF)
+    g = gdb(d.control, sim=d.sim)
+    assert g.handle("c") == "S05"
+    assert d.control.machine.reset_count == 1
+
+
+def test_halt_of_another_mcu_under_gdb_ends_the_command(b2500, monkeypatch, capsys):
+    from marsemu.debugopts import DebugTools
+    monkeypatch.setattr(DebugTools, "serve_gdb", lambda self, sim=None: setattr(
+        sim, "halted", {"name": "bms", "reason": "fault: test", "t": 0.0}))
+    assert b2500(SPIN, "-t", "0.1", "--gdb", "1") == 1
+    assert "bms MCU halted" in capsys.readouterr().err
+
+
+def test_cortex_m_only_options_say_so_on_a_c28x(capsys):
+    from types import SimpleNamespace
+    from marsemu.c28x.machine import C28xMachine
+    from marsemu.debugopts import DebugTools
+    emu = SimpleNamespace(machine=C28xMachine())
+    args = build_parser().parse_args(["run", "a", "--watch", "0x100"])
+    with pytest.raises(SystemExit, match="Cortex-M"):
+        DebugTools(emu, args, None)
+    args = build_parser().parse_args(["run", "a", "--report-unmodelled"])
+    DebugTools(emu, args, SimpleNamespace(close=lambda: None)).finish()
+    out = capsys.readouterr().out
+    assert "nothing unmodelled" not in out and "Cortex-M" in out

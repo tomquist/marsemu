@@ -308,6 +308,11 @@ class Nvic(Peripheral):
             return
         super().write(off, size, value)
 
+    def peek(self, off: int) -> int:
+        if self.base + off == 0xE000E010:           # reading SYST_CSR clears COUNTFLAG
+            return self.st_ctrl | (0x10000 if self.st_countflag else 0)
+        return self.read32(off)
+
     def snapshot(self) -> dict:
         """The core registers firmware uses, and the exceptions by name."""
         regs = {"SYST_CSR": self.st_ctrl | (0x10000 if self.st_countflag else 0), "SYST_RVR": self.st_load,

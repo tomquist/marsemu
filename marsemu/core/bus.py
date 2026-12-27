@@ -99,6 +99,10 @@ class Peripheral:
         old = self.regs.get(aligned, 0)
         self.write32(aligned, ((old & ~mask) | ((value << shift) & mask)) & 0xFFFFFFFF)
 
+    def peek(self, off: int) -> int:
+        """A register's value without the side effects of reading it."""
+        return self.read32(off) if off in self.pure_reads else self.regs.get(off, 0)
+
     def snapshot(self) -> dict:
         """The registers by name, without the side effects of reading them:
         ``{"base": address, "regs": {name: value}, "raw": [names]}``.  The
@@ -107,8 +111,7 @@ class Peripheral:
         shared = [n for n, k in Counter(names.values()).items() if k > 1]     # e.g. the G4's OPAMP CSRs
         names = {o: f"{n}+0x{o:03x}" if n in shared else n for o, n in names.items()}
         return {"base": self.base,
-                "regs": {n: self.read32(o) if o in self.pure_reads else self.regs.get(o, 0)
-                         for o, n in names.items()},
+                "regs": {n: Peripheral.peek(self, o) for o, n in names.items()},
                 "raw": [n for o, n in names.items() if o in self.raw_reads]}
 
     def tick(self) -> None:  # optional per-slice hook

@@ -34,9 +34,9 @@ def add_debug_options(p) -> None:
     g.add_argument("--coverage", metavar="FILE", help="write executed basic blocks to FILE at exit")
     g.add_argument("--watch", action="append", default=[], metavar="ADDR[:LEN]",
                    help="print, and write to --json-log, each write of the CPU to these bytes, with pc, old and new "
-                        "value, e.g. 0x20001234:2 (LEN default 4)")
+                        "value, e.g. 0x20001234:2 (LEN default 4; Cortex-M images only)")
     g.add_argument("--report-unmodelled", action="store_true",
-                   help="list at exit what the firmware used that is not modelled (also with -v)")
+                   help="list at exit what the firmware used that is not modelled (also with -v; Cortex-M images only)")
 
 
 def emulator_options(args) -> dict:
@@ -139,6 +139,8 @@ class DebugTools:
             from .analysis.trace import Coverage
             self.coverage = Coverage(emu)
         self._inject(args.inject)
+        if args.watch and not hasattr(emu.machine, "add_mem_hook"):
+            raise SystemExit("--watch works on Cortex-M images only")
         for spec in args.watch:
             addr, _, size = spec.partition(":")
             emu.machine.add_mem_hook(int(addr, 0), self._written, int(size or "4", 0))
@@ -185,7 +187,10 @@ class DebugTools:
         if self.tracer:
             self.tracer.close()
         self.printer.close()
-        if self.args.report_unmodelled or self.args.verbose:
+        if not hasattr(self.emu.machine.bus, "unmodelled"):
+            if self.args.report_unmodelled:
+                print("--report-unmodelled works on Cortex-M images only: nothing was recorded")
+        elif self.args.report_unmodelled or self.args.verbose:
             lines = unmodelled_report(self.emu.machine)
             print("not modelled, but used by the firmware:" if lines else "nothing unmodelled was used")
             for line in lines:

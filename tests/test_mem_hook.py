@@ -85,3 +85,22 @@ def test_watch_option(b2500, tmp_path, capsys):     # noqa: F811
     assert "0x20000100: 0x0000 -> 0x0007 at pc=0x08000404" in capsys.readouterr().out
     row, = [r for r in map(json.loads, log.read_text().splitlines()) if r["kind"] == "WATCH"]
     assert row["pc"] == 0x08000404 and row["old"] == 0 and row["new"] == 7
+
+
+def test_core_and_timer_registers_have_their_value_without_side_effects():
+    # r0 = VTOR, r1 = 0x08000000 ; str r1,[r0] ; r0 = SYST_CSR ; ldr r1,[r0] ; b .
+    m = machine(thumb(0x4803, 0x4904, 0x6001, 0x4804, 0x6801, 0xE7FE, 0xBF00, 0xBF00)
+                + struct.pack("<III", 0xE000ED08, 0x08000000, 0xE000E010))
+    m.nvic.vtor = 0x08004000
+    m.nvic.st_countflag = True
+    got = []
+    m.add_mem_hook(0xE000ED08, got.append)
+    m.add_mem_hook(0xE000E010, got.append, on="r")
+    m.run(cycles=2 * 6)
+    assert [(a.kind, a.old, a.new) for a in got] == [("w", 0x08004000, 0x08000000), ("r", 0x10000, 0x10000)]
+    assert m.reg("r1") == 0x10000                    # the CPU still saw COUNTFLAG
+    t = m.bus.get("TIM3")
+    t.write32(0x00, 1)
+    m.clock.cycles += 1234
+    before = dict(t.regs), t.t0
+    assert t.peek(0x24) == 1234 // t.core_cycles_per_tick() and before == (dict(t.regs), t.t0)

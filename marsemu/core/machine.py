@@ -311,7 +311,7 @@ class Machine:
         def stored(a: int, n: int) -> int:
             if any(base <= a < base + length for base, length, *_ in self.bus.windows):
                 p, off = self.bus.route(a)              # no side effects
-                word = p.read32(off & ~3) if off & ~3 in p.pure_reads else p.regs.get(off & ~3, 0)
+                word = p.peek(off & ~3)
                 return word >> 8 * (off & 3) & ((1 << 8 * n) - 1)
             try:
                 return int.from_bytes(self.read(a, n), "little")
@@ -385,7 +385,7 @@ class Machine:
         the core locks up, executing nothing and taking no interrupts, until a
         reset.  With the watchdog running, time goes on until it resets the
         chip; without it nothing ever will, so the run ends here."""
-        if self.fault_policy != "stop" and self._watchdog_running():
+        if self.fault_policy != "stop" and not self.debugger and self._watchdog_running():
             log.error("CPU locked up (%s); the watchdog will reset it", reason)
             self._event("lockup", reason)
             self._locked = reason
@@ -399,7 +399,9 @@ class Machine:
 
     # ---------------------------------------------------------------- reset
     def reset(self, why: Optional[str] = None) -> None:
-        """Reset the chip: a power-on, or a system reset with its cause ``why``."""
+        """A system reset with its cause ``why``, or without one the reset values
+        of every block.  That is not a power cycle: the N32's and F0's RCC keep
+        their reset flags.  For a power-on make a new machine."""
         self.reset_count += 1
         self._rescan_unmask_exits()
         self._vectors.clear()
