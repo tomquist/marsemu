@@ -55,6 +55,8 @@ log = logging.getLogger(__name__)
 
 #: SH367309 sense resistor implied by the firmware's 12 mA per CADC count
 RSENSE_OHM = 200.0 / (21470 * 12.0)
+#: PA8 switches the front end's EEPROM programming voltage: HMJ-2 110 and 116 raise it for these writes only
+VPRO_PIN = 8
 #: output current sensor zero point (ADC counts, firmware default 610/614)
 OUT_ZERO = 610
 
@@ -599,12 +601,16 @@ class B2500Plant:
                         "not from %.0f %%", self.pack.soc * 100)
         m.bus.get("UART5").line_baud = 9600             # the pack bus, on every version (see b2500bus)
         self.ext = [ExtensionPack(emu, k + 1, p) for k, p in enumerate(self.ext_packs)]
-        self.afe = Sh367309(protection=afe_protection)
+        state = getattr(emu, "state_dir", None)
+        self.afe = Sh367309(protection=afe_protection, machine=m,
+                            path=os.path.join(state, "afe.json") if state else None)
+        if state:
+            emu.persist.append(self.afe)
+        m.bus.get("GPIOA").drive_watchers.append((VPRO_PIN, lambda level: self.afe.set_vpro(level == 1)))
         self._afe_t = 0.0
         #: balancing resistance, Ohm: the chip's internal one; whether the board adds
         #: external resistors (and more current) is not known
         self.bleed_ohm = BALANCE_OHM
-        self.afe.measure = self._measure
         m.bus.get("I2C2").devices[self.afe.address] = self.afe
         self.arrays = [PvArray(p) for p in pv]
         self.pv = [PvConverter(a) for a in self.arrays]
@@ -635,6 +641,7 @@ class B2500Plant:
         self.dac = m.bus.get("DAC")
         self.gpiob = m.bus.get("GPIOB")
         self.dt = 0.01
+        self._sense(self.afe)
         self._schedule()
 
     # -- MCU side
@@ -778,10 +785,6 @@ class B2500Plant:
         if self.m.strict:
             self._check_pins()
 
-    def _measure(self, afe: Sh367309) -> None:
-        self._sense(afe)
-        afe.tick()
-
     def _sense(self, afe: Sh367309) -> None:
         ov = self.overrides
         afe.set_cells_mv([ov.get(f"cell{k}", v * 1000) for k, v in enumerate(self.pack.cell_voltages, 1)])
@@ -911,6 +914,7 @@ class B2500Plant:
             next(x for x in self.ext if x.index == int(name[3:])).connected = value is None
         elif name.startswith("inverter"):
             self.inverters[int(name[8:]) - 1].connected = value is None
+        self._sense(self.afe)
         self._refresh_adc()
 
     # -- user side

@@ -63,6 +63,7 @@ def test_adc_channels_carry_the_plant_signals(b2500_bench):
 def test_front_end_measures_the_pack(b2500_bench):
     b = b2500_bench(pack=pack(0.4, spread=0.1, temp_c=10.0), pv=[300, 0])
     b.pins(6)
+    b.afe_write(0x40, 0x78)                           # with the CADC
     b.run(5)
     raw = bytes(b.afe_read(CELL1, 28))
     for k, v in enumerate(b.pack.cell_voltages):
@@ -169,6 +170,9 @@ def test_both_fets_are_on_after_reset():
     assert chip.fets() == 3
     chip.regs[0x40] = 0
     chip.soft_reset()
+    for _ in range(3):
+        assert chip.fets() == 0, "warming up"
+        chip.cycle()
     assert chip.fets() == 3
 
 
@@ -533,6 +537,7 @@ def test_an_adc_signal_can_be_overridden(b2500_bench, name):
 def test_front_end_measurements_can_be_overridden(b2500_bench):
     b = b2500_bench(pack=pack(0.5), pv=[300, 0])
     b.pins(6)
+    b.afe_write(0x40, 0x78)                           # with the CADC
     b.run(1)
     word = lambda reg: int.from_bytes(bytes(b.afe_read(reg, 2)), "big", signed=True)
     healthy = [word(r) for r in (CELL1 + 4, 0x46, 0x48, 0x6E)]
@@ -840,3 +845,31 @@ def test_an_output_without_a_load_keeps_its_voltage_beside_one_that_takes_all(b2
     b.run(60)
     first, second = (b.plant.out[::-1] if b.plant.out[0].power == 0 else b.plant.out)
     assert first.power > 200 and second.power == 0 and second.v > 40
+
+
+def test_pa8_switches_the_front_ends_programming_voltage(b2500_bench):
+    b = b2500_bench()
+    port = b.emu.machine.bus.get("GPIOA")
+    port.write32(0x04, 0x88888883)                    # PA8 an output
+    assert not b.afe.vpro
+    port.write32(0x10, 1 << 8)
+    assert b.afe.vpro
+    b.afe_write(0x06, 100)
+    port.write32(0x04, 0x88888888)                    # and an input again, as after a reset
+    assert not b.afe.vpro
+    b.afe_write(0x01, 0x12)
+    assert b.afe.regs[1] == 0x12
+    b.afe.soft_reset()
+    assert b.afe.regs[6] == 100 and b.afe.regs[1] == 0
+
+
+def test_the_firmware_reads_what_the_last_conversion_left(b2500_bench):
+    b = b2500_bench(pack=pack(0.5))
+    b.run(1)
+    old = b.afe_read(CELL1, 2)
+    for c in b.pack.cells:
+        c.soc = 0.9
+    assert b.afe_read(0x71, 1)[0] & 0x10 and b.afe_read(CELL1, 2) == old
+    assert not b.afe_read(0x71, 1)[0] & 0x10, "the flag comes with the next conversion"
+    b.run(0.2)
+    assert b.afe_read(0x71, 1)[0] & 0x10 and b.afe_read(CELL1, 2) != old

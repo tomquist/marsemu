@@ -232,6 +232,15 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   note); `CLKCTRL` and `TMRISE` can only be written while disabled; `STARTBF` needs its read
   of `STS1`, and data wait until `ADDRF` is cleared, else the bus stands still; a read that
   ends without a NACK is listed; an address where marsemu knows no device is not acknowledged (a note).
+* *front end* (B2500, SH367309): its EEPROM (`afe.eeprom`) can only be written 10 ms after VPRO got its
+  voltage (PA8 on the board), 35 ms after the write before; the FETs are open and the protections off
+  as long as the voltage is on, and the new values work after the reset that follows. More than 100
+  writes to a byte are listed. Listed and refused are a wrong checksum, a second value in a write, a RAM write within
+  1 ms of the last one, writes to read-only registers, any access in the 250 ms after a reset, and
+  a transfer that stands still for 25 ms; listed only are an SCL outside 10 to 100 kHz, a read without a
+  register before it, and cells selected for balancing while the chip selects them itself. A note: HMJ-2
+  110 and 116 set `DIS_PF` without VPRO at every start and never look at the result, so on a device
+  the secondary over-voltage protection (3.90 V for 8 s) stays on.
 * *SPI*: no frame without `SPIEN` and `MSEL`; `SSMEN` without `SSEL` is a mode fault; the frame
   size (`DATFF`) can only change while disabled.
 * *unmodelled*: a wait loop ended only because marsemu made up a register's value; an
@@ -247,7 +256,9 @@ An empty list is no proof that a firmware works on a device. Not covered: the ti
 instructions take, alignment and
 division faults, DMA to a peripheral without a clock, the clocks and set-up of the external memory
 and the QSPI window, pin multiplexing, the low-power modes, the
-front end's EEPROM, the format of what a UART receives (parity, framing and noise errors), a UART's
+front end's open-wire detection and ship mode, what holds its CTL, CHGD, DSGD and ALARM pins on the
+B2500's board, the VPRO pin of other builds than HMJ-2 110 and 116 (PA8 is taken for all), a slave that holds SDA low after
+a transfer the MCU broke off, the format of what a UART receives (parity, framing and noise errors), a UART's
 transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
 everything the plant models simplify. On
 a whole device with several MCUs only the control board is strict.

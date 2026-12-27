@@ -50,6 +50,9 @@ def test_sh367309_write_needs_crc_and_flags_clear_on_read():
 
 def test_sh367309_current_matches_firmware_scale():
     chip = Sh367309()
+    chip.set_current(-10.0, RSENSE_OHM)
+    assert chip.regs[0x6E:0x70] == b"\0\0", "CADCON is off"
+    chip.regs[0x40] |= 0x08
     chip.set_current(-10.0, RSENSE_OHM)              # discharging 10 A
     raw = int.from_bytes(chip.regs[0x6E:0x70], "big", signed=True)
     assert raw < 0 and abs(-raw * 12 - 87 - 10000) < 120   # firmware: 12 mA/count - 87
@@ -59,11 +62,13 @@ def test_sh367309_current_matches_firmware_scale():
 
 def test_sh367309_reports_the_current_direction():
     """BSTATUS3 DSGING/CHGING: the B2500 only counts its SOC while one is set."""
-    chip = Sh367309()
+    chip = Sh367309(protection=False)
     chip.regs[0x40] = 0x30                          # both FETs on
     chip._update_fets()
     for amps, bits in ((-10.0, 0x40), (10.0, 0x80), (0.1, 0)):
         chip.set_current(amps, RSENSE_OHM)
+        assert chip.regs[0x45] & 0xC0 == 0
+        chip.cycle(), chip.cycle()
         assert chip.regs[0x45] & 0xC0 == bits
         assert chip.fets() == 3
 

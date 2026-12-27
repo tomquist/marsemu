@@ -2961,6 +2961,9 @@ class I2cDevice:
     def stop(self) -> None:
         pass
 
+    def clocked(self, hz: float) -> None:
+        """Strict mode: addressed with this SCL frequency."""
+
 
 class RegI2cDevice(I2cDevice):
     """Typical register-addressed device: first byte written selects a register."""
@@ -3338,6 +3341,8 @@ class I2c(Base):
         self._nak = self._acked = False
         self._seen = 0
         self._ack_next = bool(self.regs.get(self.CTRL1, 0) & self.ACKEN)
+        if dev is not None and self.m.strict:
+            dev.clocked(1 / self.bit_seconds())
         if dev is not None and dev.start(rd):
             self.cur, self.reading = dev, rd
             self.regs[self.STS1] |= self.ADDRF if rd else self.ADDRF | self.TXDATE
