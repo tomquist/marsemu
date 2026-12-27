@@ -437,9 +437,16 @@ class SwitchedOutput:
 class ExtensionPack:
     """An extension battery pack on the B2500's UART5 bus: it answers the main
     unit's poll for its index (1 or 2) from its own pack model.  The power it
-    carries is shared out by :class:`B2500Plant` (packs in parallel on the bus)."""
+    carries is shared out by :class:`B2500Plant` (packs in parallel on the bus).
+
+    Its own protection stops the discharge at ``CUT_LOW_V`` and the charge at
+    ``CUT_HIGH_V`` of any cell, until the cell is back at the release voltage.  The
+    limits of a real extension pack are not known: these are close to where HMJ-2
+    116 stops the main pack."""
 
     REPLY_MS = 20.0
+    CUT_LOW_V, RELEASE_LOW_V = 2.60, 3.00
+    CUT_HIGH_V, RELEASE_HIGH_V = 3.65, 3.45
 
     def __init__(self, emu, index: int, pack: LfpPack, uart: str = "UART5"):
         from ..b2500bus import FrameParser
@@ -447,7 +454,21 @@ class ExtensionPack:
         self.uart = emu.machine.bus.get(uart)
         self.parser = FrameParser()
         self.answered = 0
+        #: what the pack allows: bit 0 discharge, bit 1 charge
+        self.fets = 3
+        self.protect()
         self.uart.tx_listeners.append(self._on_tx)
+
+    def protect(self) -> None:
+        lo, hi = self.pack.min_cell_v(), self.pack.max_cell_v()
+        if lo < self.CUT_LOW_V:
+            self.fets &= ~1
+        elif lo > self.RELEASE_LOW_V:
+            self.fets |= 1
+        if hi > self.CUT_HIGH_V:
+            self.fets &= ~2
+        elif hi < self.RELEASE_HIGH_V:
+            self.fets |= 2
 
     def _on_tx(self, data: bytes) -> None:
         for f in self.parser.feed(data):
@@ -458,14 +479,14 @@ class ExtensionPack:
 
     def _link(self, request: bytes) -> None:
         from ..b2500bus import link_reply
-        self.uart.inject(link_reply(request, self.pack.current_a * 1000))
+        self.uart.inject(link_reply(request, self.pack.current_a * 1000, self.fets))
 
     def _reply(self) -> None:
         from ..b2500bus import pack_reply
         p = self.pack
         v = p.voltage
         self.uart.inject(pack_reply(self.index, [c * 1000 for c in p.cell_voltages], v * 1000, p.current_a * 1000,
-                                    v * p.current_a, [p.temp_c] * 5, p.soc * 100))
+                                    v * p.current_a, [p.temp_c] * 5, p.soc * 100, self.fets))
         self.answered += 1
 
 
@@ -653,12 +674,15 @@ class B2500Plant:
                 c.curtail(c.dc_power * used / solar)
             solar = used
         p = solar - used
-        # packs in parallel share the bus power by capacity (the main pack's share is what its front end sees)
+        # the packs that take part share the bus power by capacity (the main pack's share is what
+        # its front end sees); currents between packs of different voltage are not modelled
         live = self._packs(charge=p > 0)
         total_ah = sum(q.capacity_ah for q in live)
         for q in [self.pack] + self.ext_packs:
             i = q.current_for_power(p * q.capacity_ah / total_ah) if any(q is x for x in live) else 0.0
             q.step(dt, i, self._bleed() if q is self.pack else None)
+        for x in self.ext:
+            x.protect()
         self._afe_t += dt
         if self._afe_t > self.afe.CYCLE_S - dt / 2:
             self._sense(self.afe)
@@ -676,12 +700,12 @@ class B2500Plant:
 
     def _packs(self, charge: bool) -> List[LfpPack]:
         """The packs current can flow into (``charge``) or out of: the main pack
-        by its front end's FETs (BSTATUS3 bit 0 discharge, bit 1 charge); the
-        extension packs' own FETs are not modelled, they are always on.  A
-        completely empty or full pack drops out too."""
-        gate = self.afe.fets() & (2 if charge else 1)
-        return [q for q in ([self.pack] if gate else []) + self.ext_packs
-                if (q.can_charge if charge else q.can_discharge)]
+        by its front end's FETs (BSTATUS3 bit 0 discharge, bit 1 charge), the
+        extension packs by their own cell limits.  A completely empty or full
+        pack drops out too."""
+        bit = 2 if charge else 1
+        gates = [(self.pack, self.afe.fets())] + [(x.pack, x.fets) for x in self.ext]
+        return [q for q, fets in gates if fets & bit and (q.can_charge if charge else q.can_discharge)]
 
     # -- user side
     def set_pv(self, watts: Sequence[float]) -> None:
@@ -719,8 +743,8 @@ class B2500Plant:
             "fets": self.afe.fets(),
             "afe_trips": sorted(self.afe.trips),
             **({"passthrough": self.passthrough_on} if self.v1 else {}),
-            **({"ext": [{"soc": round(q.soc * 100, 2), "pack_v": round(q.voltage, 2), "i_a": round(q.current_a, 2)}
-                        for q in self.ext_packs]} if self.ext_packs else {}),
+            **({"ext": [{"soc": round(x.pack.soc * 100, 2), "pack_v": round(x.pack.voltage, 2),
+                         "i_a": round(x.pack.current_a, 2), "fets": x.fets} for x in self.ext]} if self.ext else {}),
         }
 
 

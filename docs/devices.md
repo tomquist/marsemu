@@ -390,8 +390,7 @@ changes them while it runs. They do not warm up with the load.
 The front end's charge and discharge FETs gate the main pack: with one open,
 current still flows the other way (its body diode; assumed). With no pack to
 take or supply the power, PV backs off to what the outputs use, and the
-outputs get what PV leaves or go dead. Extension packs carry on, their own FETs
-are not modelled. The MCU stays powered with the FETs open, although the pack
+outputs get what PV leaves or go dead. Extension packs carry on. The MCU stays powered with the FETs open, although the pack
 then reads 0 A: how the real board feeds it is not known.
 
 At the ends of the battery the cell voltage runs away: up to 4.5 V at 3 % past
@@ -454,6 +453,13 @@ when the MCU restarts.
 batteries on the UART5 bus. The firmware reports them like real ones
 (connected flags, SOC averaged over all packs, energy summed, each pack's
 voltage, current and temperatures in `cd=26`).
+
+The packs share the current by capacity. An extension pack stops discharging
+below 2.60 V and charging above 3.65 V in any cell (assumed limits, near where
+the firmware stops the main pack), and the others take over its share; `fets` in
+`status()["ext"]` shows what it allows (1 discharge, 2 charge). Packs of
+different charge do not equalise through each other: what flows between them
+depends on the connection in the real device, which is not known.
 
 ## Saturn M microinverter (HMI)
 

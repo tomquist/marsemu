@@ -381,3 +381,48 @@ def test_dashboard_starts_with_its_ambient_at_the_heatsinks(b2500_file):
         assert s.plant.heatsinks == (43.0, 43.0) and s.snapshot["heatsink"] == 43.0
     finally:
         s.stop()
+
+
+# -- extension packs at their own limits
+def test_an_empty_extension_pack_never_discharges(b2500_bench):
+    b = b2500_bench(pack=pack(0.8), extension_packs=[pack(0.0), pack(0.5)])
+    b.output_ma(5000)
+    b.pins(14, 15)
+    empty, half = b.plant.ext_packs
+    b.run(60)
+    assert empty.current_a == 0 and empty.discharged_ah == 0 and b.plant.status()["ext"][0]["fets"] == 2
+    assert b.pack.current_a == pytest.approx(half.current_a, rel=0.02) and half.current_a < -5
+    assert b.pack_power() == pytest.approx(b.bus_power(), rel=0.01)
+    b.pins(6)                                         # it still takes charge, and comes back
+    b.plant.set_pv([1200, 0])
+    b.run(600)
+    assert empty.current_a > 5 and b.plant.status()["ext"][0]["fets"] == 3
+
+
+def test_a_full_extension_pack_leaves_the_charge_to_the_others(b2500_bench):
+    b = b2500_bench(pack=pack(0.5), extension_packs=[pack(1.0, 10.0)], pv=[600, 0])
+    b.pins(6)
+    b.run(300)
+    full = b.plant.ext_packs[0]
+    assert full.current_a == 0 and full.max_cell_v() < 3.7 and b.plant.status()["ext"][0]["fets"] == 1
+    assert b.pack_power() == pytest.approx(b.bus_power(), rel=0.01)
+
+
+def test_all_packs_empty_deliver_nothing(b2500_bench):
+    b = b2500_bench(pack=pack(0.0, 1.0), extension_packs=[pack(0.0, 1.0)])
+    b.output_ma(5000)
+    b.pins(14, 15)
+    b.run(100)
+    st = b.plant.status()
+    assert st["out_w"] == [0, 0] and st["i_a"] == 0 and st["ext"][0]["i_a"] == 0
+
+
+def test_an_extension_pack_reports_what_it_allows(b2500_bench):
+    from marsemu.b2500bus import decode_stream, link_reply
+    b = b2500_bench(extension_packs=[pack(0.0)])
+    x, sent = b.plant.ext[0], []
+    x.uart.inject = sent.append
+    x._reply()
+    x._link(bytes.fromhex("73000a3600010111005e"))
+    assert decode_stream(sent[0])[0]["pack"] == 1 and sent[0][84] == 0x02, "charge only"
+    assert sent[1][6] == 0x02 and link_reply(bytes.fromhex("73000a3600010111005e"), 0)[6] == 0x03
