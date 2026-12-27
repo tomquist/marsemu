@@ -204,3 +204,13 @@ def test_gdb_connection_that_breaks_leaves_no_debugger(monkeypatch):
         g.serve()
     assert not g.m.debugger and near.fileno() == -1
     far.close()
+
+
+def test_strict_mode_decides_the_exit_code(b2500, capsys):
+    assert b2500(SPIN, "-t", "0.2", "--strict") == 0
+    assert "nothing found" in capsys.readouterr().out
+    assert b2500(GPIO, "-t", "0.2", "--strict", "5") == 0           # only a note: GPIOB has no clock
+    assert "note: GPIOB: written with its clock off" in capsys.readouterr().out
+    missing = thumb(0x4801, 0x6801, 0xE7FE, 0xBF00) + struct.pack("<I", 0x30000000)
+    assert b2500(missing, "-t", "0.2", "--strict", handler=SPIN) == 3
+    assert "memory: read of 0x30000000" in capsys.readouterr().out

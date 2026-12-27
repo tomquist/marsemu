@@ -78,7 +78,7 @@ class Emulator:
                  uid: Optional[bytes] = None, watchdog: bool = True, cpi: Optional[int] = None,
                  fc41d_uart: Optional[str] = None, device_type: Optional[str] = None,
                  idle_skip: bool = True, external_module: Optional[str] = None,
-                 fc41d_firmware=None):
+                 fc41d_firmware=None, strict: bool = False, strict_seed: int = 0):
         #: the FC41D's own firmware (.rbl) to run in place of the module's model
         if isinstance(fc41d_firmware, (str, os.PathLike)):
             fc41d_firmware = open(fc41d_firmware, "rb").read()
@@ -99,7 +99,10 @@ class Emulator:
         if p.soc == "f2803x":
             self._init_c28x(network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip)
             return
-        self.machine = m = Machine(hz=p.hz, flash_size=p.flash_kb * 1024, sram_size=max(p.sram_kb, 256) * 1024,
+        if strict and p.soc != "n32g45x":
+            raise ValueError(f"strict mode is for the N32G45x boards, not {p.name} ({p.soc})")
+        self.machine = m = Machine(hz=p.hz, flash_size=p.flash_kb * 1024,
+                                   sram_size=(p.sram_kb if strict else max(p.sram_kb, 256)) * 1024,
                                    cpi=cpi or p.cpi)
         self.uid = uid or hashlib.sha1(image).digest()[:12]
         if p.soc == "stm32g4":
@@ -110,6 +113,11 @@ class Emulator:
             stm32.build_f0(m, uid=self.uid, flash_kb=p.flash_kb)
         else:
             n32g45x.build(m, uid=self.uid, flash_kb=p.flash_kb)
+        if strict:
+            from .core.strict import enable
+            if not p.name.startswith("venus3"):         # the only boards with external RAM
+                m.uc.mem_unmap(n32g45x.EXT_RAM_BASE, n32g45x.EXT_RAM_SIZE)
+            enable(m, strict_seed)
         self.state_dir = state_dir
         #: devices with a save() method that keep state across runs (EEPROMs, ...)
         self.persist: List = []
@@ -257,6 +265,7 @@ class Emulator:
 
     def bind_fc41d(self, uart: str, pending: bytes = b"") -> None:
         u = self.machine.bus.get(uart)
+        u.line_baud = 115200
         if self.external is not None:
             u.device = self.external
             self.external.attach(u)

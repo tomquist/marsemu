@@ -453,10 +453,10 @@ def cmd_run(args) -> int:
     wall = time.time() - t0
     print(f"stopped after {emu.time:.3f}s virtual ({wall:.1f}s wall): {reason}; resets={m.reset_count}"
           + (f"; last fault: {m.fault}" if m.fault else ""), flush=True)
-    tools.finish()
+    code = tools.finish()
     for fl in flashes:
         fl.save()
-    return 0
+    return code
 
 
 def c28x_image_info(path: str, raw: bytes, prof) -> dict:

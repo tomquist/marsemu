@@ -17,7 +17,7 @@ from unicorn.unicorn_py3.unicorn import uclib as _uclib
 
 from .bus import Bus
 from .clock import Clock
-from .nvic import HARDFAULT, NMI, SVCALL, USAGEFAULT, Nvic
+from .nvic import BUSFAULT, HARDFAULT, NMI, SVCALL, USAGEFAULT, Nvic
 from .ucount import Counter
 
 log = logging.getLogger("emu.cpu")
@@ -128,6 +128,10 @@ class Machine:
         self.fault_policy = "hardfault"  # or "stop"
         #: a debugger is attached: BKPT stops the CPU instead of faulting
         self.debugger = False
+        #: refuse what the chip refuses (see core.strict)
+        self.strict = False
+        self._violations: Dict[tuple, dict] = {}
+        self._bus_error: Optional[int] = None       # address of an access that found nothing
         #: resets, faults, lock-ups, halts and first accesses to unmapped memory,
         #: oldest first: dicts with t, kind, reason, pc, lr, sp and, for a fault, cfsr and regs
         self.events: deque = deque(maxlen=200)
@@ -168,6 +172,22 @@ class Machine:
         self.uc.hook_add(UC_HOOK_MEM_FETCH_UNMAPPED, self._on_fetch_unmapped)
 
     # ------------------------------------------------------------- utilities
+    def violation(self, kind: str, key: str, text: str, note: bool = False) -> None:
+        """Strict mode: the firmware did something that does not work on the chip;
+        ``note``: shipped firmware does it too, with no harm."""
+        v = self._violations.get((kind, key))
+        if v is not None:
+            v["count"] += 1
+            return
+        self._violations[kind, key] = {"kind": kind, "text": text, "note": note, "count": 1, "pc": self.pc,
+                                       "t": round(self.clock.seconds, 6)}
+        log.log(logging.INFO if note else logging.WARNING, "strict: %s (pc=0x%08x)", text, self.pc)
+
+    def violations(self) -> List[dict]:
+        """What strict mode found (see :mod:`marsemu.core.strict`), oldest first: dicts with
+        ``kind``, ``text``, ``note``, ``count``, and the ``t`` and ``pc`` of the first time."""
+        return sorted(self._violations.values(), key=lambda v: v["t"])
+
     def map_ram(self, base: int, size: int) -> None:
         self.uc.mem_map(base, size)
 
@@ -280,15 +300,20 @@ class Machine:
 
     def watch_flash_writes(self, fn: Callable[[int, int, int], None]) -> None:
         """Call ``fn(offset, size, value)`` before each store of the CPU to the
-        main flash (at its own address or at the alias at 0).  The flash is
+        main flash (at its own address or at the alias at 0); in strict mode
+        the store is dropped if it returns True.  The flash is
         mapped read-only for this, so reading and running it costs nothing."""
         for base in (self.flash_base, 0):
             self.uc.mem_protect(base, self.flash_size, UC_PROT_READ | UC_PROT_EXEC)
 
         def store(uc, _access, addr, size, value, _ud):
             off = addr - self.flash_base if addr >= self.flash_base else addr
+            if off >= self.flash_size:
+                self.violation("memory", f"rom {addr:x}", f"write to read-only memory at 0x{addr:08x}")
+                return True
             value &= (1 << 8 * size) - 1
-            fn(off, size, value)
+            if fn(off, size, value) and self.strict:
+                return True
             ctypes.memmove(ctypes.addressof(self.flash) + off, value.to_bytes(size, "little"), size)
             for base in (self.flash_base, 0):
                 uc.ctl_remove_cache(base + off, base + off + size)
@@ -599,6 +624,11 @@ class Machine:
 
     def _on_unmapped(self, uc, access, addr, size, value, _ud):
         page = addr & ~0xFFF
+        if self.strict:
+            self._bus_error = addr
+            what = "write to" if access == 20 else "read of"
+            self.violation("memory", f"{what} {addr:x}", f"{what} 0x{addr:08x}, where there is no memory")
+            return False
         if page in self.auto_pages:
             return True
         if not (0x20000000 <= addr < 0x40000000 or 0x60000000 <= addr < 0xA0000000 or addr < 0x20000000):
@@ -964,6 +994,11 @@ class Machine:
                         break
                     if e.errno == UC_ERR_INSN_INVALID:
                         self._fault("undefined instruction", USAGEFAULT, 1 << 16)
+                    elif self._bus_error is not None:
+                        # CFSR (from memory, ARMv7-M): BFARVALID and PRECISERR; stores that go through
+                        # the write buffer are reported late on the chip, without an address
+                        self.nvic.bfar, self._bus_error = self._bus_error, None
+                        self._fault(f"bus error at 0x{self.nvic.bfar:08x}", BUSFAULT, 1 << 15 | 1 << 9)
                     else:
                         self._fault(str(e))
                     clock.advance(budget)

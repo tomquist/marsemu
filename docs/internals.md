@@ -109,6 +109,36 @@ that everything the firmware relies on is there. Registers of a plain block that
 board model reads (`handled`, e.g. the B2500's DAC outputs) are left out, as are
 accesses by DMA and debuggers.
 
+### Strict mode
+
+By default marsemu lets a firmware get as far as possible, so one can run here and
+fail on the device. `--strict` (`Emulator(..., strict=True)`, N32G45x boards) refuses
+what the chip refuses and lists it (`machine.violations()`; on the command line at
+exit, with exit code 3, or 1 if an MCU halted):
+
+* *memory*: an access where nothing is mapped is a bus error (BusFault or HardFault),
+  the SRAM has the size of the part instead of at least 256 KB, and it starts with
+  random content (`--strict SEED` for another one); system memory is read-only.
+* *flash*: a store or an erase while locked, a store without the program bit or
+  without an erase is dropped.
+* *clocks*: a peripheral whose clock is off in the RCC ignores writes and reads as 0; a
+  pulse on its reset bit resets it. The access itself is only a note and does not
+  change the exit code, as shipped firmware makes some.
+* *serial ports*: sending needs the transmitter on; a baud rate that is 4 % or more off
+  the module's 115200 or the extension packs' 9600 gives garbage; bytes nobody reads
+  in time are lost (`strict_rx`).
+* *unmodelled*: a wait loop ended only because marsemu made up a register's value.
+* *power stage* (B2500): an enable pin counts only as an output of a clocked port, and
+  a PV converter only while the timer that makes its references runs with its
+  channels and outputs on.
+
+An empty list is no proof that a firmware works on a device. Not covered: the time
+instructions, flash operations and UART transmission take, alignment and
+division faults, DMA to a peripheral without a clock, pin multiplexing, the clock tree, the
+front end's EEPROM, and everything the plant models simplify. The clock bits, the
+4 % and which stores the flash refuses are from memory of the vendor's documents. On
+a whole device with several MCUs only the control board is strict.
+
 ## TI C2000 (Saturn M microinverter, MPPT board)
 
 The HMI and the MPPT board of the Venus D and Jupiter C Plus run on a

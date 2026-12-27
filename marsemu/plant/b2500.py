@@ -479,6 +479,7 @@ class ExtensionPack:
         from ..b2500bus import FrameParser
         self.emu, self.index, self.pack = emu, index, pack
         self.uart = emu.machine.bus.get(uart)
+        self.uart.line_baud = 9600
         self.parser = FrameParser()
         self.answered = 0
         #: False: unplugged; it neither answers nor carries current
@@ -703,6 +704,31 @@ class B2500Plant:
         log.info("B2500 ADC layout: %s; PV current %s mA/count",
                  ", ".join(f"{k}={a}:{c}" for k, (a, c) in sorted(layout.items())), self.pv_i_ma)
 
+    def _check_pins(self) -> None:
+        """Strict mode: a converter gets its enable and its references only from pins and
+        blocks that are set up; the registers behind them are not enough."""
+        gate, gb = self.m.bus.gate, self.gpiob
+        pwm = []
+        for tim, name, outputs in ((self.tim8, "TIM8", 0x8000), (self.tim2, "TIM2", 0)):
+            r = tim.regs
+            why = ("no clock" if not gate.enabled(name) else "counter off" if not r.get(0x00, 0) & 1 else
+                   "outputs off" if outputs and not r.get(0x44, 0) & outputs else
+                   "channels off" if r.get(0x20, 0) >> 8 & 0x11 != 0x11 else None)
+            pwm.append((name, why))
+        for k, c in enumerate(self.pv):
+            if c.enabled and pwm[k][1]:
+                self.m.violation("power stage", f"pv{k}", f"PV converter {k + 1} is on, but {pwm[k][0]} gives it no "
+                                 f"references ({pwm[k][1]})")
+                c.enabled = False
+        pins = [(6, "PV converter 1"), (7, "PV converter 2"), (14, "output"), (15, "output")]
+        for pin, what in pins + ([(12, "pass-through")] if self.v1 else []):
+            if gb.pin_out(pin) and not (gb.mode(pin) & 3 and gate.enabled("GPIOB")):
+                self.m.violation("power stage", f"pb{pin}", f"PB{pin} ({what}) is set, but is no output")
+
+    def _pin(self, pin: int) -> bool:
+        """Whether the MCU switches on what hangs on PB``pin``."""
+        return bool(self.gpiob.driven(pin) if self.m.strict else self.gpiob.pin_out(pin))
+
     def _read_refs(self) -> None:
         t8, t2 = self.tim8.regs, self.tim2.regs
         self.pv[0].set_refs(t8.get(0x3C, 4374), t8.get(0x40, 4224))
@@ -711,16 +737,17 @@ class B2500Plant:
         en = d.get(0x00, 0)
         self.out[0].set_dac(d.get(0x08, 0) if en & 1 else 0)
         self.out[1].set_dac(d.get(0x14, 0) if en & 0x10000 else 0)
-        gb = self.gpiob
         for k in range(2):
-            self.pv[k].enabled = bool(gb.pin_out(6 + k))       # PB6/PB7: PV converters
+            self.pv[k].enabled = self._pin(6 + k)       # PB6/PB7: PV converters
         if self.v1:
-            self.out[0].battery_on = bool(gb.pin_out(15))      # PB15: battery to output 1
-            self.out[1].battery_on = bool(gb.pin_out(14))      # PB14: battery to output 2
-            self.out[1].passthrough = self.arrays[1] if gb.pin_out(12) else None   # PB12: PV2 to output 2
+            self.out[0].battery_on = self._pin(15)      # PB15: battery to output 1
+            self.out[1].battery_on = self._pin(14)      # PB14: battery to output 2
+            self.out[1].passthrough = self.arrays[1] if self._pin(12) else None   # PB12: PV2 to output 2
         else:
             for k in range(2):
-                self.out[k].enabled = bool(gb.pin_out(14 + k))     # PB14/PB15: outputs
+                self.out[k].enabled = self._pin(14 + k)     # PB14/PB15: outputs
+        if self.m.strict:
+            self._check_pins()
 
     def _measure(self, afe: Sh367309) -> None:
         self._sense(afe)

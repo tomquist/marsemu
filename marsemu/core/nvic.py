@@ -45,6 +45,7 @@ class Nvic(Peripheral):
         self.ccr = 0x200
         self.cpacr = 0
         self.cfsr = 0
+        self.bfar = 0
         self.hfsr = 0
         self.scr = 0
         # SysTick
@@ -195,6 +196,8 @@ class Nvic(Peripheral):
             for e in self.active:
                 v |= {4: 1, 5: 2, 6: 8, 11: 0x80, 12: 0x100, 14: 0x400, 15: 0x800}.get(e, 0)
             return v
+        if a == 0xE000ED38:
+            return self.bfar
         if a == 0xE000ED28:
             return self.cfsr
         if a == 0xE000ED2C:

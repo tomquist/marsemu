@@ -696,6 +696,6 @@ def cmd_venus3(args) -> int:
         pass
     finally:
         v.close()
-        tools.finish()
+        code = tools.finish()
     print(f"{v.time:.1f} virtual seconds in {time.time() - t0:.1f} s", flush=True)
-    return halt_exit_code(v)
+    return halt_exit_code(v) or code

@@ -54,6 +54,26 @@ def test_reaches_mqtt(name, pattern, budget):
     assert "/App/" in topic and topic.endswith("/ctrl")
 
 
+STRICT = [("b2500-HMJ-V110", f"{FW}/HMJ-2/V110/*.bin"), ("b2500-HMJ-V116", f"{FW}/HMJ-2/V116/*.bin")]
+if EXTRA:
+    STRICT += [(n.replace("/", "-"), f"{EXTRA}/**/{n}/*.bin") for n in (
+        "VNSA-0/Control/147", "VNSE3-0/Control/401", "VNSEMINI-0/Control/309", "JPLS-8H/144", "VNSE3-0/BMS/115")]
+
+
+@pytest.mark.firmware
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize("name,pattern", STRICT, ids=[c[0] for c in STRICT])
+def test_shipped_firmware_passes_strict_mode(name, pattern, seed):
+    """What works on real devices must not be refused; whatever the RAM holds at power-on."""
+    files = sorted(glob.glob(pattern, recursive=True))
+    if not files:
+        pytest.skip(f"firmware not available: {pattern}")
+    emu = Emulator(files[0], strict=True, strict_seed=seed)
+    emu.run(seconds=20)
+    assert [v for v in emu.machine.violations() if not v["note"]] == []
+    assert emu.machine.fault is None and emu.machine.reset_count == 1
+
+
 @pytest.mark.firmware
 def test_venus_mini_answers_a_two_digit_command():
     """The Venus E Mini control (an OTA image with a header, uC/OS-III) reports

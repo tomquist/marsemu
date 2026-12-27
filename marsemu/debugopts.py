@@ -39,6 +39,12 @@ def add_debug_options(p) -> None:
                    help="list at exit what the firmware used that is not modelled (also with -v; Cortex-M images only)")
 
 
+    g.add_argument("--strict", nargs="?", type=int, const=0, metavar="SEED",
+                   help="refuse what the chip refuses (accesses to missing memory, peripherals without a clock, wrong "
+                        "baud rates, ...), list it at exit and exit with 3 (N32G45x boards; SEED: another random "
+                        "content of the RAM at power-on)")
+
+
 def emulator_options(args) -> dict:
     """The keyword arguments of :class:`~marsemu.emulator.Emulator` among them."""
     out: dict = {"watchdog": not args.no_watchdog}
@@ -46,6 +52,8 @@ def emulator_options(args) -> dict:
         out["uid"] = bytes.fromhex(args.uid)
     if args.device_type:
         out["device_type"] = args.device_type
+    if args.strict is not None:
+        out.update(strict=True, strict_seed=args.strict)
     return out
 
 
@@ -181,7 +189,8 @@ class DebugTools:
         from .analysis.gdbstub import GdbServer
         GdbServer(self.emu, self.args.gdb, sim=sim).serve()
 
-    def finish(self) -> None:
+    def finish(self) -> int:
+        """Write and print the results; returns the exit code: 3 if strict mode found something."""
         if self.coverage:
             self.coverage.save(self.args.coverage)
         if self.tracer:
@@ -195,3 +204,13 @@ class DebugTools:
             print("not modelled, but used by the firmware:" if lines else "nothing unmodelled was used")
             for line in lines:
                 print("  " + line, flush=True)
+        if self.args.strict is None:
+            return 0
+        all_ = self.emu.machine.violations()
+        found = [v for v in all_ if not v["note"]]
+        print("strict: would not work on the chip:" if found else "strict: nothing found (this is no proof that it "
+              "works on a device)")
+        for v in found + [v for v in all_ if v["note"]]:
+            print(f"  {'note' if v['note'] else v['kind']}: {v['text']}, first at t={v['t']:.3f} pc=0x{v['pc']:08x}"
+                  + (f", {v['count']} times" if v["count"] > 1 else ""), flush=True)
+        return 3 if found else 0

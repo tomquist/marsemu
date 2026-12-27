@@ -83,12 +83,19 @@ class Base(Peripheral):
 
 # --------------------------------------------------------------------------- RCC
 class Rcc(Base):
+    def __init__(self, machine, name, base, **kw):
+        #: called with (offset, old, new) on each write, with offset None on a reset
+        self.watchers: List[Callable[[Optional[int], int, int], None]] = []
+        super().__init__(machine, name, base, **kw)
+
     def reset(self):
         # the reset flags in CTRLSTS survive a system reset until RMRSTF removes them; power-on sets PIN and POR
         before = getattr(self, "regs", {}).get(0x24)
         flags = 0x0C000000 if before is None else before & 0xFFF80000
         super().reset()
         self.regs.update({0x00: 0x83, 0x04: 0, 0x14: 0x14, 0x24: flags | 3, 0x2C: 0x3800, 0x30: 0x3840})
+        for w in self.watchers:
+            w(None, 0, 0)
 
     def write32(self, off, v):
         if off == 0x00:  # CTRL: ready flags follow enables
@@ -113,7 +120,10 @@ class Rcc(Base):
             if v & (1 << 24):
                 keep = 0
             v = (v & 0x1) | (2 if v & 1 else 0) | keep
+        old = self.regs.get(off, 0)
         self.regs[off] = v
+        for w in self.watchers:
+            w(off, old, v)
 
     #: control/status register with the reset-cause flags.  Their positions, that they
     #: stay until the firmware removes them, and that a reset from inside the chip also
@@ -166,22 +176,32 @@ class FlashChecks(Base):
         self.locked = True
 
     def _refused(self, what: str, off: int) -> None:
+        if self.m.strict:
+            self.m.violation("flash", what, f"flash 0x{self.m.flash_base + off:08x} {what}")
+            return
         if what not in self._warned:
             self._warned.add(what)
             log.warning("flash 0x%08x %s at pc=0x%08x: the chip would refuse this (logged once)",
                         self.m.flash_base + off, what, self.m.pc)
 
-    def _check_store(self, off: int, size: int, value: int) -> None:
+    def _check_store(self, off: int, size: int, value: int) -> bool:
+        """Whether the chip refuses the store."""
+        refused = True
         if self.locked:
             self._refused("written while locked", off)
         elif not self.regs.get(self.CR, 0) & self.PG:
             self._refused("written without the program bit", off)
+        else:
+            refused = False
         if value & ~int.from_bytes(self.m.flash[off:off + size], "little"):
             self._refused("written without an erase", off)
+            refused = True
+        return refused
 
-    def _check_erase(self, off: int) -> None:
+    def _check_erase(self, off: int) -> bool:
         if self.locked:
             self._refused("erased while locked", off)
+        return self.locked
 
 
 class FlashCtl(FlashChecks):
@@ -231,7 +251,8 @@ class FlashCtl(FlashChecks):
             log.warning("flash erase outside flash: 0x%08x", addr)
             return
         size = min(size, self.m.flash_size - off)
-        self._check_erase(off)
+        if self._check_erase(off) and self.m.strict:
+            return
         ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, size)
         try:
             self.m.uc.ctl_remove_cache(addr, addr + size)
@@ -413,6 +434,8 @@ class Usart(Base):
         #: bytes that found the previous one unread (held, or lost with strict_rx)
         self.rx_overruns = 0
         self._held = False
+        #: strict mode: baud rate of what is on the other end of the line, if known
+        self.line_baud: Optional[int] = None
         #: fallback peripheral-clock divider when the RCC is not the N32 model (see pclk)
         self.pclk_div = 1 if name in self.APB2_UARTS else 2
         super().__init__(machine, name, base)
@@ -493,7 +516,20 @@ class Usart(Base):
             self.update_irq()
             self._schedule_rx()
 
+    def _line(self, data: bytes) -> bytes:
+        """``data`` as it arrives over a line whose ends may have different baud rates."""
+        if not self.m.strict or not self.line_baud or abs(self.baud() / self.line_baud - 1) < 0.04:
+            return data
+        self.m.violation("uart", self.name + " baud", f"{self.name} runs at {self.baud()} baud, what is "
+                         f"connected to it at {self.line_baud}")
+        return bytes(b ^ 0xA5 for b in data)        # some garbage
+
     def _tx(self, data: bytes) -> None:
+        if self.m.strict:
+            if not (self.regs.get(self.O_CR1, 0) & self.CR1_UE and self.regs.get(self.O_CR1, 0) & 8):
+                self.m.violation("uart", self.name + " tx", f"{self.name} sends with its transmitter off")
+                return
+            data = self._line(data)
         self.tx_total += len(data)
         if self.device:
             self.device.on_tx(data)
@@ -505,7 +541,7 @@ class Usart(Base):
         """Queue bytes to be received by the MCU at line speed."""
         if not self.rx:
             self._held = False
-        self.rx.extend(data)
+        self.rx.extend(self._line(data))
         self._schedule_rx()
 
     def rx_enabled(self) -> bool:
@@ -533,6 +569,9 @@ class Usart(Base):
             unread = self.regs.get(self.O_STS, 0) & self.RXNE and not self.rx_fifo()
             if unread and not self._held:
                 self.rx_overruns += 1
+                if self.m.strict:
+                    self.m.violation("uart", self.name + " overrun", f"{self.name} lost received bytes that were not "
+                                     "read in time")
             if self.regs.get(self.O_STS, 0) & self.RXNE and not (unread and self.strict_rx):
                 # previous byte not consumed: hold the line (flow control)
                 self._held = True
@@ -2237,8 +2276,9 @@ def build(machine, uid: bytes = bytes.fromhex("4d5354454d55303132333435"), flash
     # peripheral windows (APB1/APB2/AHB) and the QSPI/XMC control block
     machine.bus.map_window(0x40000000, 0x30000)
     machine.bus.map_window(0xA0000000, 0x2000)
-    # external SRAM window used by some Venus builds (XMC bank 1)
-    machine.map_ram(0x60000000, 0x100000)
+    # external SRAM of the Venus E 3.0/A/D control boards (XMC bank 1): their
+    # firmware uses it up to the last bytes of 4 MB
+    machine.map_ram(EXT_RAM_BASE, EXT_RAM_SIZE)
     # system memory: UID (0x1FFFF7F0) and flash size (0x1FFFF7E0)
     machine.map_ram(0x1FFF0000, 0x10000)
     machine.write(0x1FFFF7E0, (flash_kb).to_bytes(2, "little"))
@@ -2249,6 +2289,8 @@ def build(machine, uid: bytes = bytes.fromhex("4d5354454d55303132333435"), flash
     machine.write(0x1FFFF7E8, uid12)  # STM32F1-style location, too
     _map_bitband(machine)
 
+
+EXT_RAM_BASE, EXT_RAM_SIZE = 0x60000000, 0x400000
 
 #: where the QSPI flash appears for memory-mapped (XIP) reads
 QSPI_XIP_BASE = 0x90000000

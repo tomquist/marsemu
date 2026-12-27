@@ -152,6 +152,9 @@ class PollResolver:
                              "(unmodelled status bit?)", periph.name, periph.reg_name(off), self.threshold,
                              value ^ 0xFFFFFFFF)
                 periph.m.bus.note(periph, off, "poll", value ^ 0xFFFFFFFF)
+                if periph.m.strict:
+                    periph.m.violation("unmodelled", f"{periph.name}+{off:x}", f"waited for {periph.name} "
+                                       f"{periph.reg_name(off)}, which is not modelled: marsemu made up its value")
                 return value ^ 0xFFFFFFFF
         else:
             self.last = off
@@ -191,6 +194,8 @@ class Bus:
         self.unknown_names: Dict[int, str] = {}
         #: address -> (peripheral, offset), filled on first access
         self._routes: Dict[int, tuple] = {}
+        #: strict mode: peripheral -> what the CPU reaches in its place (see core.strict)
+        self.gate: Optional[Callable[[Peripheral], Peripheral]] = None
         #: ctypes callbacks of the directly mapped windows (kept alive here)
         self._mmio_callbacks: List[tuple] = []
         #: (peripheral, offset, access) -> entry of :meth:`unmodelled`
@@ -277,8 +282,14 @@ class Bus:
             p = self.owner(addr)
             if isinstance(p, _Splitter):
                 p = p._find(addr - p.base) or p
+            if self.gate is not None:
+                p = self.gate(p)
             r = self._routes[addr] = (p, addr - p.base)
         return r
+
+    def forget_routes(self) -> None:
+        """Which peripheral answers at an address has changed."""
+        self._routes.clear()
 
     def map_window(self, base: int, size: int) -> None:
         uc = self.m.uc
