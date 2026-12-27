@@ -398,8 +398,13 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
 
             def mode(md: int) -> None:
                 if not chosen:
-                    own[:] = [b"cd=18,md=%d" % md]
-                    e.mqtt_inject(t, f"cd=18,md={md}")
+                    own.append(b"cd=18,md=%d" % md)
+                    e.mqtt_inject(t, f"cd=18,md={md}")      # reports the message before it returns, if delivered
+                    own.clear()
+
+            def meter() -> None:
+                if not chosen:                              # it would reset that mode
+                    e.mqtt_inject(t, f"cd=27,meter=3,mac={ct_mac}")
 
             def send(left: int) -> None:
                 if chosen:
@@ -414,7 +419,7 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     say("the B2500 did not take the setup commands")
                     return
                 e.mqtt_inject(t, "cd=3,md=0")
-                device.sim.after(2.0, lambda: e.mqtt_inject(t, f"cd=27,meter=3,mac={ct_mac}"))
+                device.sim.after(2.0, meter)
                 device.sim.after(4.0, lambda: mode(1))
                 device.sim.after(6.0, lambda: e.mqtt_inject(t, "cd=1"))
                 device.sim.after(8.0, lambda: send(left - 1))

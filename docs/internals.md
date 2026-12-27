@@ -193,9 +193,9 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
 * *faults*: every fault of the CPU is listed, also one the firmware recovers from.
 * *flash*: a store or an erase while locked, a store without the program bit or to a
   location that is not erased is dropped and sets the error flags; a store of another
-  size than the flash programs (32 bits on the N32) is a bus error. Listed only: a
-  program or an erase with the internal oscillator off, which the manual forbids without
-  saying what happens (it is carried out here), and a write to the controller while busy.
+  size than the flash programs (32 bits on the N32) is a bus error, and a write to the
+  controller while it is busy is dropped. Listed only: a program or an erase with the
+  internal oscillator off, which the manual forbids without saying what happens.
 * *clocks*: a peripheral whose clock is off in the RCC ignores writes and reads as 0. The
   access itself is only a note and does not change the exit code, as shipped firmware
   makes some. The same goes for a peripheral whose reset bit stays set, but that is listed.

@@ -34,7 +34,7 @@ def test_mode_is_sent_again_until_the_device_answers():
     assert _device(1e9) == ["cd=2,md=0"] * 4
 
 
-def _b2500(answer, user=None):
+def _b2500(answer, user=None, lost=lambda sent: False):
     """Set up a stand-in B2500 whose status is ``answer(commands so far)``; the commands and messages.
     ``user(command, send)`` sees every command of the setup and may send its own."""
     from marsemu.plant.b2500 import B2500
@@ -43,6 +43,8 @@ def _b2500(answer, user=None):
 
     def inject(topic, cmd):
         sent.append(cmd)
+        if lost(sent):
+            return
         handlers["mqtt_message"](topic, cmd.encode())
         if user and not topic == "user":
             user(cmd, lambda c, dt: sim.after(dt, lambda: inject("user", c)))
@@ -101,6 +103,24 @@ def test_a_mode_chosen_while_the_setup_repeats_its_commands_counts():
     user.done = False
     sent, said = _b2500(lambda s: "cs=1,md=0", user)
     assert sent.count("cd=18,md=1") == sent.count("cd=3,md=0") == 1 and "someone else" in said[-1]
+
+
+def test_the_meter_command_does_not_reset_a_mode_chosen_just_before():
+    def user(cmd, send):
+        if cmd == "cd=3,md=0":
+            send("cd=18,md=1", 1.0)
+    sent, _ = _b2500(lambda s: "cs=1,md=0", user)
+    assert sent == ["cd=3,md=0", "cd=18,md=1", "cd=1"]
+
+
+def test_a_lost_command_of_the_setup_does_not_hide_the_same_one_of_the_user():
+    def user(cmd, send):
+        if cmd == "cd=1" and not user.sent:
+            user.sent = True
+            send("cd=18,md=0", 59.0)                        # soon after the setup's own, which got lost
+    user.sent = False
+    sent, _ = _b2500(lambda s: "cs=0,md=1,c1=11", user, lambda s: s[-1] == "cd=18,md=0" and s.count(s[-1]) == 1)
+    assert sent.count("cd=18,md=0") == 2 and sent.count("cd=18,md=1") == 1
 
 
 def test_a_b2500_without_a_detection_state_is_left_alone():
