@@ -74,6 +74,9 @@ Examples by task, with the options that do it. `CONTROL.bin`, `BMS.bin` and
 * *Breakpoints and hooks*: `--gdb 3333` for GDB, Ghidra or IDA, on `run` or while
   a whole device charges and steers (`marsemu b2500 FIRMWARE.bin --gdb 3333`);
   `machine.add_code_hook(addr, fn)` from Python.
+* *Who changes this variable?* `--watch 0x20001234:2` logs every write of the CPU with
+  `pc`, old and new value; `machine.add_mem_hook` from Python
+  ([limits](library.md#a-single-mcu)).
 * *What does it use that marsemu does not model?* `--report-unmodelled` lists the
   registers and memory at exit, the first thing to look at when a new version
   misbehaves ([limits](internals.md#peripherals)).

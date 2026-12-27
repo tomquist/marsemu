@@ -87,6 +87,19 @@ emu.run(seconds=2)
 print(emu.fc41d.dump_transcript(20))
 ```
 
+`emu.machine.add_mem_hook(addr, fn, size=4, on="w")` calls `fn` for every access
+to a variable or register (`on`: `"w"`, `"r"` or `"rw"`) with its `pc`, `addr`,
+`size`, `old` and `new` value and time `t`, and returns a handle whose `remove()`
+takes it away again:
+
+```python
+hook = emu.machine.add_mem_hook(0x20001234, lambda a: print(f"{a.t:.3f} {a.pc:08x}: {a.old} -> {a.new}"))
+```
+
+It sees what instructions do, not DMA: buffers the UARTs and the ADC fill (most of
+the B2500's inputs) change without a call, as do exception frames and writes
+from Python. DMA accesses to peripherals do not show in `--trace-mmio` either.
+
 Useful objects: `emu.machine` (CPU, memory, `clock`, `nvic`, `bus` with every
 peripheral by name), `emu.fc41d` (module state, `transcript`, `certs`, `mqtt`
 sessions), `emu.consoles` (text printed on each UART).

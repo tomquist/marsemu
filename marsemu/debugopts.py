@@ -32,6 +32,9 @@ def add_debug_options(p) -> None:
     g.add_argument("--trace-mmio", metavar="FILE", help="write every peripheral access to FILE")
     g.add_argument("--trace-irq", action="store_true", help="log exception entry/exit")
     g.add_argument("--coverage", metavar="FILE", help="write executed basic blocks to FILE at exit")
+    g.add_argument("--watch", action="append", default=[], metavar="ADDR[:LEN]",
+                   help="print, and write to --json-log, each write of the CPU to these bytes, with pc, old and new "
+                        "value, e.g. 0x20001234:2 (LEN default 4)")
     g.add_argument("--report-unmodelled", action="store_true",
                    help="list at exit what the firmware used that is not modelled (also with -v)")
 
@@ -136,6 +139,14 @@ class DebugTools:
             from .analysis.trace import Coverage
             self.coverage = Coverage(emu)
         self._inject(args.inject)
+        for spec in args.watch:
+            addr, _, size = spec.partition(":")
+            emu.machine.add_mem_hook(int(addr, 0), self._written, int(size or "4", 0))
+
+    def _written(self, a) -> None:
+        w = 2 * a.size
+        self.printer.out("WATCH", f"0x{a.addr:08x}: 0x{a.old:0{w}x} -> 0x{a.new:0{w}x} at pc=0x{a.pc:08x}", show=True,
+                         addr=a.addr, size=a.size, old=a.old, new=a.new, pc=a.pc)
 
     def _inject(self, specs) -> None:
         subs = []

@@ -5,11 +5,12 @@ import ctypes
 from collections import deque
 import logging
 import struct
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, NamedTuple, Optional
 
 from unicorn import (UC_ARCH_ARM, UC_ERR_INSN_INVALID, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_UNMAPPED,
-                     UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_PROT, UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_CODE, UC_MODE_MCLASS,
-                     UC_MODE_THUMB, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc, UcError)
+                     UC_HOOK_MEM_READ, UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE, UC_HOOK_MEM_WRITE_PROT,
+                     UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_CODE, UC_MEM_WRITE, UC_MODE_MCLASS, UC_MODE_THUMB,
+                     UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc, UcError)
 from unicorn import arm_const as A
 
 from unicorn.unicorn_py3.unicorn import uclib as _uclib
@@ -43,6 +44,29 @@ def is_halt(reason: Optional[str]) -> bool:
 
 class EmulationStopped(Exception):
     pass
+
+
+class MemAccess(NamedTuple):
+    """One access seen by :meth:`Machine.add_mem_hook`."""
+    kind: str       #: "r" or "w"
+    pc: int
+    addr: int
+    size: int       #: bytes
+    old: int        #: value before; the value read, for a read
+    new: int        #: value after
+    t: float        #: virtual seconds
+
+
+class MemHook:
+    """Handle of :meth:`Machine.add_mem_hook`."""
+
+    def __init__(self, uc, handle):
+        self._uc, self._handle = uc, handle
+
+    def remove(self) -> None:
+        if self._handle is not None:
+            self._uc.hook_del(self._handle)
+            self._handle = None
 
 
 class Machine:
@@ -270,6 +294,43 @@ class Machine:
                 uc.ctl_remove_cache(base + off, base + off + size)
             return True                     # already stored: go on after it
         self.uc.hook_add(UC_HOOK_MEM_WRITE_PROT, store)
+
+    def add_mem_hook(self, addr: int, fn: Callable[[MemAccess], None], size: int = 4, on: str = "w") -> MemHook:
+        """Call ``fn(access)`` for each CPU access to the ``size`` bytes at
+        ``addr``: writes (``on="w"``), reads (``"r"``) or both (``"rw"``).
+        ``access`` describes the whole access, which may start before ``addr``.
+        Returns a handle with ``remove()``.
+
+        Only what instructions do is seen: not DMA transfers, exception frames
+        or :meth:`write`.  Peripheral registers work too, with their stored
+        values: what a model makes of a write, or answers a read from a status
+        register with instead, is not shown."""
+        if on not in ("r", "w", "rw") or size < 1:
+            raise ValueError("on must be 'r', 'w' or 'rw', and size at least 1")
+
+        def stored(a: int, n: int) -> int:
+            if any(base <= a < base + length for base, length, *_ in self.bus.windows):
+                p, off = self.bus.route(a)              # no side effects
+                word = p.read32(off & ~3) if off & ~3 in p.pure_reads else p.regs.get(off & ~3, 0)
+                return word >> 8 * (off & 3) & ((1 << 8 * n) - 1)
+            try:
+                return int.from_bytes(self.read(a, n), "little")
+            except UcError:         # nothing mapped there (yet)
+                return 0
+
+        def hit(_uc, access, a, n, value, _ud):         # runs before the access
+            if a < addr + size and a + n > addr:
+                old = stored(a, n)
+                write = access == UC_MEM_WRITE
+                fn(MemAccess("w" if write else "r", self.pc, a, n, old,
+                             value & ((1 << 8 * n) - 1) if write else old, self.clock.seconds))
+        # an access of up to 8 bytes can start before addr
+        lo, hi = max(0, addr - 7), addr + size - 1
+        kinds = (UC_HOOK_MEM_READ if "r" in on else 0) | (UC_HOOK_MEM_WRITE if "w" in on else 0)
+        handle = self.uc.hook_add(kinds, hit, begin=lo, end=hi)
+        # code that was already translated would not see the first memory hook
+        self.uc.ctl_flush_tb()
+        return MemHook(self.uc, handle)
 
     def set_idle_loop(self, addr: int, feeds_watchdog: bool = False) -> None:
         """Treat reaching ``addr`` (the head of an idle or wait loop) like WFI.

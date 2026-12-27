@@ -228,7 +228,7 @@ models, so it can clear flags as on the chip; `monitor regs` changes nothing. Gh
 attach as GDB clients too.
 
 The whole-device commands except `hmi` take `--gdb` as well, along with
-`--trace-mmio`, `--trace-irq`, `--coverage`, `--inject`, `--no-watchdog`, `--uid`,
+`--trace-mmio`, `--trace-irq`, `--coverage`, `--watch`, `--inject`, `--no-watchdog`, `--uid`,
 `--device-type` and `--report-unmodelled`:
 
 ```bash
@@ -246,7 +246,7 @@ pins and the ADC.
 
 `--json-log FILE` appends one JSON object per line: `{"t": …, "kind": …, "text": …}`
 for each device event (`MQTT>` published, `MQTT<` injected, `MQTT-SUB`, `BLE>`,
-`HTTP`, `SOCK>`, text on the UARTs, `AT` with `--at`). The whole-device commands
+`HTTP`, `SOCK>`, `WATCH`, text on the UARTs, `AT` with `--at`). The whole-device commands
 also write their status lines there, the keys of `/status` with
 `"kind": "status"`.
 
