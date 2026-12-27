@@ -40,7 +40,7 @@ and stopped at any time; flags and interrupts at the compare value, in channel
 order; prescaler and preloaded values taken over at the update; always counting
 up, no slave modes; on the N32G45x counting at their APB clock, doubled
 when the APB is divided, as on the chip; the UARTs' baud rates follow the same
-APB clocks), timer- and HRTIM-triggered ADC sequences, I2C state
+APB clocks), timer-triggered ADC sequences (HRTIM too on the STM32G4), I2C state
 machines with pluggable slaves (a transfer costs its bus time), CAN/FDCAN,
 CORDIC, flash with persistence, IWDG resets, an RTC on virtual time with alarms and wake-up timer (24-hour
 format only; the alarms' mask bits and init mode from memory of the STM32
@@ -53,7 +53,7 @@ reset and is cleared by BDSFTRST, except for the calendar, which runs on: the
 Venus controls set the RTC up only when their backup register is empty. Register
 names come from the vendor SVD files (`data/*.json`) and show up in traces.
 
-How exact the DMA and the serial blocks are:
+How exact the DMA, the ADC and the serial blocks are:
 
 * **DMA to a peripheral**: the model on the other end gets a transfer's bytes at
   its start (circular channels: half a buffer at a time), and the half and
@@ -65,6 +65,14 @@ How exact the DMA and the serial blocks are:
   transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
   gives; transmit DMA waits for its request bit. Frames the CPU writes to the
   data register take no time.
+* **ADC**: a sequence converts at once, and a continuous one is refreshed every
+  millisecond. On the N32G45x the end-of-conversion, injected and analog
+  watchdog interrupts work, and a group can be triggered by a timer's update
+  (TRGO in mode "update") or compare match; the trigger numbers are those of the
+  vendor's `n32g45x_adc.h`, that a compare trigger comes at the match is from
+  memory. EXTI and remapped triggers (logged) and the other TRGO modes are not
+  modelled. The STM32 ADCs raise no interrupts and have no watchdog; the G4's
+  are triggered by a timer's TRGO or the HRTIM.
 
 Anything not modelled is a plain register file. Busy-wait loops on such
 registers are broken automatically (after 200 identical reads without a write

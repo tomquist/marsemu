@@ -1095,19 +1095,62 @@ class Timer(Base):
             self.update_irq()
 
 
+class AdcTimer(Timer):
+    """A timer that tells the ADCs it triggers when its count or period changes."""
+
+    def __init__(self, machine, name, base):
+        self.adcs: List["Adc"] = []
+        super().__init__(machine, name, base)
+
+    def write32(self, off, v):
+        super().write32(off, v)
+        # CTRL1, CTRL2, EVTGEN, CCMODx, CNT, PSC, AR, CCDATx
+        if self.adcs and off not in (0x08, 0x0C, 0x10, 0x20):
+            for adc in list(self.adcs):
+                adc._arm()
+
+
 # --------------------------------------------------------------------------- ADC
 class Adc(Base):
+    """ADC with software and timer triggers, the analog watchdog and its
+    interrupts (shared by ADC1/2 and ADC3/4).  A sequence converts at once."""
+
+    #: external triggers by EXTRSEL (regular) and EXTJSEL (injected) as (timer, channel),
+    #: channel 0 for TRGO; from the vendor's n32g45x_adc.h.  6 is an EXTI line or, remapped,
+    #: a timer event (not modelled), 7 none
+    TRIGGERS = {
+        ("ADC1", "ADC2"): ((("TIM1", 1), ("TIM1", 2), ("TIM1", 3), ("TIM2", 2), ("TIM3", 0), ("TIM4", 4)),
+                           (("TIM1", 0), ("TIM1", 4), ("TIM2", 0), ("TIM2", 1), ("TIM3", 4), ("TIM4", 0))),
+        ("ADC3", "ADC4"): ((("TIM3", 1), ("TIM2", 3), ("TIM1", 3), ("TIM8", 1), ("TIM8", 0), ("TIM5", 1)),
+                           (("TIM1", 0), ("TIM1", 4), ("TIM4", 3), ("TIM8", 2), ("TIM8", 4), ("TIM5", 0))),
+    }
+
     def __init__(self, machine, name, base):
         self.values: Dict[int, int] = {}
         self.dma = None
         self.default = 2048
         self.provider: Optional[Callable[[str, int], Optional[int]]] = None
         self.conv_event = None
-        super().__init__(machine, name, base, irqs={})
+        self._triggers = next(t for names, t in self.TRIGGERS.items() if name in names)
+        #: pending events of the regular and the injected group's timer trigger
+        self._trig_ev = [None, None]
+        super().__init__(machine, name, base)
+        self.register_levels()
 
     def reset(self):
         super().reset()
+        self.regs[0x24] = 0xFFF  # WDGHIGH
         self.regs[0x58] = 0x60  # CTRL3: RDY | PDRDY
+        for i, ev in enumerate(self._trig_ev):
+            if ev is not None:
+                ev.cancel()
+                self._trig_ev[i] = None
+
+    def level(self):
+        sts, c1, c3 = (self.regs.get(o, 0) for o in (0x00, 0x04, 0x58))
+        on = bool((sts & 2 and c1 & 0x20) or (sts & 1 and c1 & 0x40) or (sts & 4 and c1 & 0x80) or
+                  (sts & 0x20 and c3 & 0x100) or (sts & 0x40 and c3 & 0x200))
+        return {n: on for n in self.irqs}
 
     def sample(self, ch: int) -> int:
         if self.provider:
@@ -1142,30 +1185,118 @@ class Adc(Base):
             return
         if off == 0x08:
             v &= ~(1 << 2) & ~(1 << 3)  # calibration completes instantly
-            if v & ((1 << 22) | (1 << 21)) and v & 1:
-                self.regs[0x08] = v & ~((1 << 22) | (1 << 21))
-                self._convert(injected=bool(v & (1 << 21)))
+            old = self.regs.get(0x08, 0)
+            start = v & ((1 << 22) | (1 << 21)) if v & 1 else 0
+            self.regs[0x08] = v & ~start
+            if (old | v) & 0x108000:
+                self._arm()
+            if start:
+                self._convert(injected=bool(start & (1 << 21)))
                 return
         self.regs[off] = v
         if off == 0x08 and v & 1 and v & 2 and v & (1 << 8):  # continuous + DMA
             self._convert()
+        elif off in (0x04, 0x58):
+            self.update_irq()
+
+    # -- external triggers
+    def _source(self, injected: int):
+        """What triggers this group: (timer, channel), None if software only,
+        or () for a trigger that is not modelled."""
+        c2 = self.regs.get(0x08, 0)
+        sel, on = ((c2 >> 12) & 7, c2 & (1 << 15)) if injected else ((c2 >> 17) & 7, c2 & (1 << 20))
+        if not on or sel == 7:
+            return None
+        return self._triggers[injected][sel] if sel < 6 else ()
+
+    def _arm(self) -> None:
+        """Schedule each group's next timer trigger, after a change here or in the timer."""
+        used = set()
+        for injected in (0, 1):
+            src = self._source(injected) if self.regs.get(0x08, 0) & 1 else None
+            if src:
+                used.add(src[0])
+            elif src == () and not self.__dict__.get("_warned"):
+                self._warned = True
+                log.warning("%s: EXTI/remapped trigger is not modelled", self.name)
+            self._schedule_trigger(injected, src)
+        for n in {t for group in self._triggers for t, _ in group}:
+            tim = self.m.bus.peripherals.get(n)
+            if tim is not None and (n in used) != (self in tim.adcs):
+                (tim.adcs.append if n in used else tim.adcs.remove)(self)
+
+    def _schedule_trigger(self, injected: int, src, fired: bool = False) -> None:
+        if self._trig_ev[injected] is not None:
+            self._trig_ev[injected].cancel()
+            self._trig_ev[injected] = None
+        delay = self._next_trigger(*src, fired) if src else None
+        if delay is not None:
+            self._trig_ev[injected] = self.m.clock.after(delay, lambda: self._triggered(injected), self.name + "-trg")
+
+    def _next_trigger(self, timer: str, ch: int, fired: bool) -> Optional[int]:
+        """Cycles to the timer's next update (its TRGO in mode "update") or, for
+        a compare channel, the next match (from memory), or None."""
+        tim = self.m.bus.peripherals[timer]
+        c1, ar = tim.regs.get(0x00, 0), tim.regs.get(0x2C, 0xFFFF) & tim.COUNT_MASK
+        if not c1 & 1 or not ar:
+            return None
+        at = 0
+        if ch:
+            at = tim.regs.get(0x30 + 4 * ch, 0) & 0xFFFF
+            if at > ar or tim.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3:  # input capture
+                return None
+        elif (tim.regs.get(0x04, 0) >> 4) & 7 != 2:
+            return None
+        period = tim.period()
+        elapsed = self.m.clock.cycles - tim.t0
+        delay = (at * (period // (ar + 1)) - elapsed) % period or period
+        if c1 & 8 and elapsed + delay > period:     # one-pulse mode: no next period
+            return None
+        # just after a trigger the timer may be a few cycles late with its own update
+        return delay + period if fired and delay < period // 2 else delay
+
+    def _triggered(self, injected: int) -> None:
+        self._trig_ev[injected] = None
+        src = self._source(injected)
+        if not self.regs.get(0x08, 0) & 1 or not src or not self.m.bus.peripherals[src[0]].regs.get(0x00, 0) & 1:
+            return
+        if injected or self.conv_event is None:     # else: continuous and already running
+            self._convert(injected=bool(injected))
+        self._schedule_trigger(injected, src, fired=True)
+
+    def _watch(self, ch: int, val: int, enable: int) -> None:
+        """Analog watchdog: compare a converted value if ``enable`` (CTRL1) is on for its group."""
+        c1 = self.regs.get(0x04, 0)
+        if c1 & enable and not (c1 & 0x200 and c1 & 0x1F != ch) and \
+                not self.regs.get(0x28, 0) & 0xFFF <= val <= self.regs.get(0x24, 0) & 0xFFF:
+            self.regs[0x00] = self.regs.get(0x00, 0) | 1
 
     def _convert(self, injected: bool = False) -> None:
+        c1 = self.regs.get(0x04, 0)
         if injected:
             jl = ((self.regs.get(0x38, 0) >> 20) & 3) + 1
             for i in range(jl):
                 ch = (self.regs.get(0x38, 0) >> (5 * (4 - jl + i))) & 0x1F
-                self.regs[0x3C + 4 * i] = self.sample(ch)
-            self.regs[0x00] = self.regs.get(0x00, 0) | 0x4 | 0x8
+                self.regs[0x3C + 4 * i] = val = self.sample(ch)
+                self._watch(ch, val, 1 << 22)
+            self.regs[0x00] = self.regs.get(0x00, 0) | 0x4 | 0x8 | 0x40
+            self.update_irq()
             return
         seq = self.sequence()
         dma_on = self.regs.get(0x08, 0) & (1 << 8)
+        taken = False
         for ch in seq:
             val = self.sample(ch)
             self.regs[0x4C] = val
+            if c1 & (1 << 23):
+                self._watch(ch, val, 1 << 23)
             if dma_on and self.dma is not None:
+                taken = self.dma.active() and self.dma.ndtx > 0
                 self.dma.push(val)
-        self.regs[0x00] = self.regs.get(0x00, 0) | 0x2 | 0x10
+        # the DMA's read of DAT clears ENDC, like the CPU's
+        self.regs[0x00] = self.regs.get(0x00, 0) & ~2 | (0x30 if taken else 0x32)
+        if c1 & 0xE0 or self.regs.get(0x58, 0) & 0x300:
+            self.update_irq()
         if self.regs.get(0x08, 0) & 2 and self.conv_event is None:  # continuous: refresh every ms
             def again():
                 self.conv_event = None
@@ -1175,7 +1306,7 @@ class Adc(Base):
 
     def dma_to_memory(self, ch) -> None:
         self.dma = ch
-        if self.regs.get(0x08, 0) & 1:
+        if self.regs.get(0x08, 0) & 1 and self._source(0) is None:
             self._convert()
 
 
@@ -2009,7 +2140,7 @@ CLASSES = {
 for _n in ("USART1", "USART2", "USART3", "UART4", "UART5", "UART6", "UART7"):
     CLASSES[_n] = Usart
 for _n in ("TIM1", "TIM2", "TIM3", "TIM4", "TIM5", "TIM6", "TIM7", "TIM8"):
-    CLASSES[_n] = Timer
+    CLASSES[_n] = AdcTimer
 for _n in ("ADC1", "ADC2", "ADC3", "ADC4"):
     CLASSES[_n] = Adc
 for _n in ("I2C1", "I2C2", "I2C3", "I2C4"):

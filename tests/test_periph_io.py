@@ -170,3 +170,128 @@ def test_spi_transmit_dma_alone_leaves_the_last_byte_in_dat():
     d = dma_setup(m, 3, 0x80 | 0x10 | 1, 2, SPI1_DAT, RAM)
     pass_time(m, spi.frame_cycles() * 2)
     assert d.read32(0) == 0x700 and spi.read32(0x08) & 1 and spi.read32(0x0C) == 0xEF
+
+
+# ------------------------------------------------------------------ N32G45x ADC
+ADC_ON, ADC_SW = 1, 1 | 1 << 20 | 7 << 17 | 1 << 22         # software start as the vendor library does it
+
+
+def test_adc_end_of_conversion_interrupts_once_per_start():
+    # ldr r0,=ADC1_DAT ; ldr r5,[r0] ; bx lr ; nop
+    handler = struct.pack("<4HI", 0x4801, 0x6805, 0x4770, 0xBF00, 0x4002084C)
+    m = n32({16 + 18: 0x500}, {0x500: handler})
+    m.bus.write(0xE000E100, 1 << 18)
+    adc = m.bus.get("ADC1")
+    adc.values[3] = 1234
+    adc.write32(0x34, 3)                                   # one conversion, channel 3
+    adc.write32(0x04, 0x20)                                # ENDCIEN
+    for n in (1, 2):
+        adc.write32(0x08, ADC_SW)
+        m.run(cycles=5000)
+        assert m.nvic.irq_count[16 + 18] == n and m.reg("r5") == 1234
+        assert not adc.read32(0) & 2
+
+
+def test_adc_injected_end_and_shared_vector():
+    m = n32()
+    m.bus.get("ADC4").write32(0x04, 0x80)                  # JENDCIEN
+    m.bus.get("ADC4").write32(0x08, 1 | 1 << 21)
+    assert m.nvic.pending[16 + 47] and [src() for src in m.level_sources[16 + 47]] == [False, True]
+    m.bus.get("ADC4").write32(0, ~0x4)
+    assert not any(src() for src in m.level_sources[16 + 47])
+
+
+def test_adc_with_dma_does_not_hold_its_interrupt():
+    """The DMA's read of DAT clears ENDC: with both enabled no interrupt storm."""
+    m = n32()
+    adc = m.bus.get("ADC1")
+    adc.write32(0x04, 0x20)
+    adc.write32(0x08, 1 | 1 << 8)
+    dma_setup(m, 1, 0x80 | 0x20 | 0x500 | 1, 4, adc.base + 0x4C, RAM)
+    adc.write32(0x08, ADC_SW | 1 << 8)
+    assert m.read(RAM, 2) == (2048).to_bytes(2, "little")
+    assert not adc.read32(0) & 2 and not m.nvic.pending[16 + 18]
+
+
+def test_adc_analog_watchdog():
+    m = n32()
+    adc = m.bus.get("ADC1")
+    adc.values.update({1: 500, 2: 3000})
+    adc.write32(0x2C, 1 << 20)
+    adc.write32(0x34, 1 | 2 << 5)                          # channels 1, 2
+
+    def flagged(ctrl1, low, high, start=ADC_SW):
+        adc.write32(0x00, 0)
+        m.nvic.pending[16 + 18] = False
+        for off, v in ((0x04, ctrl1), (0x28, low), (0x24, high), (0x08, start)):
+            adc.write32(off, v)
+        assert bool(m.nvic.pending[16 + 18]) == bool(adc.read32(0) & 1)
+        return bool(adc.read32(0) & 1)
+    every, single = 1 << 23 | 0x40, 1 << 23 | 1 << 9 | 0x40
+    assert not flagged(every, 500, 3000)                   # on the limits is inside
+    assert flagged(every, 501, 3000) and flagged(every, 500, 2999)
+    assert flagged(single | 2, 500, 2999) and not flagged(single | 1, 500, 2999)
+    assert not flagged(0x40, 501, 2999)                    # off
+    adc.write32(0x38, 2 << 15)                             # injected: channel 2
+    inj = 1 | 1 << 21
+    assert not flagged(every, 0, 2999, inj) and flagged(1 << 22 | 0x40, 0, 2999, inj)
+
+
+def test_n32_adc_converts_on_timer_events():
+    """TIM3's TRGO at its updates, TIM2 CC2 at the compare value, and an injected group on TIM4's TRGO."""
+    m = n32()
+    adc = m.bus.get("ADC1")
+    at = []
+    adc.provider = lambda name, ch: at.append((m.clock.cycles, ch))
+
+    def start(tim, *regs):
+        t = m.bus.get(tim)
+        for off, v in ((0x28, 9), (0x2C, 99)) + regs + ((0x00, 1),):
+            t.write32(off, v)
+        return t, m.clock.cycles
+    adc.write32(0x34, 5)
+    adc.write32(0x08, 1 | 1 << 20 | 4 << 17)               # EXTRTRIG, T3_TRGO
+    t3, t0 = start("TIM3")
+    pass_time(m, 3000)
+    assert at == []                                        # TRGO is still "reset"
+    t3.write32(0x04, 2 << 4)
+    pass_time(m, 3000)
+    assert at == [(t0 + k * 1000, 5) for k in (4, 5, 6)]
+    pass_time(m, 500)
+    t3.write32(0x00, 0)
+    pass_time(m, 5000)
+    assert len(at) == 3
+
+    at.clear()
+    adc.write32(0x08, 1 | 1 << 20 | 3 << 17)               # T2_CC2
+    assert t3.adcs == []
+    t2, t0 = start("TIM2", (0x38, 30))
+    pass_time(m, 2500)
+    assert at == [(t0 + 300 + k * 1000, 5) for k in range(3)]
+    t2.write32(0x38, 100)                                  # beyond the period: no match
+    pass_time(m, 3000)
+    assert len(at) == 3
+
+    at.clear()
+    adc.write32(0x38, 7 << 15)
+    adc.write32(0x08, 1 | 1 << 15 | 5 << 12)               # EXTJTRIG, T4_TRGO
+    t4, t0 = start("TIM4", (0x04, 2 << 4))
+    pass_time(m, 2000)
+    assert at == [(t0 + 1000, 7), (t0 + 2000, 7)] and adc.read32(0) & 4
+    adc.reset()
+    pass_time(m, 5000)
+    assert len(at) == 2
+
+
+def test_n32_adc_trigger_fills_a_dma_buffer_at_the_timers_rate():
+    m = n32()
+    adc, tim = m.bus.get("ADC3"), m.bus.get("TIM8")
+    tim.write32(0x2C, 999)
+    tim.write32(0x04, 2 << 4)
+    tim.write32(0x00, 1)
+    adc.write32(0x08, 1 | 1 << 8 | 1 << 20 | 4 << 17)      # T8_TRGO
+    d = dma_setup(m, 5, 0x80 | 0x500 | 1, 3, adc.base + 0x4C, RAM, "DMA2")
+    pass_time(m, 2999)
+    assert d.read32(0x08 + 0x50 + 4) == 1                  # nothing before the first trigger
+    pass_time(m, 1)
+    assert d.read32(0) >> 16 & 2
