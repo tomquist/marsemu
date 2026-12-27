@@ -197,6 +197,10 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
   the factory records so firmware never needs it.
 * The CH395 Ethernet controller is modelled for the Venus D only (`ch395=True`,
   see [interfaces](interfaces.md)); elsewhere such builds only see a register file.
+* Flash operations that the chip refuses (from memory of the STM32 manuals) are
+  carried out, with one warning each in the log: a store or an erase while the
+  flash is locked, a store without the program bit, or over a cell that was not
+  erased (a wild pointer, usually).
 * GDB single-steps in thread context; exceptions taken while stopped are
   delivered on the next continue.
 

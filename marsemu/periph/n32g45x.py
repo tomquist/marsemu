@@ -142,7 +142,46 @@ class Rcc(Base):
 
 
 # --------------------------------------------------------------------------- FLASH controller
-class FlashCtl(Base):
+class FlashChecks(Base):
+    """Warns, once each, about flash operations that the chip refuses (from
+    memory of the STM32 manuals) but the models carry out: a store or an erase
+    while locked, a store without the program bit, a store that sets bits
+    without an erase."""
+
+    #: control register and its program bit(s)
+    CR, PG = 0x10, 1
+
+    def __init__(self, machine, name, base, **kw):
+        #: cleared only by the key sequence, whatever is written to the control register
+        self.locked = True
+        self._warned: set = set()
+        super().__init__(machine, name, base, **kw)
+        machine.watch_flash_writes(self._check_store)
+
+    def reset(self):
+        super().reset()
+        self.locked = True
+
+    def _refused(self, what: str, off: int) -> None:
+        if what not in self._warned:
+            self._warned.add(what)
+            log.warning("flash 0x%08x %s at pc=0x%08x: the chip would refuse this (logged once)",
+                        self.m.flash_base + off, what, self.m.pc)
+
+    def _check_store(self, off: int, size: int, value: int) -> None:
+        if self.locked:
+            self._refused("written while locked", off)
+        elif not self.regs.get(self.CR, 0) & self.PG:
+            self._refused("written without the program bit", off)
+        if value & ~int.from_bytes(self.m.flash[off:off + size], "little"):
+            self._refused("written without an erase", off)
+
+    def _check_erase(self, off: int) -> None:
+        if self.locked:
+            self._refused("erased while locked", off)
+
+
+class FlashCtl(FlashChecks):
     PAGE = 0x800
 
     def reset(self):
@@ -160,6 +199,7 @@ class FlashCtl(Base):
                 self.key_stage = 1
             elif v == 0xCDEF89AB and self.key_stage == 1:
                 self.regs[0x10] = self.regs.get(0x10, 0) & ~0x80
+                self.locked = False
                 self.key_stage = 0
             return
         if off == 0x0C:  # STS: write-1-to-clear
@@ -178,6 +218,7 @@ class FlashCtl(Base):
                 v &= ~0x40
                 self.regs[0x0C] = (self.regs.get(0x0C, 0) | 0x20) & ~1  # EOP
             self.regs[0x10] = v
+            self.locked = self.locked or bool(v & 0x80)
             return
         self.regs[off] = v
 
@@ -187,6 +228,7 @@ class FlashCtl(Base):
             log.warning("flash erase outside flash: 0x%08x", addr)
             return
         size = min(size, self.m.flash_size - off)
+        self._check_erase(off)
         ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, size)
         try:
             self.m.uc.ctl_remove_cache(addr, addr + size)

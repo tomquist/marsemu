@@ -8,8 +8,8 @@ import struct
 from typing import Callable, Dict, List, Optional
 
 from unicorn import (UC_ARCH_ARM, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_UNMAPPED, UC_HOOK_MEM_READ_UNMAPPED,
-                     UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_CODE, UC_MODE_MCLASS, UC_MODE_THUMB, UC_PROT_ALL, Uc,
-                     UcError)
+                     UC_HOOK_MEM_WRITE_PROT, UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_CODE, UC_MODE_MCLASS,
+                     UC_MODE_THUMB, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc, UcError)
 from unicorn import arm_const as A
 
 from unicorn.unicorn_py3.unicorn import uclib as _uclib
@@ -234,6 +234,23 @@ class Machine:
         # code that was already translated would not see the new hook
         self.uc.ctl_flush_tb()
         return h
+
+    def watch_flash_writes(self, fn: Callable[[int, int, int], None]) -> None:
+        """Call ``fn(offset, size, value)`` before each store of the CPU to the
+        main flash (at its own address or at the alias at 0).  The flash is
+        mapped read-only for this, so reading and running it costs nothing."""
+        for base in (self.flash_base, 0):
+            self.uc.mem_protect(base, self.flash_size, UC_PROT_READ | UC_PROT_EXEC)
+
+        def store(uc, _access, addr, size, value, _ud):
+            off = addr - self.flash_base if addr >= self.flash_base else addr
+            value &= (1 << 8 * size) - 1
+            fn(off, size, value)
+            ctypes.memmove(ctypes.addressof(self.flash) + off, value.to_bytes(size, "little"), size)
+            for base in (self.flash_base, 0):
+                uc.ctl_remove_cache(base + off, base + off + size)
+            return True                     # already stored: go on after it
+        self.uc.hook_add(UC_HOOK_MEM_WRITE_PROT, store)
 
     def set_idle_loop(self, addr: int, feeds_watchdog: bool = False) -> None:
         """Treat reaching ``addr`` (the head of an idle or wait loop) like WFI.

@@ -88,8 +88,10 @@ class PwrG4(Base):
 
 
 # --------------------------------------------------------------------------- FLASH
-class FlashG4(Base):
+class FlashG4(n32.FlashChecks):
     """G4 flash: unlock via KEYR, page erase via PER/PNB/BKER/STRT."""
+
+    CR, PG = 0x14, 1 | 1 << 18              # PG, FSTPG
 
     def __init__(self, machine, name, base, page=0x800, bank_size=0x40000):
         self.page = page
@@ -107,6 +109,7 @@ class FlashG4(Base):
                 self.stage = 1
             elif v == 0xCDEF89AB and self.stage == 1:
                 self.regs[0x14] = self.regs.get(0x14, 0) & ~(1 << 31)
+                self.locked = False
             return
         if off == 0x10:  # SR: w1c
             self.regs[0x10] = self.regs.get(0x10, 0) & ~v
@@ -122,12 +125,14 @@ class FlashG4(Base):
                 v &= ~(1 << 16)
                 self.regs[0x10] = self.regs.get(0x10, 0) | 1  # EOP
             self.regs[0x14] = v
+            self.locked = self.locked or bool(v & (1 << 31))
             return
         self.regs[off] = v
 
     def _erase(self, addr, size):
         off = addr - self.m.flash_base
         if 0 <= off < self.m.flash_size:
+            self._check_erase(off)
             ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, min(size, self.m.flash_size - off))
             self.m.uc.ctl_remove_cache(addr, addr + size)
 

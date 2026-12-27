@@ -523,3 +523,59 @@ def test_rtc_alarm_interrupts():
         assert m.nvic.pending[16 + irq]
         rtc.reset()
         assert _queued(m) == []
+
+
+@pytest.mark.parametrize("build", ["n32", "f0", "g4"])
+def test_flash_warns_about_operations_the_chip_refuses(build, caplog):
+    """They still take effect (settings of real images must not depend on this
+    check), and each kind is logged once."""
+    m = make(thumb(0xE7FE))[0] if build == "n32" else {"f0": _f0, "g4": _g4}[build]()
+    boot(m, make(thumb(0xE7FE))[1])
+    key, cr, erase, lock = (0x40022008, 0x40022014, 1 << 16 | 2 | 8 << 3, 1 << 31) if build == "g4" else \
+        (0x40022004, 0x40022010, 0x42, 0x80)
+    w, cell = m.bus.write, 0x08004000
+
+    def warnings():
+        out = [r.getMessage() for r in caplog.records if "refuse" in r.getMessage()]
+        caplog.clear()
+        return out
+
+    def unlock_and_erase():
+        w(key, 0x45670123)
+        w(key, 0xCDEF89AB)
+        if build != "g4":
+            w(0x40022014, cell)
+        w(cr, erase)
+
+    unlock_and_erase()                                 # as firmware does it: silent
+    w(cr, 1)
+    cpu_access(m, STR, cell, 0x0F000000)
+    w(cr, 0)
+    w(cr, lock)
+    assert warnings() == [] and m.r32(cell) == 0x0F000000
+
+    cpu_access(m, STR, 0x4000, 0xFF345678)             # a wild pointer, through the alias at 0
+    pc = m.test_code
+    first, second = warnings()
+    assert f"0x08004000 written while locked at pc=0x{pc:08x}" in first and "without an erase" in second
+    assert m.r32(cell) == m.r32(0x4000) == 0xFF345678
+    cpu_access(m, STR, cell, 0xFFFFFFFF)
+    assert warnings() == []                            # once
+    w(cr, erase)
+    assert "erased while locked" in warnings()[0] and m.r32(cell) == 0xFFFFFFFF
+    unlock_and_erase()
+    cpu_access(m, STR, cell, 0)
+    assert "without the program bit" in warnings()[0]
+
+
+def test_code_written_to_flash_by_the_cpu_runs():
+    """A store drops the old translation, at the flash's address and at its alias."""
+    for base in (BASE, 0):
+        # ldr r0,=f|1 ; ldr r1,=cell ; ldr r3,=(movs r2,#7) ; blx r0 ; movs r4,r2 ; strh r3,[r1] ; nop ; blx r0 ; b .
+        main = thumb(0x4804, 0x4905, 0x4B05, 0x4780, 0x0014, 0x800B, 0xBF00, 0x4780, 0xE7FE, 0xBF00) + \
+            struct.pack("<III", BASE + 0x501, base + 0x500, 0x2207)
+        m, img = make(main)
+        img[0x500:0x504] = thumb(0x2201, 0x4770)        # movs r2,#1 ; bx lr
+        boot(m, img)
+        m.run(cycles=2000)
+        assert (m.reg("r4"), m.reg("r2")) == (1, 7)
