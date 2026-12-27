@@ -282,3 +282,61 @@ def test_g4_tim2_counts_to_32_bits():
         t.write32(0x28, 169)
         t.write32(0x2C, 999_999)
         assert t.period() == 170 * period, name
+
+
+def test_systick_does_not_run_twice_after_a_reset():
+    # main: cpsie i ; loop: wfi ; b loop
+    main = thumb(0xB662, 0xBF30, 0xE7FD)
+    m, img = make(main, {15: BASE + 0x500})
+    img[0x500:0x504] = thumb(0x3601, 0x4770)  # adds r6,#1 ; bx lr
+
+    def start_systick():
+        m.bus.write(0xE000E014, 144_000 - 1)  # 1 ms at 144 MHz
+        m.bus.write(0xE000E010, 7)
+
+    boot(m, img)
+    start_systick()
+    m.run(seconds=0.0105)  # half a period off, so that two tick chains cannot coincide
+    m.reset()
+    start_systick()
+    m.run(seconds=0.1)
+    assert 95 <= m.nvic.irq_count[15] <= 101
+
+
+def test_reset_flags_survive_a_reset_until_they_are_removed():
+    ctrlsts = 0x40021024
+    m, img = make(thumb(0xE7FE))
+    boot(m, img)
+    rcc = m.bus.get("RCC")
+    assert m.bus.read(ctrlsts) >> 26 == 0b000011  # power-on: PINRSTF, PORRSTF
+    m.bus.write(ctrlsts, 1 << 24)                 # RMRSTF
+    rcc.note_reset("IWDG")
+    m.reset()
+    assert m.bus.read(ctrlsts) >> 26 == 0b001000  # only IWDGRSTF
+
+
+def test_unmask_exits_follow_a_replaced_program():
+    # first program: cpsie i ; b .     second: the cpsie one halfword later
+    m, img = make(thumb(0xB662, 0xE7FE))
+    boot(m, img)
+    m.install_unmask_exits(bytes(img), BASE)
+    assert BASE + 0x400 in m.unmask_table
+    new = bytearray(img)
+    new[0x400:0x406] = thumb(0xBF00, 0xB662, 0xE7FE)
+    m.load_flash(bytes(new))
+    m.reset()
+    assert sorted(m.unmask_table) == [BASE + 0x402]
+
+
+def test_unmask_exits_return_with_the_program_they_belong_to():
+    m, img = make(thumb(0xB662, 0xE7FE))
+    boot(m, img)
+    m.install_unmask_exits(bytes(img), BASE)
+    plain = bytearray(img)
+    plain[0x400:0x404] = thumb(0xBF00, 0xE7FE)  # nothing that unmasks
+    m.load_flash(bytes(plain))
+    m.reset()
+    assert not m.unmask_table
+    m.load_flash(bytes(img))
+    m.reset()
+    assert sorted(m.unmask_table) == [BASE + 0x400]

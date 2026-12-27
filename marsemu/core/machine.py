@@ -57,6 +57,7 @@ class Machine:
         self._batches: dict = {}
         self.counter = Counter(self.uc)
         self.unmask_table: Dict[int, tuple] = {}
+        self._unmask_image = (0, b"")  # (base, code) the table was built from
         self._exits_on = False
         self.unmask_hits = 0
         self.exit_toggles = 0
@@ -265,6 +266,7 @@ class Machine:
     # ---------------------------------------------------------------- reset
     def reset(self) -> None:
         self.reset_count += 1
+        self._rescan_unmask_exits()
         self._vectors.clear()
         for p in self.bus.peripherals.values():
             p.reset()
@@ -573,7 +575,10 @@ class Machine:
                 if hw2 in (0x8810, 0x8811, 0x8812, 0x8813):
                     table[base + off] = (("primask", "basepri", "basepri_max", "faultmask")[hw2 - 0x8810],
                                          hw & 0xF, 4)
-        if not table or not self.counter.ok:
+        if not self.counter.ok:
+            return 0
+        self._unmask_image = (base, bytes(image))
+        if not table and not self.unmask_table:
             return 0
         self.unmask_table = table
         self.uc.ctl_exits_enabled(True)
@@ -583,6 +588,15 @@ class Machine:
         self._exits_on = False
         log.debug("%d unmask exits", len(table))
         return len(table)
+
+    def _rescan_unmask_exits(self) -> None:
+        """A bootloader may have replaced the program: exits found in the old
+        one would skip instructions of the new one."""
+        base, old = self._unmask_image
+        if old:
+            code = bytes(self.uc.mem_read(base, len(old)))
+            if code != old:
+                self.install_unmask_exits(code, base)
 
     def _set_exits(self, on: bool) -> None:
         """Exits are checked when code is translated, so switching them on or

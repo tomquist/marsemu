@@ -81,8 +81,11 @@ class Base(Peripheral):
 # --------------------------------------------------------------------------- RCC
 class Rcc(Base):
     def reset(self):
+        # the reset flags in CTRLSTS survive a system reset until RMRSTF removes them; power-on sets PIN and POR
+        before = getattr(self, "regs", {}).get(0x24)
+        flags = 0x0C000000 if before is None else before & 0xFFF80000
         super().reset()
-        self.regs.update({0x00: 0x83, 0x04: 0, 0x14: 0x14, 0x24: 0x0C000003, 0x2C: 0x3800, 0x30: 0x3840})
+        self.regs.update({0x00: 0x83, 0x04: 0, 0x14: 0x14, 0x24: flags | 3, 0x2C: 0x3800, 0x30: 0x3840})
 
     def write32(self, off, v):
         if off == 0x00:  # CTRL: ready flags follow enables

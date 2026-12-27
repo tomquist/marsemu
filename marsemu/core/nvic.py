@@ -48,6 +48,8 @@ class Nvic(Peripheral):
         self.hfsr = 0
         self.scr = 0
         # SysTick
+        if getattr(self, "st_event", None):
+            self.st_event.cancel()  # else the old tick chain runs on after a reset
         self.st_ctrl = 0
         self.st_load = 0
         self.st_val_base = 0      # cycle at which counter was (re)loaded
