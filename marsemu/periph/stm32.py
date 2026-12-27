@@ -322,6 +322,12 @@ class UsartV2(n32.Usart):
         return {irq: on}
 
 
+# --------------------------------------------------------------------------- SPI (v2)
+class SpiV2(n32.Spi):
+    """The newer STM32 SPI: receive FIFO and other frame-size bits, so none of the N32's rules."""
+    F1_RULES = False
+
+
 # --------------------------------------------------------------------------- I2C (v2)
 class I2cV2(Base):
     def __init__(self, machine, name, base):
@@ -1045,7 +1051,7 @@ def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
         elif name.startswith("TIM"):
             p = TimerG4(machine, name, base)
         elif name.startswith("SPI"):
-            p = n32.Spi(machine, name, base)
+            p = SpiV2(machine, name, base)
         elif name in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5"):
             p = AdcV2(machine, name, base)
         elif name == "EXTI":
@@ -1103,12 +1109,12 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
         ("TIM6", 0x40001000, n32.Timer, ["TIM6"]), ("TIM7", 0x40001400, n32.Timer, ["TIM7"]),
         ("TIM14", 0x40002000, n32.Timer, ["TIM14"]), ("RTC", 0x40002800, n32.Rtc, ["RTC"]),
         ("WWDG", 0x40002C00, WwdgStm32, []), ("IWDG", 0x40003000, n32.Iwdg, []),
-        ("SPI2", 0x40003800, n32.Spi, ["SPI2"]), ("USART2", 0x40004400, UsartV2, ["USART2"]),
+        ("SPI2", 0x40003800, SpiV2, ["SPI2"]), ("USART2", 0x40004400, UsartV2, ["USART2"]),
         ("USART3", 0x40004800, UsartV2, ["USART3"]), ("USART4", 0x40004C00, UsartV2, []),
         ("I2C1", 0x40005400, I2cV2, ["I2C1"]), ("I2C2", 0x40005800, I2cV2, ["I2C2"]),
         ("PWR", 0x40007000, Base, []), ("SYSCFG", 0x40010000, Base, []),
         ("EXTI", 0x40010400, ExtiG4, []), ("ADC1", 0x40012400, None, ["ADC"]),
-        ("TIM1", 0x40012C00, n32.Timer, ["TIM1_UP", "TIM1_CC"]), ("SPI1", 0x40013000, n32.Spi, ["SPI1"]),
+        ("TIM1", 0x40012C00, n32.Timer, ["TIM1_UP", "TIM1_CC"]), ("SPI1", 0x40013000, SpiV2, ["SPI1"]),
         ("USART1", 0x40013800, UsartV2, ["USART1"]), ("TIM15", 0x40014000, n32.Timer, ["TIM15"]),
         ("TIM16", 0x40014400, n32.Timer, ["TIM16"]), ("TIM17", 0x40014800, n32.Timer, ["TIM17"]),
         ("DMA1", 0x40020000, n32.Dma, ["DMA1_CH1", "DMA1_CH2_3", "DMA1_CH4_5"]),

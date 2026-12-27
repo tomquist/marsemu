@@ -163,7 +163,7 @@ def test_spi_dma_receives_what_the_transmit_channel_clocks_in():
             assert not spi.read32(0x08) & 1                # DMA took the data
 
 
-def test_spi_transmit_dma_alone_leaves_the_last_byte_in_dat():
+def test_spi_transmit_dma_alone_leaves_the_first_byte_in_dat():
     m = n32()
     spi = m.bus.get("SPI1")
     spi.device = n32g45x.SpiNorFlash(m, size=4096)
@@ -171,7 +171,8 @@ def test_spi_transmit_dma_alone_leaves_the_last_byte_in_dat():
     spi.write32(0x04, 2)
     d = dma_setup(m, 3, 0x80 | 0x10 | 1, 2, SPI1_DAT, RAM)
     pass_time(m, spi.frame_cycles() * 2)
-    assert d.read32(0) == 0x700 and spi.read32(0x08) & 1 and spi.read32(0x0C) == 0xEF
+    # nobody read the first byte: it stays, the second is lost (OVER; reference manual, 21.3.7)
+    assert d.read32(0) == 0x700 and spi.read32(0x08) & 0x41 == 0x41 and spi.read32(0x0C) == 0xFF
 
 
 # ------------------------------------------------------------------ N32G45x ADC

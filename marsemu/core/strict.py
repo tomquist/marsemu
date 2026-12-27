@@ -13,7 +13,8 @@ device.  In strict mode (N32G45x boards, ``Emulator(strict=True)``, ``--strict``
 * the clock tree has to give the frequency marsemu runs at, within the chip's
   limits; the watchdog's settings, the RTC and the backup domain are write protected;
 * the serial ports send only with their transmitter on, garble what goes over a
-  line whose other end has another baud rate, and lose bytes that nobody reads.
+  line whose other end has another baud rate, and lose bytes that nobody reads;
+* I2C and SPI need their set-up, and nobody answers for an I2C chip marsemu does not know.
 
 Each is an entry of :meth:`marsemu.core.machine.Machine.violations`; an access to
 a peripheral without its clock is only a note there, as shipped firmware makes
