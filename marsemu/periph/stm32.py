@@ -416,17 +416,10 @@ class TimerG4(n32.Timer):
     def _listened(self) -> bool:
         return self._trgo() or super()._listened()
 
-    def write32(self, off, v):
-        was = self._listened()
-        super().write32(off, v)
-        if off == 0x04 and was != self._listened():
-            self._restart()
-
     def arm_adc(self, adc, on: bool) -> None:
-        was = self._listened()
+        self._catch_up()
         (self.trgo_adcs.add if on else self.trgo_adcs.discard)(adc)
-        if was != self._listened():
-            self._restart()
+        self._schedule()
 
     def _update(self) -> None:
         super()._update()

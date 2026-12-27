@@ -194,3 +194,134 @@ def test_backup_domain_survives_a_system_reset(build):
     w(bdcr, 0)
     assert (r(bkp), r(bdcr), r(rtc + 0x14), r(rtc + ctrl)) == (0, 0, 0xFFFF, 0)
     assert _queued(m) == []
+
+
+CTRL1, DINTEN, STS, EVTGEN, CNT, PSC, ARR, CCR1 = 0x00, 0x0C, 0x10, 0x14, 0x24, 0x28, 0x2C, 0x34
+
+
+def _timers():
+    """(machine, timer, core clocks per timer clock): undivided, and TIM3 with APB1 = HCLK/4."""
+    a, b, f0, g4 = make(thumb(0xE7FE))[0], make(thumb(0xE7FE))[0], _f0(), _g4()
+    b.bus.write(0x40021004, 5 << 8)
+    return [(a, a.bus.get("TIM1"), 1), (b, b.bus.get("TIM3"), 2), (f0, f0.bus.get("TIM3"), 1), (g4, g4.bus.get("TIM2"), 1)]
+
+
+def _wait(m, cycles):
+    """Pass virtual time without a CPU, running the events that fall due."""
+    m.advance(cycles / m.clock.hz + 1e-12)
+
+
+@pytest.mark.parametrize("psc", [0, 7])
+def test_timer_counter_can_be_written_stopped_and_preset(psc):
+    for m, t, div in _timers():
+        tick = (psc + 1) * div
+        t.write32(PSC, psc)
+        t.write32(ARR, 9999)
+        t.write32(CTRL1, 1)
+        _wait(m, 1000 * tick)
+        assert t.read32(CNT) == 1000
+        t.write32(CNT, 0)                              # TIM_SetCounter(t, 0); while (TIM_GetCounter(t) < us);
+        assert t.read32(CNT) == 0
+        _wait(m, 300 * tick)
+        assert t.read32(CNT) == 300
+        t.write32(CTRL1, 0)
+        _wait(m, 50 * tick)
+        assert t.read32(CNT) == 300                    # keeps its value when stopped
+        t.write32(CNT, 500)
+        t.write32(CTRL1, 1)
+        _wait(m, 100 * tick)
+        assert t.read32(CNT) == 600 and not t.read32(STS) & 1
+        _wait(m, 9400 * tick)                          # and overflows from there
+        assert t.read32(CNT) == 0 and t.read32(STS) & 1
+        t.write32(CNT, 20_000)                         # past the reload value: on to 0xFFFF
+        _wait(m, 1000 * tick)
+        assert t.read32(CNT) == 21_000
+
+
+@pytest.mark.parametrize("psc", [0, 7])
+def test_timer_interrupt_enable_keeps_the_count(psc):
+    for m, t, div in _timers():
+        tick = (psc + 1) * div
+        fired = []
+        t.update_irq = lambda: fired.append(m.clock.cycles) if t.regs.get(STS, 0) & t.regs.get(DINTEN, 0) else None
+        t.write32(PSC, psc)
+        t.write32(ARR, 9999)
+        t.write32(CTRL1, 1)
+        start = m.clock.cycles
+        _wait(m, 1000 * tick)
+        t.write32(DINTEN, 1)
+        assert t.read32(CNT) == 1000
+        _wait(m, 25_000 * tick)
+        assert fired == [start + 10_000 * tick, start + 20_000 * tick]
+        t.write32(STS, 0)
+        t.write32(EVTGEN, 1)                           # UG at 6000: flag now, next update a whole period later
+        assert t.read32(CNT) == 0 and len(fired) == 3
+        t.write32(STS, 0)
+        _wait(m, 9_999 * tick)
+        assert len(fired) == 3
+        _wait(m, tick)
+        assert len(fired) == 4
+        t.write32(STS, 0)
+        t.write32(CTRL1, 1 | t.URS)
+        t.write32(EVTGEN, 1)                           # URS: UG sets no flag
+        assert not t.read32(STS) & 1
+
+
+def test_timer_reload_and_prescaler_changes_while_running():
+    for m, t, div in _timers():
+        t.write32(ARR, 9999)
+        t.write32(CTRL1, 1)
+        t.write32(DINTEN, 1)
+        _wait(m, 1000 * div)
+        t.write32(ARR, 4999)                           # no preload: at once, without a jump
+        assert t.read32(CNT) == 1000
+        _wait(m, 4000 * div)
+        assert t.overflows == 1 and t.read32(CNT) == 0
+        t.write32(CTRL1, 1 | t.ARPE)
+        t.write32(ARR, 1999)                           # preloaded: from the next update on
+        t.write32(PSC, 1)                              # as the prescaler always is
+        assert t.read32(ARR) == 1999
+        _wait(m, 4999 * div)
+        assert t.overflows == 1 and t.read32(CNT) == 4999
+        _wait(m, (1 + 2000 * 2) * div)
+        assert t.overflows == 3 and t.read32(CNT) == 0
+
+
+def test_timer_one_pulse_stops_without_an_interrupt_and_writes_do_not_repend():
+    for m, t, div in _timers():
+        t.write32(ARR, 999)
+        t.write32(CTRL1, 1 | t.OPM)
+        _wait(m, 1500 * div)
+        assert t.read32(CTRL1) == t.OPM and t.read32(STS) & 1 and t.read32(CNT) == 0
+        # a handler that writes another register before it clears the flag runs once
+        t.write32(DINTEN, 1)
+        exc = 16 + next(n for k, n in t.irqs.items() if "BRK" not in k and "TRG" not in k and "CC" not in k)
+        assert m.nvic.pending[exc]
+        m.nvic.pending[exc] = False
+        t.write32(CCR1, 5)
+        assert not m.nvic.pending[exc]
+
+
+def test_timer_halfword_write_uses_the_live_32_bit_count():
+    m = _g4()
+    t = m.bus.get("TIM2")
+    t.write32(ARR, 0xFFFFFFFF)
+    t.write32(CTRL1, 1)
+    _wait(m, 0x30005)
+    t.write(CNT, 2, 0x0001)
+    assert t.read32(CNT) == 0x30001
+
+
+def test_arming_an_adc_keeps_the_timers_count():
+    m = _g4()
+    t, adc = m.bus.get("TIM1"), m.bus.get("ADC1")
+    done = []
+    adc._convert = lambda: done.append(m.clock.cycles)
+    t.write32(ARR, 9999)
+    t.write32(0x04, 2 << 4)                            # TRGO on update
+    t.write32(CTRL1, 1)
+    _wait(m, 1000)
+    t.arm_adc(adc, True)
+    assert t.read32(CNT) == 1000
+    _wait(m, 19_000)
+    assert done == [10_000, 20_000]

@@ -724,10 +724,25 @@ class Dma(Base):
 
 # --------------------------------------------------------------------------- Timers
 class Timer(Base):
+    """General-purpose timer, computed rather than stepped.
+
+    A running timer keeps the cycle its counter was 0 at (``t0``).  Flags are
+    raised when somebody looks; a clock event is only scheduled for an update
+    that an interrupt or DMA request listens to.  It counts up in every mode:
+    the direction, centre-aligned counting and the slave modes are ignored.
+
+    Shadow registers (from memory of the STM32 manuals): the prescaler, and the
+    auto-reload value with CTRL1.ARPE set, take effect at the next update; while
+    the timer is stopped they do at once, which spares init code its UG."""
+
+    CEN, UDIS, URS, OPM, ARPE = 1, 2, 4, 8, 0x80
+
     def __init__(self, machine, name, base):
         self.ev = None
         self.t0 = 0
         self.overflows = 0
+        #: values still in effect until the next update, where they differ from the register
+        self.held: Dict[int, int] = {}
         super().__init__(machine, name, base)
         self.register_levels()
 
@@ -737,6 +752,7 @@ class Timer(Base):
         if getattr(self, "ev", None):
             self.ev.cancel()
         self.ev = None
+        self.held = {}
 
     def _irqname(self, kind: str) -> str:
         if self.name in ("TIM1", "TIM8"):
@@ -778,35 +794,87 @@ class Timer(Base):
         apb_div = 1 if ppre < 4 else 2 << (ppre - 4)
         return 1 if apb_div == 1 else apb_div // 2
 
-    def period(self) -> int:
-        psc = self.regs.get(0x28, 0) & 0xFFFF
-        arr = self.regs.get(0x2C, 0xFFFF) & self.COUNT_MASK
-        return (psc + 1) * (arr + 1) * self.core_cycles_per_tick()
+    def _active(self, off: int, default: int = 0) -> int:
+        """The value of a register that is in effect."""
+        return self.held.get(off, self.regs.get(off, default))
 
-    def _restart(self) -> None:
+    def _tick(self) -> int:
+        """Core clocks per count."""
+        return ((self._active(0x28) & 0xFFFF) + 1) * self.core_cycles_per_tick()
+
+    def _top(self) -> int:
+        """The count the counter wraps after."""
+        return self._active(0x2C, 0xFFFF) & self.COUNT_MASK
+
+    def period(self) -> int:
+        return self._tick() * (self._top() + 1)
+
+    def _set_count(self, count: int) -> None:
+        """Continue from ``count`` (in a running timer)."""
+        self.t0 = self.m.clock.cycles - count * self._tick()
+        self._check_top(count)
+
+    def _check_top(self, count: int) -> None:
+        if count > self._top():             # past the reload value: on to the end of the counter
+            self.held[0x2C] = self.COUNT_MASK
+
+    def _advance(self) -> None:
+        """Bring the count and the flags up to now."""
+        if not self.regs.get(0x00, 0) & self.CEN:
+            return
+        elapsed = self.m.clock.cycles - self.t0
+        period = self.period()
+        if elapsed >= period:
+            self.overflows += 1
+            ctrl = self.regs[0x00]
+            if not ctrl & self.UDIS:
+                self.regs[0x10] = self.regs.get(0x10, 0) | 1 | (0x1E & self._cc_mask())
+            self.held.clear()
+            if ctrl & self.OPM:
+                self.regs[0x00] = ctrl & ~self.CEN
+                self.regs[0x24] = 0
+                return
+            self.t0 += period
+            elapsed -= period
+            period = self.period()
+            self.overflows += elapsed // period
+            self.t0 += elapsed // period * period
+            elapsed %= period
+        self.regs[0x24] = elapsed // self._tick()
+
+    def _catch_up(self) -> None:
+        """Before an access: an event that is due but has not run yet comes first."""
+        if self.ev and self.ev.when <= self.m.clock.cycles:
+            self.ev.cancel()
+            self._update()
+        else:
+            self._advance()
+
+    def _schedule(self) -> None:
+        """(Re)schedule the clock event; the count stays."""
+        when = None
+        # only schedule real events when someone listens (IRQ or DMA);
+        # otherwise the update flag is derived lazily from elapsed time
+        if self.regs.get(0x00, 0) & self.CEN and self._listened():
+            when = self.t0 + self.period()
         if self.ev:
+            if self.ev.when == when and not self.ev.cancelled:
+                return
             self.ev.cancel()
             self.ev = None
-        if self.regs.get(0x00, 0) & 1:
-            self.t0 = self.m.clock.cycles
-            # only schedule real events when someone listens (IRQ or DMA);
-            # otherwise the update flag is derived lazily from elapsed time
-            if self._listened():
-                self.ev = self.m.clock.after(self.period(), self._update, self.name)
+        if when is not None:
+            self.ev = self.m.clock.at(when, self._update, self.name)
 
     def _listened(self) -> bool:
         """Whether an update needs a clock event: an interrupt or DMA request is enabled."""
         return bool(self.regs.get(0x0C, 0) & 0x1F1F)
 
     def _update(self) -> None:
-        self.overflows += 1
-        self.regs[0x10] = self.regs.get(0x10, 0) | 1 | (0x1E & self._cc_mask())
-        self.t0 = self.m.clock.cycles
+        """The counter overflows (at once, if that is not due yet)."""
         self.ev = None
-        if self.regs.get(0x00, 0) & 0x8:  # one-pulse mode
-            self.regs[0x00] &= ~1
-        elif self._listened():
-            self.ev = self.m.clock.after(self.period(), self._update, self.name)
+        self.t0 = min(self.t0, self.m.clock.cycles - self.period())
+        self._advance()
+        self._schedule()
         self.update_irq()
 
     def _cc_mask(self) -> int:
@@ -824,35 +892,48 @@ class Timer(Base):
         self.update_irq()
 
     def read32(self, off):
-        if off == 0x24:
-            if self.regs.get(0x00, 0) & 1:
-                psc = ((self.regs.get(0x28, 0) & 0xFFFF) + 1) * self.core_cycles_per_tick()
-                arr = (self.regs.get(0x2C, 0xFFFF) & self.COUNT_MASK) + 1
-                return ((self.m.clock.cycles - self.t0) // psc) % arr
-            return self.regs.get(0x24, 0)
-        if off == 0x10 and self.ev is None and self.regs.get(0x00, 0) & 1:
-            if self.m.clock.cycles - self.t0 >= self.period():
-                self.regs[0x10] = self.regs.get(0x10, 0) | 1
-                self.t0 += ((self.m.clock.cycles - self.t0) // self.period()) * self.period()
+        if off in (0x00, 0x10, 0x24):
+            self._catch_up()
         return self.regs.get(off, 0)
 
+    def write(self, off, size, value):
+        self._catch_up()                    # a part of CNT is merged into the live count
+        super().write(off, size, value)
+
     def write32(self, off, v):
+        self._catch_up()
         if off == 0x10:  # STS rc_w0
             self.regs[0x10] = self.regs.get(0x10, 0) & v
             return
-        if off == 0x14:  # EVTGEN
-            if v & 1:
-                self.regs[0x10] = self.regs.get(0x10, 0) | 1
-                self.t0 = self.m.clock.cycles
-                self.update_irq()
-            return
         old = self.regs.get(off, 0)
-        self.regs[off] = v
-        if off == 0x00 and (old ^ v) & 1:
-            self._restart()
-        elif off == 0x0C:
-            if (old ^ v) & 0x1F1F:
-                self._restart() if self.regs.get(0x00, 0) & 1 else None
+        running = self.regs.get(0x00, 0) & self.CEN
+        if off == 0x14:  # EVTGEN
+            if v & 1:  # UG: a new period, from 0
+                ctrl = self.regs.get(0x00, 0)
+                self.held.clear()
+                self.regs[0x24] = 0
+                self._set_count(0)
+                if not ctrl & (self.UDIS | self.URS):
+                    self.regs[0x10] = self.regs.get(0x10, 0) | 1
+        elif off == 0x24:  # CNT
+            self.regs[0x24] = v & self.COUNT_MASK
+            if running:
+                self.held.pop(0x2C, None)
+                self._set_count(self.regs[0x24])
+        elif running and (off == 0x28 or off == 0x2C and self.regs[0x00] & self.ARPE):
+            self.held.setdefault(off, old)
+            self.regs[off] = v
+        else:
+            self.regs[off] = v
+            if off == 0x00 and (old ^ v) & self.CEN:
+                self.held.clear()
+                if v & self.CEN:
+                    self._set_count(self.regs.get(0x24, 0))
+            elif off == 0x2C and running:
+                self.held.pop(0x2C, None)
+                self._check_top(self.regs.get(0x24, 0))
+        self._schedule()
+        if off in (0x0C, 0x14):
             self.update_irq()
 
 
