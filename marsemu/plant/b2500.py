@@ -43,7 +43,7 @@ import logging
 import math
 from typing import List, Optional, Sequence, Tuple
 
-from ..periph.sh367309 import Sh367309
+from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, Sh367309
 from .battery import LfpPack
 
 log = logging.getLogger(__name__)
@@ -462,6 +462,9 @@ class B2500Plant:
         self.ext = [ExtensionPack(emu, k + 1, p) for k, p in enumerate(self.ext_packs)]
         self.afe = Sh367309(protection=afe_protection)
         self._afe_t = 0.0
+        #: balancing resistance, Ohm: the chip's internal one; whether the board adds
+        #: external resistors (and more current) is not known
+        self.bleed_ohm = BALANCE_OHM
         self.afe.measure = self._measure
         m.bus.get("I2C2").devices[self.afe.address] = self.afe
         self.arrays = [PvArray(p) for p in pv]
@@ -609,13 +612,22 @@ class B2500Plant:
         live = self._packs(charge=p > 0)
         total_ah = sum(q.capacity_ah for q in live)
         for q in [self.pack] + self.ext_packs:
-            q.step(dt, q.current_for_power(p * q.capacity_ah / total_ah) if any(q is x for x in live) else 0.0)
+            i = q.current_for_power(p * q.capacity_ah / total_ah) if any(q is x for x in live) else 0.0
+            q.step(dt, i, self._bleed() if q is self.pack else None)
         self._afe_t += dt
         if self._afe_t > self.afe.CYCLE_S - dt / 2:
             self._sense(self.afe)
             self.afe.cycle(self._afe_t)
             self._afe_t = 0.0
         self._refresh_adc()
+
+    def _bleed(self) -> Optional[List[float]]:
+        """The front end's balancing current out of each cell, A."""
+        mask = self.afe.balancing()
+        if not mask:
+            return None
+        return [v / self.bleed_ohm * BALANCE_DUTY if mask >> k & 1 else 0.0
+                for k, v in enumerate(self.pack.cell_voltages)]
 
     def _packs(self, charge: bool) -> List[LfpPack]:
         """The packs current can flow into (``charge``) or out of: the main pack

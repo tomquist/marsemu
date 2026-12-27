@@ -10,7 +10,7 @@ from __future__ import annotations
 import bisect
 import math
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 
 # Typical LFP (graphite/LiFePO4) OCV curve at 25 degC, SOC -> V.
 LFP_OCV = [
@@ -159,8 +159,10 @@ class LfpPack:
             return -e / (2 * r)
         return (-e + math.sqrt(disc)) / (2 * r)
 
-    def step(self, dt: float, current_a: float) -> None:
-        """Advance by ``dt`` seconds with ``current_a`` flowing (+ = charge)."""
+    def step(self, dt: float, current_a: float, bleed_a: Optional[Sequence[float]] = None) -> None:
+        """Advance by ``dt`` seconds with ``current_a`` flowing (+ = charge).
+        ``bleed_a``: what a balancer takes out of each cell, A (not in ``current_a``
+        nor in ``discharged_ah``)."""
         if current_a > 0 and not self.can_charge or current_a < 0 and not self.can_discharge:
             current_a = 0.0
         self.current_a = current_a
@@ -170,6 +172,10 @@ class LfpPack:
             c.over = soc - c.soc if self.runaway else 0.0
             a = math.exp(-dt / c.rc_tau)
             c.v_rc = c.v_rc * a + current_a * c.rc_r * (1 - a)
+        for c, i in zip(self.cells, bleed_a or ()):
+            soc = c.soc + c.over - i * dt / 3600.0 / c.capacity_ah
+            c.soc = min(1.0, max(0.0, soc))
+            c.over = soc - c.soc if self.runaway else 0.0
         if current_a > 0:
             self.charged_ah += current_a * dt / 3600.0
         else:

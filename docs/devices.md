@@ -403,6 +403,12 @@ that long, and over-currents release by timer or register, not by unplugging. No
 secondary over-voltage protection, the watchdog, power-down and pre-charge.
 `B2500(..., afe_protection=False)` turns the chip's protection off.
 
+Balancing takes charge out of the cells: the ones the firmware selects, or, as
+HMJ-2 110 and 116 set the chip up, every cell above 3.50 V. The current is
+small, about 5 mA per cell on average through the chip's own 260 Ω (typical
+value; the board's circuit is not known, `plant.bleed_ohm` changes it), so a
+spread of 1 % takes days to disappear.
+
 ```bash
 marsemu b2500 FIRMWARE.bin --pv 300,300 --load 200
 ```

@@ -559,7 +559,7 @@ class B2500Session(DeviceSession):
 
     def _sample(self) -> dict:
         afe = self.plant.afe
-        return {"pv": round(sum(c.power for c in self.plant.pv), 1), "bal": bool(afe.regs[0x41] | afe.regs[0x42])}
+        return {"pv": round(sum(c.power for c in self.plant.pv), 1), "bal": bool(afe.balancing())}
 
     def _set_ambient(self, c: float) -> None:
         self.plant.heatsink_c = c + 3.0
@@ -612,7 +612,7 @@ class B2500Session(DeviceSession):
             "out": [{"w": round(o.power, 1), "v": round(o.v, 2), "a": round(o.i, 3),
                      "i_lim": round(o.i_lim, 3), "on": bool(o.enabled)} for o in st.out],
             "inv": [{"v_set": round(i.v_set, 2)} for i in st.inverters],
-            "afe": {"fets": afe.fets(), "bal": (afe.regs[0x41] << 8) | afe.regs[0x42],
+            "afe": {"fets": afe.fets(), "bal": afe.balancing(),
                     "bstatus": [afe.regs[0x43], afe.regs[0x44], afe.regs[0x45]],
                     "reads": sum(afe.reads.values()) if isinstance(afe.reads, dict) else 0},
             "ext": [{"soc": round(q.soc * 100, 2), "v": round(q.voltage, 2), "a": round(q.current_a, 2)}

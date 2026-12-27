@@ -261,3 +261,23 @@ def test_the_front_end_ends_charge_and_discharge_by_itself(b2500_bench, soc):
     b.run(90)
     st = b.plant.status()
     assert st["afe_trips"] == [] and st["fets"] == 3 and (st["i_a"] < -5 if soc else st["i_a"] > 5)
+
+
+def test_balancing_takes_charge_out_of_the_selected_cell_only(b2500_bench):
+    b = b2500_bench(pack=pack(0.5, 1.0, spread=0.015))
+    b.afe_write(0x00, 0x1E)                           # the MCU picks the cells
+    b.afe_write(0x41, 0x20)                           # cell 14
+    before = [c.soc for c in b.pack.cells]
+    b.run(30)
+    lost = [x - c.soc for x, c in zip(before, b.pack.cells)]
+    assert max(lost[:13]) - min(lost[:13]) < 1e-12
+    v = b.pack.cell_voltages[13]
+    assert (lost[13] - lost[0]) * 1.0 * 3600 / 30 == pytest.approx(v / 260 * 0.4, rel=0.01)
+
+
+def test_without_balancing_the_pack_steps_as_before():
+    a, b = pack(0.5, spread=0.02), pack(0.5, spread=0.02)
+    for _ in range(100):
+        a.step(1.0, 10.0)
+        b.step(1.0, 10.0, [0.0] * 14)
+    assert [c.soc for c in a.cells] == [c.soc for c in b.cells] and a.cell_voltages == b.cell_voltages

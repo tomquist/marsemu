@@ -175,3 +175,30 @@ def test_protection_can_be_turned_off():
     b.set(mv=4400, temp=95)
     b.run(60)
     assert b.state() == (0, 0, 3)
+
+
+def test_balancing_by_register_only_with_the_bal_bit_and_for_a_minute():
+    for reg, bit, mask in ((0x41, 0x20, 1 << 13), (0x42, 0x01, 1), (0x42, 0x80, 1 << 7), (0x41, 0x01, 1 << 8)):
+        b = Bench(r00=0x1E)
+        b.write(reg, bit)
+        assert b.chip.balancing() == mask
+        b.run(50)
+        b.write(reg, bit)                             # starts the minute again
+        b.run(59)
+        assert b.chip.balancing() == mask
+        b.run(2)
+        assert b.chip.balancing() == 0 and b.chip.regs[reg] == 0
+    b = Bench(r00=0x0E)
+    b.write(0x42, 0x01)
+    b.run(1)
+    assert b.chip.balancing() == 0, "SCONF1 BAL clear: the chip decides"
+
+
+def test_balancing_by_the_chip_above_balv_but_not_when_hot():
+    b = Bench(r08=175)                                # 3.50 V
+    b.set(mv=3520, cell=9)
+    b.run(1)
+    assert b.chip.balancing() == 1 << 9
+    b.set(mv=3520, cell=9, temp=65)
+    b.run(3)
+    assert b.chip.trips == {"OTC"} and b.chip.balancing() == 0

@@ -19,6 +19,11 @@ measurements (16-bit big endian, signed).  Scales from the datasheet:
   detection voltage (200 uV across Rsense by default); the B2500 counts its
   SOC only while one of them is set
 
+Balancing (:meth:`Sh367309.balancing`): with SCONF1 BAL set, the cells whose bits
+are set in BALANCEH/BALANCEL (cells 16-9 / 8-1), for at most a minute after a bit was
+last set; with BAL clear, the chip picks the cells above BALV itself.  Neither
+while a temperature protection is in force.  Odd and even cells take turns.
+
 Protections (:meth:`Sh367309.cycle`; registers and formulas from the public
 datasheet, preliminary V0.9A): cell over- and under-voltage, charge and discharge
 over- and under-temperature, two discharge over-currents, short circuit and
@@ -64,6 +69,9 @@ OCD1_MV = OCC_MV = (20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 160
 OCD2_MV = (30, 40, 50, 60, 70, 80, 90, 100, 120, 140, 160, 180, 200, 300, 400, 500)
 SC_MV = (50, 80, 110, 140, 170, 200, 230, 260, 290, 320, 350, 400, 500, 600, 800, 1000)
 TEMP_T = 2.0
+#: internal balancing resistance (typical, 120-400) and each cell's share of the
+#: time: odd cells 400 ms, even cells 400 ms, with a 100 ms measurement before each
+BALANCE_OHM, BALANCE_DUTY, BALANCE_S = 260.0, 0.4, 60.0
 
 #: protection -> (status register, its bit, flag register, its bit)
 PROTECTIONS = {
@@ -109,6 +117,8 @@ class Sh367309(I2cDevice):
         self.trips: Set[str] = set()
         self._timers: Dict[str, float] = {}
         self._ocrc = False
+        self._auto_balance = 0
+        self._balance_t = 0.0
         self._update_fets()                          # CONF resets with both FETs on
 
     # -- measurements
@@ -139,13 +149,18 @@ class Sh367309(I2cDevice):
     # -- protection
     def cycle(self, dt: float = CYCLE_S) -> None:
         """One measurement cycle of the chip itself: check the measured values in
-        the registers against the protection thresholds."""
-        if not self.protection:
-            return
+        the registers against the balancing voltage and the protection thresholds."""
         r = self.regs
         get = lambda reg: struct.unpack_from(">h", r, reg)[0]
         n = r[0] & 0x0F
         cells = [get(CELL1 + 2 * k) * 5 / 32 for k in range(n if n >= 5 else 16)]
+        self._auto_balance = sum(1 << k for k, mv in enumerate(cells) if mv > r[8] * 20)
+        if r[BALANCEH] | r[BALANCEL]:
+            self._balance_t += dt
+            if self._balance_t > BALANCE_S:
+                r[BALANCEH] = r[BALANCEL] = 0
+        if not self.protection:
+            return
         hi, lo = max(cells), min(cells)
         # temperatures as 512 * Rt / (Rt + Rref), falling with the temperature
         t = [get(TEMP1 + 2 * k) / 64 for k in range(3)]
@@ -165,6 +180,13 @@ class Sh367309(I2cDevice):
         self._check("SC", dt, discharge > SC_MV[r[0x0E] >> 4], 0.0, auto, t_auto)
         self._check("OCC", dt, -discharge > OCC_MV[r[0x0F] >> 4], OCC_T[r[0x0F] & 15], auto, t_auto)
         self._update_fets()
+
+    def balancing(self) -> int:
+        """The cells being discharged, bit n = cell n + 1."""
+        if self.trips & {"OTC", "UTC", "OTD", "UTD"}:
+            return 0
+        r = self.regs
+        return r[BALANCEH] << 8 | r[BALANCEL] if r[0] & 0x10 else self._auto_balance
 
     def _check(self, name: str, dt: float, trip: bool, t_trip: float, release: bool, t_release: float) -> None:
         active = name in self.trips
@@ -247,6 +269,8 @@ class Sh367309(I2cDevice):
             self._update_fets()
         elif reg in (BALANCEH, BALANCEL):
             self.regs[reg] = value
+            if value:
+                self._balance_t = 0.0
         elif reg in (BFLAG1, BFLAG2, RSTSTAT):
             self.regs[reg] &= value                  # write-0-to-clear
         else:
@@ -269,6 +293,7 @@ class Sh367309(I2cDevice):
         self._timers.clear()
         self._ocrc = False
         self.regs[CONF] = 0x70
+        self.regs[BALANCEH] = self.regs[BALANCEL] = 0
         self.regs[BFLAG1] = 0
         self.regs[BFLAG2] = 0x80
         self._update_fets()
