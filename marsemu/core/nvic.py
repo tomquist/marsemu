@@ -133,7 +133,8 @@ class Nvic(Peripheral):
         self.st_held = count
         if self.st_ctrl & 1 and (self.st_load or count):
             self.st_top = count or self.st_load
-            self.st_event = self.m.clock.after((count or self.st_load + 1) * self._st_div(), self._st_fire, "systick")
+            self.st_event = self.m.clock.at(self.m.now() + (count or self.st_load + 1) * self._st_div(), self._st_fire,
+                                            "systick")
 
     def _st_fire(self) -> None:
         ev = self.st_event
@@ -149,7 +150,7 @@ class Nvic(Peripheral):
     def _st_val(self) -> int:
         if self.st_event is None:
             return self.st_held if not self.st_ctrl & 1 else 0
-        left = -((self.m.clock.cycles - self.st_event.when) // self._st_div())      # ticks until 0
+        left = -((self.m.now() - self.st_event.when) // self._st_div())      # ticks until 0
         return left if 0 < left <= self.st_top else 0       # one more: at 0, before the reload
 
     # -------------------------------------------------------------- registers

@@ -613,6 +613,26 @@ def test_bytes_written_before_a_dma_block_go_first():
     assert b"".join(x for _, x in out) == b"ABcd"
 
 
+@pytest.mark.parametrize("chip, fifo", [(n32, False), (g4, True)])
+def test_a_byte_written_between_two_dma_blocks_goes_between_them(chip, fifo):
+    m = chip()
+    u, out = _sent(m)
+    if fifo:
+        u.write32(u.O_CR1, 1 << 29 | 9)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"abcdef")
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, bc + 2)                                    # the DMA is done, the line is not
+    u.write32(u.O_TDR, 0x58)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 4, u.addr_dat, RAM + 2)
+    pass_time(m, 4 * bc)
+    assert u.read32(u.O_STS) & u.TXE
+    u.write32(u.O_TDR, 0x59)
+    pass_time(m, 6 * bc)
+    assert b"".join(x for _, x in out) == b"abXcdefY" and out[-1][0] - t0 == 8 * bc
+    assert u.read32(u.O_STS) & 0xC0 == 0xC0
+
+
 def test_a_reset_ends_every_dma_block_that_waits():
     def queue():
         m = n32()

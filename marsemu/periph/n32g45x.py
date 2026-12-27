@@ -834,7 +834,7 @@ class Usart(Base):
         self._tx_hold: deque = deque()
         self._tx_first = 0          # how many of them go before the DMA block
         self._tx_dma = None
-        self._tx_prev: list = []    # the blocks before it that have not left yet
+        self._tx_prev: list = []    # the blocks before it that have not left yet; the last item: held bytes behind each
         #: the channel that sends, and whether the byte on the line is lost (the transmitter went off)
         self.dma_tx = None
         self._cut = False
@@ -991,6 +991,8 @@ class Usart(Base):
             return
         self._tx_hold.clear()
         self._tx_first = 0
+        for rec in self._tx_prev:
+            rec[4] = 0
         self._cut = bool(txen)
         if txen or lost:
             self.m.violation("uart", self.name + " cut", f"{self.name} is switched off while it still sends")
@@ -1166,20 +1168,27 @@ class Usart(Base):
             return None
         clock, bc, start = self.m.clock, self.byte_cycles(), self.m.now()
         if self._tx_dma is not None:                # what is left of the block before goes first
-            self._tx_prev.append(self._tx_dma)
-            start = max(start, self._tx_dma[0].when)
+            prev = self._tx_dma                     # and the bytes the CPU wrote since
+            prev[4] = len(self._tx_hold) - self._tx_first - sum(r[4] for r in self._tx_prev)
+            self._tx_prev.append(prev)
+            start = max(start, prev[0].when + bc * prev[4])
+        elif self._tx_ev is not None:               # behind the bytes the CPU wrote
+            self._tx_first = len(self._tx_hold)
+            start = self._tx_ev.when + bc * self._tx_first
         self._clear_tc()
         if self._tx_off():
             data = b""
-        if self._tx_ev is not None:                 # behind the bytes the CPU wrote
-            self._tx_first = self._tx_first if self._tx_prev else len(self._tx_hold)
-            start = max(start, self._tx_ev.when + bc * self._tx_first)
 
         def done():
             block = self._garble_last(rec[2])
             if self._tx_dma is not rec:             # another block follows without a gap
                 self._tx_prev.remove(rec)
                 self._tx(block)
+                if rec[4]:                          # but these bytes go before it
+                    self._tx_first = rec[4] - 1
+                    self._tx_frame(self._tx_hold.popleft(), clock.cycles)
+                    self._set(self.TXE)
+                    self.update_irq()
                 return
             self._tx_dma = None
             # a circular channel goes on without a gap: no TC between its passes
@@ -1190,14 +1199,14 @@ class Usart(Base):
                 self._tx_frame(self._tx_hold.popleft(), clock.cycles)
             self.update_irq()
         end = start + bc * len(data)
-        self._tx_dma = rec = [clock.at(end, done, self.name + "-txc"), done, data, start]
+        self._tx_dma = rec = [clock.at(end, done, self.name + "-txc"), done, data, start, 0]
         return end - clock.cycles
 
     def dma_stopped(self) -> None:
         """The channel was disabled: the byte on the line still leaves, the rest does not."""
         if self._tx_dma is None:
             return
-        ev, done, data, start = self._tx_dma
+        ev, done, data, start, _ = self._tx_dma
         now, bc = self.m.now(), self.byte_cycles()
         n = min(len(data), max(0, -((start - now) // bc)))
         if n < len(data):
@@ -3442,7 +3451,7 @@ class I2c(Base):
                 or any(last[3].get(a, 0) - ram[a] != 1 for a in words):
             return
         period = 2 * step + 3 * m.clock.hz // self.pclk()
-        turns = -(-(self._ev.when - m.clock.cycles) // period)      # the wait counts from the slice's start
+        turns = -(-(self._ev.when - now) // period)
         if turns > 2:
             left = min([regs[i] for i in counters] + [ram[a] for a in words], default=1 << 32)
             m.skip_loop(period, min(turns, left - 2), counters, words)

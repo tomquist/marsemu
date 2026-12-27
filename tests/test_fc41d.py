@@ -65,6 +65,21 @@ def test_mqtt_flow_and_inline_publish():
     assert b'+QMTRECV: 0,0,"x/App/1/ctrl",4,"cd=1"' in u.rx and commands == [("x/App/1/ctrl", b"cd=1")]
 
 
+def test_after_a_reset_only_bytes_on_the_line_are_waited_for():
+    m = Machine()
+    n32g45x.build(m)
+    f, u = Fc41d(m, Network(), Fc41dConfig()), FakeUart()
+    f.attach(u)
+    f.send(b"x" * 2000, 0)                                  # 174 ms at 115200 baud
+    f._mqtt_recv_next_ms = 8000.0                           # messages waited, too
+    f.reset_state()
+    f.send_after_reply(b"URC", 0)
+    m.advance(0.170)
+    assert b"URC" not in u.rx
+    m.advance(0.02)
+    assert b"URC" in u.rx and f._mqtt_recv_next_ms == 0
+
+
 def test_output_that_a_reset_discards_holds_nothing_up():
     m = Machine()
     n32g45x.build(m)

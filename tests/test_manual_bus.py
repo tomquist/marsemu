@@ -172,6 +172,36 @@ def test_a_polling_loop_that_reads_the_status_twice_is_recognised():
     assert m.reg("r4") == 2
 
 
+def test_a_wait_that_starts_late_in_the_cpus_slice_ends_with_the_bus():
+    # nops ; r0 = I2C1 ; r2 = EN | START ; [r0] = r2 ; loop: r5 -= 1 ; r1 = STS1 ; beq loop on STARTBF ; r6 += 1 ; b .
+    prog = struct.pack("<11H", 0xF245, 0x4000, 0xF2C4, 0x0000, 0x6002, 0x3D01, 0x6941, 0x07C9, 0xD0FB, 0x3601, 0xE7FE)
+    left = []
+    for nops in (0, 3000):
+        m = Machine(flash_size=0x20000, sram_size=144 * 1024)
+        n32g45x.build(m)
+        m.load_flash(struct.pack("<16I", 0x20010000, 0x08000101, *[0x08000101] * 14).ljust(0x100, b"\xff")
+                     + b"\x00\xbf" * nops + prog)
+        m.reset()
+        m.set_reg("r2", EN | START)
+        i2c = m.bus.get("I2C1")
+        for reg, v in ((CTRL2, 36), (CLKCTRL, 0x500), (CTRL1, EN)):
+            i2c.write32(reg, v)
+        ends = []
+        read32 = i2c.read32
+
+        def read(off):
+            when = i2c._ev and i2c._ev.when
+            v = read32(off)
+            ends.append((m.now(), when, v & 1))
+            return v
+        i2c.read32 = read
+        m.run(cycles=20_000)
+        due = next(w for _, w, _ in ends if w)
+        assert m.reg("r6") == 1 and next(t for t, _, v in ends if v) - due < 30
+        left.append(-m.reg("r5") & 0xFFFFFFFF)
+    assert abs(left[0] - left[1]) <= 2                      # the time-out lost the same
+
+
 def test_a_polling_loop_in_a_handler_is_recognised():
     m = time_out_of_100(SPIN)
     m.load_flash(struct.pack("<16I", 0x20010000, 0x08000201, *[0x08000101] * 14).ljust(0x100, b"\xff")

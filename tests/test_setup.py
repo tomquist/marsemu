@@ -81,6 +81,18 @@ def test_a_mode_chosen_during_the_restart_of_the_detection_counts():
         assert sent.count("cd=18,md=1") == starts and sent.count("cd=18,md=0") == 1
 
 
+def test_a_mode_chosen_before_the_failure_is_noticed_counts():
+    def user(cmd, send):
+        if cmd == "cd=1" and not user.done:
+            user.n += 1
+            if user.n == 2:                                 # the first status of the watch, c1=11
+                user.done = True
+                send("cd=18,md=0,x=1", 3.0)
+    user.n, user.done = 0, False
+    sent, _ = _b2500(lambda s: "cs=0,md=1,c1=11", user)
+    assert "cd=18,md=0,x=1" in sent and "cd=18,md=0" not in sent and sent.count("cd=18,md=1") == 1
+
+
 def test_a_b2500_without_a_detection_state_is_left_alone():
     sent, _ = _b2500(lambda s: "cs=0,md=1")
     assert "cd=18,md=0" not in sent and sent.count("cd=1") <= 16

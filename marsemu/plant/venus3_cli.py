@@ -386,17 +386,19 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     status.clear()
                     status.update(f)
             e.on("mqtt_publish", published)
-            chosen: List[bytes] = []                        # mode commands from anyone
+            chosen: List[bytes] = []                        # mode commands of others, once the setup is through
             e.on("mqtt_message", lambda _t, p: bytes(p).startswith(b"cd=18,") and chosen.append(bytes(p)))
 
             def restart() -> None:
                 if not chosen:                              # else a later choice counts
                     e.mqtt_inject(t, "cd=18,md=1")
+                    chosen.clear()
 
             def send(left: int) -> None:
                 if status and all(status.get(k, v) == v for k, v in (("md", "1"), ("cs", "0"), ("ct_t", "3"))):
                     # leave it alone meanwhile: after a status it polls the meter late
                     status.clear()
+                    chosen.clear()
                     device.sim.after(40.0, lambda: watch(8, 2))
                     return
                 if not left:
@@ -412,7 +414,7 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                 """Follow the phase detection (c1, HMJ-2 116): 11 = failed, e.g. when the meter was away
                 during it.  The firmware stays there, outputs off, until the mode is selected anew."""
                 state = status.get("c1")
-                if state == "4" or not left or status.get("md", "1") != "1":    # or someone chose another mode
+                if state == "4" or not left or chosen or status.get("md", "1") != "1":      # or someone chose a mode
                     return
                 if state == "11":
                     if not again:

@@ -593,6 +593,18 @@ def test_systick_keeps_its_count():
     assert m.nvic.pending[15]                               # the period is LOAD + 1
 
 
+def test_a_delay_that_reads_systick_right_after_its_start():
+    # r0 = 0xE000E010 ; r1 = 0xFFFFFF ; LOAD = r1 ; VAL = 0 ; CTRL = 5 ; r3 = 100000 ; r5 = VAL ;
+    # loop: r6 = VAL ; r7 = r5 - r6 ; cmp r7, r3 ; bcc loop ; r4 = 1 ; b .
+    prog = (0xF24E, 0x0010, 0xF2CE, 0x0000, 0xF04F, 0x31FF, 0x0A09, 0x6041, 0x2200, 0x6082, 0x2305, 0x6003, 0xF248,
+            0x63A0, 0xF2C0, 0x0301, 0x2400, 0x6885, 0x6886, 0x1BAF, 0x429F, 0xD3FB, 0x2401, 0xE7FE)
+    m = chip(False, code=struct.pack(f"<{len(prog)}H", *prog))
+    while m.reg("r4") != 1 or m.reg("r3") != 100000:
+        m.run(cycles=500)
+        assert m.clock.cycles < 110_000
+    assert m.clock.cycles >= 100_000
+
+
 def test_the_bus_fault_address_can_be_written():
     m = chip(False)
     m.bus.write(0xE000ED38, 0x20000100)

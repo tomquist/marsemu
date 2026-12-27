@@ -184,6 +184,7 @@ class Fc41d(UartDevice):
         self.m = machine
         self.cfg = config or Fc41dConfig()
         self._extra_ms = 0.0
+        self._sent_end_ms = 0.0     # when the bytes handed to the UART have left
         self._latency = random.Random(self.cfg.latency_seed)
         self.net = network or Network()
         self.net.attach(self)
@@ -214,7 +215,8 @@ class Fc41d(UartDevice):
 
     def reset_state(self) -> None:
         self.epoch = getattr(self, "epoch", 0) + 1
-        self._out_end_ms = 0.0      # when the output so far has left; what was queued is discarded
+        self._out_end_ms = self._sent_end_ms    # when the output so far has left; what was queued is discarded
+        self._mqtt_recv_next_ms = 0.0
         self.wifi_up = False
         self.got_ip = False
         self.ble_init = 0
@@ -297,6 +299,7 @@ class Fc41d(UartDevice):
 
         def go():
             if epoch == self.epoch:  # a module reset discards queued output
+                self._sent_end_ms = max(self._sent_end_ms, self.m.clock.seconds * 1000.0) + length
                 self._out_end_ms = max(self._out_end_ms, self.m.clock.seconds * 1000.0 + length)
                 self.uart.inject(data)
         if d <= 0:
@@ -1110,7 +1113,7 @@ class Fc41d(UartDevice):
         least ``mqtt_recv_gap_ms`` after the previous one."""
         delivered = False
         now_ms = self.m.clock.seconds * 1000.0
-        at_ms = max(now_ms, getattr(self, "_mqtt_recv_next_ms", 0.0))
+        at_ms = max(now_ms, self._mqtt_recv_next_ms)
         for s in self.mqtt.values():
             if idx is not None and s.idx != idx:
                 continue

@@ -660,7 +660,7 @@ class Fc41dFirmware(Fc41d):
     def mqtt_deliver(self, topic: str, payload: bytes, idx: Optional[int] = None) -> bool:
         delivered = False
         now = self.m.clock.seconds * 1000.0
-        at = max(now, getattr(self, "_mqtt_recv_next_ms", 0.0))
+        at = max(now, self._mqtt_recv_next_ms)
         for s in self.mqtt.values():
             server = self.brokers.get(s.idx)
             if idx is not None and s.idx != idx or not s.connected or server is None:

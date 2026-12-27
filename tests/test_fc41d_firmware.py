@@ -54,7 +54,8 @@ class Mcu:
         self.events = []
         self.f = Fc41dFirmware(self.m, net or Network(), Fc41dConfig(**cfg), image, state_dir)
         self.f.attach(self)
-        for name in ("mqtt_publish", "mqtt_subscribe", "ble_notify", "ble_state", "ble_adv", "http", "tcp_send", "wifi"):
+        for name in ("mqtt_publish", "mqtt_subscribe", "mqtt_message", "ble_notify", "ble_state", "ble_adv", "http",
+                     "tcp_send", "wifi"):
             self.f.on(name, lambda *a, name=name: self.events.append((name,) + a))
         self.f.power_on()
 
@@ -115,6 +116,7 @@ def test_joins_and_talks_mqtt_over_tls(package):
     assert ("mqtt_subscribe", "dev/ctrl") in t.events
     t.rx.clear()
     t.f.mqtt_deliver("dev/ctrl", b"cd=1")
+    assert ("mqtt_message", "dev/ctrl", b"cd=1") in t.events
     t.wait(b"cd=1")
     t.f.on_tx(b'AT+QMTPUB=0,0,0,0,"dev/state",5,"hello"\r\n')
     t.wait(lambda: ("mqtt_publish", "dev/state", b"hello") in t.events)
