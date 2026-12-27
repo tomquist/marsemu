@@ -522,6 +522,7 @@ class Usart(Base):
     O_STS, O_RDR, O_TDR, O_BRR, O_CR1, O_CR3 = 0x00, 0x04, 0x04, 0x08, 0x0C, 0x14
     CR1_UE, CR1_RE = 1 << 13, 1 << 2
     STS_RESET = 0xC0
+    DMA_REG = 0x04          # the data register: the one DMA transfers are modelled for
     TXE, TC, RXNE, IDLE, ORE = 0x80, 0x40, 0x20, 0x10, 0x08
     CR3_DMAR = 0x40
 
@@ -980,11 +981,11 @@ class DmaChannel:
 
     @property
     def paddr(self) -> int:
-        return self.dma.regs.get(self.off + 8, 0)
+        return self.dma.regs.get(self.off + 8, 0) & -min(self.psize(), 4)       # the low bits are ignored
 
     @property
     def maddr(self) -> int:
-        return self.dma.regs.get(self.off + 12, 0)
+        return self.dma.regs.get(self.off + 12, 0) & -min(self.msize(), 4)
 
     def msize(self) -> int:
         return 1 << ((self.cfg() >> 10) & 3)
@@ -1079,7 +1080,7 @@ class DmaChannel:
             if self.half_transfer and n > half > n - k:
                 k = n - half                     # stop at the half-transfer point
             chunk = values if k == len(values) else values[i:i + k]
-            addr = regs.get(self.off + 12, 0) + self.pos * size
+            addr = self.maddr + self.pos * size
             data = struct.pack(_PACK[size] % len(chunk), *[v & mask for v in chunk])
             if not self._write(addr, data):
                 return
@@ -1125,8 +1126,8 @@ class DmaChannel:
     def _served(self, owner) -> bool:
         """Whether the requests of the peripheral at PADDR reach this channel (N32G45x)."""
         cfg, m, me = self.cfg(), self.dma.m, f"{self.dma.name} channel {self.idx}"
-        if not hasattr(owner, "dma_from_memory" if cfg & 0x10 else "dma_to_memory"):
-            off = self.paddr - owner.base
+        off = self.paddr - owner.base
+        if off != getattr(owner, "DMA_REG", None):
             m.bus.note(owner, off, "DMA", 0)
             if m.strict:
                 m.violation("unmodelled", f"{self.dma.name}.{self.idx}", f"{me} is set up for {owner.name} "
@@ -1305,7 +1306,9 @@ class Dma(Base):
     def reset(self):
         super().reset()
         for ch in self.ch[1:]:
-            ch.stop()
+            if not ch.ended:            # else all its items are out already
+                ch.stop()
+            ch.ended = False
 
     def ch_level(self, i: int) -> bool:
         f = (self.regs.get(0x00, 0) >> (4 * (i - 1))) & 0xF
@@ -1737,6 +1740,7 @@ class Adc(Base):
     BATCH_US = 100, 1000
 
     pure_reads = (0x58,)
+    DMA_REG = 0x4C
 
     def __init__(self, machine, name, base):
         self.values: Dict[int, int] = {}
@@ -1772,7 +1776,7 @@ class Adc(Base):
         for ev in (*self._conv, self._cal):
             if ev is not None:
                 ev.cancel()
-        self._conv, self._cal, self._ready = [None, None], None, 0
+        self._conv, self._cal, self._ready, self._due = [None, None], None, 0, 0
 
     def level(self):
         sts, c1, c3 = (self.regs.get(o, 0) for o in (0x00, 0x04, 0x58))
@@ -1798,8 +1802,9 @@ class Adc(Base):
         return self.values.get(ch, inside.get(ch, self.default))
 
     def sequence(self) -> List[int]:
-        """The channels of the regular group; without scan mode only the first (assumed: the
-        manual says only that the sequence is not scanned)."""
+        """The channels of the regular group; without scan mode only the first (the manual
+        says only that the sequence is not scanned; VNSA-0 BMS 110 and 115 leave a length of 4, set
+        the first channel and read one result)."""
         n = ((self.regs.get(0x2C, 0) >> 20) & 0xF) + 1 if self.regs.get(0x04, 0) & 0x100 else 1
         seq = []
         for i in range(n):
@@ -2041,6 +2046,7 @@ class Adc(Base):
             if injected:                                            # the regular group waits meanwhile
                 other.cancel()
                 self._conv[0] = m.clock.at(other.when + cycles, other.fn, other.name)
+                self._due += cycles if self._due else 0
             else:
                 start = max(start, other.when)
         vals = [self.sample(ch) for ch in chans]
@@ -2272,6 +2278,8 @@ class I2cEeprom(I2cDevice):
 
 
 class I2c(Base):
+    DMA_REG = 0x10
+
     def __init__(self, machine, name, base):
         self.devices: Dict[int, I2cDevice] = {}
         self.cur: Optional[I2cDevice] = None
@@ -2433,6 +2441,7 @@ class Spi(Base):
     APB2_SPIS = ("SPI1",)
 
     pure_reads = (0x08,)
+    DMA_REG = 0x0C
 
     def __init__(self, machine, name, base):
         self.device: Optional[SpiDevice] = None

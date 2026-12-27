@@ -92,6 +92,60 @@ def test_a_fast_continuous_sequence_fills_a_buffer_at_its_rate():
     assert 4000 - d.regs[0x0C] in range(1200, 1931)
 
 
+def test_a_batch_leaves_a_circular_buffer_where_single_conversions_would():
+    m = n32()
+    adc = adc_on(m, ctrl2=ADC_DMA)
+    m.bus.get("RCC").regs[0x2C] = 0x3807
+    d = dma_setup(m, 1, P2M | 0x20, 9, adc.base + 0x4C, RAM)
+    adc.write32(0x08, ADC_SW | ADC_DMA | 2)
+    cycles = 14 * 16
+    pass_time(m, cycles)
+    assert d.regs[0x0C] == 8
+    n = -(-m.clock.us_to_cycles(1000) // cycles)
+    pass_time(m, n * cycles)
+    assert (1 + n) % 9 and d.regs[0x0C] == 9 - (1 + n) % 9
+
+
+def test_clearing_endc_keeps_a_continuous_conversion_at_its_pace():
+    m = n32()
+    adc = adc_on(m)
+    adc.write32(0x08, ADC_SW | 2)
+    for _ in range(3):
+        us(m, 5)
+        assert adc.read32(0) & 2
+        adc.write32(0, ~2)
+
+
+def test_without_scan_mode_only_the_first_injected_channel_converts():
+    m = strict()
+    adc = adc_on(m)
+    adc.values.update({5: 5, 6: 6})
+    adc.write32(0x04, 0)
+    adc.write32(0x38, 1 << 20 | 5 << 10 | 6 << 15)
+    adc.write32(0x08, ADC_ON | 1 << 15 | 7 << 12 | 1 << 21)
+    us(m, 100)
+    assert adc.read32(0x3C) == 5 and not adc.regs.get(0x40) and found(m) == [("adc", True)]
+
+
+def test_a_conversion_after_a_stopped_continuous_one_takes_its_full_time():
+    m = n32()
+    m.bus.get("RCC").regs[0x2C] = 0x3807
+    adc = adc_on(m)
+    adc.write32(0x10, 0x3FFFFFFF)                           # 28 us
+    adc.write32(0x08, ADC_SW | 2)
+    us(m, 40)
+    adc.write32(0x08, 0)
+    adc.write32(0x08, ADC_ON)
+    us(m, 30)
+    adc.write32(0x08, ADC_SW)
+    us(m, 5)
+    adc.read32(0x4C)
+    us(m, 22)
+    assert not adc.read32(0) & 2
+    us(m, 2)
+    assert adc.read32(0) & 2
+
+
 def test_only_a_start_converts():
     m = n32()
     adc = m.bus.get("ADC1")
@@ -171,8 +225,9 @@ def test_channels_inside_the_chip():
         adc.regs[0x08] |= 1 << 23
         assert abs(adc.sample(18) * 3.3 / 4095 - 1.2) < 0.01
     assert abs(30 + (1.32 - a1.sample(16) * 3.3 / 4095) / 0.0041 - 25) < 1
+    assert a1.sample(17) == 0 and len(m.violations()) == 2              # VBATMEN is off
     a1.regs[0x58] |= 1 << 11
-    assert a1.sample(17) == 2048 and len(m.violations()) == 1
+    assert a1.sample(17) == 2048 and len(m.violations()) == 2
 
 
 def test_resolution_alignment_and_offset():
@@ -252,6 +307,20 @@ def test_a_channel_answers_only_the_requests_mapped_to_it(adc, dma, ch, remap, o
     a.write32(0x08, ADC_SW | ADC_DMA)
     us(m, 100)
     assert (d.ch[ch].ndtx == 3) is ok and found(m) == ([] if ok else [("dma", False)])
+
+
+def test_a_request_is_selected_only_with_the_remap_on_which_clears_the_selections():
+    m = strict()
+    d = m.bus.get("DMA1")
+    d.write32(0x18, 39)
+    assert not d.read32(0x18) and found(m) == [("dma", False)]
+    d.write32(0xA8, 1)
+    d.write32(0x18, 39)
+    d.write32(0xA8, 1)
+    assert d.read32(0x18) == 39
+    d.write32(0xA8, 0)
+    d.write32(0xA8, 1)
+    assert not d.read32(0x18)
 
 
 def test_the_end_of_a_transfer_disables_the_channel_on_the_n32_only():
@@ -343,6 +412,46 @@ def test_dma_for_a_block_without_a_model_of_it_and_a_moving_register_are_listed(
     assert [(e["peripheral"], e["access"]) for e in m.bus.unmodelled()] == [("TIM2", "DMA")]
     dma_setup(m, 1, P2M | 0x40, 4, 0x4002084C, RAM)
     assert found(m) == [("unmodelled", True), ("dma", False)]
+
+
+def test_only_the_data_register_gives_data():
+    m = strict()
+    m.running = True
+    adc = adc_on(m, ctrl2=ADC_DMA)
+    d = dma_setup(m, 1, P2M, 4, adc.base + 0x50, RAM)       # DIFSEL, next to DAT
+    adc.write32(0x08, ADC_SW | ADC_DMA)
+    us(m, 100)
+    assert d.regs[0x0C] == 4 and found(m) == [("unmodelled", True)]
+
+
+@pytest.mark.parametrize("make", [n32, g4])
+def test_the_low_bits_of_an_address_are_ignored(make):
+    m = make()
+    m.write(RAM, bytes(range(8)))
+    dma_setup(m, 1, 0x4001 | 0x5C0, 2, RAM + 5, RAM + 0x101)    # memory to memory, 16 bits
+    pass_time(m, 100)
+    assert m.read(RAM + 0x100, 6) == bytes((4, 5, 6, 7, 0, 0))
+    ch = m.bus.get("DMA1").ch[2]
+    dma_setup(m, 2, 0x580, 4, 0x40013804, RAM + 0x201)
+    ch.dma.regs[ch.off] |= 1
+    ch.total = 4
+    ch.push(0x1234)
+    ch.push_many([0x5678, 0x9ABC])
+    assert m.read(RAM + 0x200, 6) == bytes((0x34, 0x12, 0x78, 0x56, 0xBC, 0x9A))
+
+
+def test_a_reset_of_the_dma_leaves_what_it_has_handed_over():
+    m = strict()
+    u, out = uart(m, ctrl3=0x80)
+    m.write(RAM, b"abcdef")
+    d = dma_setup(m, 4, M2P, 6, u.addr_dat, RAM)
+    pass_time(m, 9 * u.byte_cycles() // 2)
+    assert d.read32(0) & 0x2000
+    d.reset()
+    d.regs[0x4C] = u.addr_dat
+    d.write32(0x44, M2P)
+    pass_time(m, 3 * u.byte_cycles())
+    assert out == [b"abcdef"] and m.violations() == []
 
 
 def test_a_clear_of_only_the_global_flag_is_a_note():
@@ -453,6 +562,30 @@ def test_receive_dma_takes_a_waiting_byte_and_leaves_what_comes_after_its_end():
     assert m.read(RAM, 2) == b"xa" and u.regs[4] == ord("b") and u.regs[0] & 0x28 == 0x28
     assert u.level() == {"USART1": True}
     assert m.nvic.pending[16 + 37]
+
+
+def test_receive_dma_enabled_in_the_usart_last_takes_a_waiting_byte():
+    m = strict()
+    u, _ = uart(m)
+    d = dma_setup(m, 5, 0x81, 2, u.addr_dat, RAM)
+    u.inject(b"x")
+    pass_time(m, 2 * u.byte_cycles())
+    assert u.regs[0] & u.RXNE and d.ch[5].ndtx == 2
+    u.write32(u.O_CR3, 0x40)
+    assert m.read(RAM, 1) == b"x" and d.ch[5].ndtx == 1 and not u.regs[0] & u.RXNE
+
+
+def test_a_dma_block_goes_on_the_line_behind_the_one_before():
+    m = strict()
+    u, out = uart(m, ctrl3=0x80)
+    bc = u.byte_cycles()
+    dma_setup(m, 4, M2P, 10, u.addr_dat, RAM)
+    pass_time(m, 8 * bc)                                    # complete, two frames to go
+    dma_setup(m, 4, M2P, 3, u.addr_dat, RAM)
+    pass_time(m, 5 * bc - 1)
+    assert [len(x) for x in out] == [10]
+    pass_time(m, 1)
+    assert [len(x) for x in out] == [10, 3]
 
 
 def test_the_frame_format_counts():

@@ -77,8 +77,8 @@ How exact the DMA, the ADC and the serial blocks are:
   data register is only reported), memory-to-memory transfers take an assumed
   4 cycles per item. A channel answers the requests of its line in the manual's
   table, or what CHSELx selects; others are only logged outside strict mode.
-  Transfers paced by a timer, the DAC, SDIO or QSPI do not happen: they are logged in
-  `unmodelled()`.
+  Transfers paced by a timer, the DAC, SDIO or QSPI, and those with another register than the
+  data register of an ADC or a serial block, do not happen: they are logged in `unmodelled()`.
 * **SPI**: 8-bit frames as a master. A receive DMA channel gets what the
   transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
   gives; transmit DMA waits for its request bit. BUSY (N32G45x) is set while the DMA
@@ -97,7 +97,8 @@ How exact the DMA, the ADC and the serial blocks are:
   previous byte unread waits (as with flow control) instead of being lost, and so do
   bytes that arrive while the receiver is off. `uart.rx_overruns` counts the
   bytes that found the previous one unread, where a real unit would have lost data.
-  `uart.strict_rx = True` loses them and sets ORE; on the N32G45x that and IDLE are cleared by a read of the status, then of the data;
+  `uart.strict_rx = True` loses them and sets ORE; on the N32G45x that and IDLE are cleared by a read of
+  the status, then of the data;
   bytes for a switched-off receiver still wait. With the FIFO mode of the newer
   STM32 USARTs on, bytes always wait and aren't counted, as the 8-byte FIFO is
   not modelled.
@@ -115,8 +116,9 @@ How exact the DMA, the ADC and the serial blocks are:
   vendor's `n32g45x_adc.h`, that a compare trigger comes at the match is from
   memory. EXTI and remapped triggers (logged), the other TRGO modes, and
   discontinuous, automatic injected and dual mode (in `unmodelled()`) are not
-  modelled. Assumed, as the manual does not say: a start during a conversion is lost, and
-  without scan mode the first channel of the sequence converts. The STM32 ADCs raise no interrupts and have no watchdog; the G4's
+  modelled. As the manual does not say: a start during a conversion is lost (assumed), and
+  without scan mode the first channel of the sequence converts (shipped firmware relies on it).
+  The STM32 ADCs raise no interrupts and have no watchdog; the G4's
   are triggered by a timer's TRGO or the HRTIM.
 
 Anything not modelled is a plain register file. Busy-wait loops on such
@@ -192,7 +194,8 @@ instructions take, alignment and
 division faults, DMA to a peripheral without a clock, the clocks and set-up of the external memory
 and the QSPI window, pin multiplexing, timer modes, the clock tree, the
 front end's EEPROM, the format of what a UART receives (parity, framing and noise errors), a UART's
-transmit requests switched off during a block, and everything the plant models simplify. On
+transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
+everything the plant models simplify. On
 a whole device with several MCUs only the control board is strict.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)
