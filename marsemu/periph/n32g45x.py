@@ -728,12 +728,18 @@ class Timer(Base):
 
     A running timer keeps the cycle its counter was 0 at (``t0``).  Flags are
     raised when somebody looks; a clock event is only scheduled for an update
-    that an interrupt or DMA request listens to.  It counts up in every mode:
-    the direction, centre-aligned counting and the slave modes are ignored.
+    or compare match that an interrupt or DMA request listens to.  It counts up
+    in every mode: the direction, centre-aligned counting and the slave modes
+    are ignored.
 
-    Shadow registers (from memory of the STM32 manuals): the prescaler, and the
-    auto-reload value with CTRL1.ARPE set, take effect at the next update; while
-    the timer is stopped they do at once, which spares init code its UG."""
+    From memory of the STM32 manuals: a channel in output mode raises its flag
+    when the counter reaches the compare value, whether the channel is enabled
+    or not.  The prescaler, and reload and compare values with their preload bit
+    set, take effect at the next update; while the timer is stopped they do at
+    once, which spares init code its UG."""
+
+    #: compare channels, where not 4
+    CHANNELS = {"TIM6": 0, "TIM7": 0, "TIM14": 1, "TIM15": 2, "TIM16": 1, "TIM17": 1}
 
     CEN, UDIS, URS, OPM, ARPE = 1, 2, 4, 8, 0x80
 
@@ -827,47 +833,74 @@ class Timer(Base):
         if elapsed >= period:
             self.overflows += 1
             ctrl = self.regs[0x00]
-            if not ctrl & self.UDIS:
-                self.regs[0x10] = self.regs.get(0x10, 0) | 1 | (0x1E & self._cc_mask())
+            flags = self._matches(self.regs.get(0x24, 0) + 1, self._top()) | (0 if ctrl & self.UDIS else 1)
             self.held.clear()
             if ctrl & self.OPM:
                 self.regs[0x00] = ctrl & ~self.CEN
                 self.regs[0x24] = 0
+                self.regs[0x10] = self.regs.get(0x10, 0) | flags | self._matches(0, 0)
                 return
             self.t0 += period
             elapsed -= period
             period = self.period()
-            self.overflows += elapsed // period
-            self.t0 += elapsed // period * period
-            elapsed %= period
-        self.regs[0x24] = elapsed // self._tick()
+            more = elapsed // period
+            self.overflows += more
+            self.t0 += more * period
+            count = elapsed % period // self._tick()
+            flags |= self._matches(0, self._top() if more else count)
+        else:
+            count = elapsed // self._tick()
+            flags = self._matches(self.regs.get(0x24, 0) + 1, count)
+        self.regs[0x24] = count
+        if flags:
+            self.regs[0x10] = self.regs.get(0x10, 0) | flags
 
     def _catch_up(self) -> None:
         """Before an access: an event that is due but has not run yet comes first."""
         if self.ev and self.ev.when <= self.m.clock.cycles:
             self.ev.cancel()
-            self._update()
+            self._event()
         else:
             self._advance()
 
+    def _event(self) -> None:
+        self.ev = None
+        if self.m.clock.cycles - self.t0 >= self.period():
+            self._update()
+        else:
+            self._advance()
+            self._schedule()
+            self.update_irq()
+
     def _schedule(self) -> None:
-        """(Re)schedule the clock event; the count stays."""
+        """(Re)schedule the clock event for whatever is listened to next; the count stays."""
         when = None
         # only schedule real events when someone listens (IRQ or DMA);
         # otherwise the update flag is derived lazily from elapsed time
-        if self.regs.get(0x00, 0) & self.CEN and self._listened():
-            when = self.t0 + self.period()
+        if self.regs.get(0x00, 0) & self.CEN:
+            wrap = self._top() + 1
+            counts = [wrap] if self._listened() else []
+            on = self.regs.get(0x0C, 0)
+            on = (on | on >> 8) & 0x1E
+            if on:
+                now = self.regs.get(0x24, 0)
+                for flag, ccr in self._compares():
+                    if on & flag and ccr < wrap:
+                        # past it: next period, whose length is only known when nothing is held
+                        counts.append(ccr if ccr > now else wrap if self.held else wrap + ccr)
+            if counts:
+                when = self.t0 + min(counts) * self._tick()
         if self.ev:
             if self.ev.when == when and not self.ev.cancelled:
                 return
             self.ev.cancel()
             self.ev = None
         if when is not None:
-            self.ev = self.m.clock.at(when, self._update, self.name)
+            self.ev = self.m.clock.at(when, self._event, self.name)
 
     def _listened(self) -> bool:
         """Whether an update needs a clock event: an interrupt or DMA request is enabled."""
-        return bool(self.regs.get(0x0C, 0) & 0x1F1F)
+        return bool(self.regs.get(0x0C, 0) & 0x101)
 
     def _update(self) -> None:
         """The counter overflows (at once, if that is not due yet)."""
@@ -877,15 +910,39 @@ class Timer(Base):
         self._schedule()
         self.update_irq()
 
-    def _cc_mask(self) -> int:
-        # capture/compare channels whose interrupts are enabled fire once per period,
-        # except inputs a board model drives (see capture())
-        return self.regs.get(0x0C, 0) & 0x1E & ~self.__dict__.get("external_cc", 0)
+    def _compares(self) -> List[Tuple[int, int]]:
+        """(flag, compare value) of the channels in output mode, without those a
+        board model drives (see capture())."""
+        external = self.__dict__.get("external_cc", 0)
+        out = []
+        for i in range(self.CHANNELS.get(self.name, 4)):
+            flag = 2 << i
+            if not external & flag and not self.regs.get(0x18 + (i >> 1) * 4, 0) >> (i & 1) * 8 & 3:
+                out.append((flag, self._active(0x34 + 4 * i) & self.COUNT_MASK))
+        return out
+
+    def _matches(self, first: int, last: int) -> int:
+        """Flags of the compare values the counter passed from ``first`` to ``last``."""
+        flags = 0
+        if first <= last:
+            for flag, ccr in self._compares():
+                if first <= ccr <= last:
+                    flags |= flag
+        return flags
+
+    def _preloaded(self, off: int) -> bool:
+        """Whether a write to ``off`` waits for the next update."""
+        if off == 0x2C:
+            return bool(self.regs.get(0x00, 0) & self.ARPE)
+        if 0x34 <= off <= 0x40:  # CCxPE
+            i = (off - 0x34) >> 2
+            return bool(self.regs.get(0x18 + (i >> 1) * 4, 0) >> (i & 1) * 8 & 8)
+        return off == 0x28
 
     def capture(self, ch: int) -> None:
         """An edge on input capture channel ``ch`` (1-4): latch the counter into
         CCRch and raise the capture flag.  Marks the channel as driven by a
-        model, so it no longer fires once per period on its own."""
+        model, so it has no compare matches of its own."""
         self.external_cc = self.__dict__.get("external_cc", 0) | (1 << ch)
         self.regs[0x34 + 4 * (ch - 1)] = self.read32(0x24)
         self.regs[0x10] = self.regs.get(0x10, 0) | (1 << ch)
@@ -920,7 +977,7 @@ class Timer(Base):
             if running:
                 self.held.pop(0x2C, None)
                 self._set_count(self.regs[0x24])
-        elif running and (off == 0x28 or off == 0x2C and self.regs[0x00] & self.ARPE):
+        elif running and self._preloaded(off):
             self.held.setdefault(off, old)
             self.regs[off] = v
         else:

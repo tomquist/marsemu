@@ -325,3 +325,95 @@ def test_arming_an_adc_keeps_the_timers_count():
     assert t.read32(CNT) == 1000
     _wait(m, 19_000)
     assert done == [10_000, 20_000]
+
+
+def _irqs_of(m, t):
+    """Record (cycle, flags that interrupt) at each interrupt check, and clear them like a handler."""
+    out = []
+
+    def check():
+        on = t.regs.get(STS, 0) & t.regs.get(DINTEN, 0)
+        if on:
+            out.append((m.clock.cycles, on))
+            t.regs[STS] &= ~on
+    t.update_irq = check
+    return out
+
+
+def test_timer_compare_flags_come_at_their_count():
+    """Without an interrupt (polled) and with one, in channel order."""
+    for m, t, div in _timers():
+        t.write32(ARR, 9999)
+        t.write32(CCR1, 100)
+        t.write32(CCR1 + 4, 5000)
+        t.write32(CCR1 + 8, 0)                         # matches when the counter wraps to 0
+        t.write32(CCR1 + 12, 10_000)                   # beyond the reload value: never
+        t.write32(CTRL1, 1)
+        start = m.clock.cycles
+        _wait(m, 99 * div)
+        assert t.read32(STS) == 0
+        _wait(m, div)
+        assert t.read32(STS) == 1 << 1
+        _wait(m, 4900 * div)
+        assert t.read32(STS) == 1 << 1 | 1 << 2
+        t.write32(STS, 0)
+        assert t.read32(STS) == 0                      # a cleared flag stays clear until the next match
+        _wait(m, 5000 * div)
+        assert t.read32(STS) == 1 | 1 << 3
+        t.write32(STS, 0)
+        irqs = _irqs_of(m, t)
+        t.write32(DINTEN, 0x1E)
+        _wait(m, 20_000 * div)
+        assert irqs == [(start + n * div, 1 << ch) for n, ch in
+                        [(10_100, 1), (15_000, 2), (20_000, 3), (20_100, 1), (25_000, 2), (30_000, 3)]]
+
+
+def test_timer_output_compare_tick_moves_its_own_compare_value():
+    """CCR += delta in the handler: a tick of delta counts on a free-running timer."""
+    for m, t, div in _timers():
+        t.write32(ARR, 0xFFFF)
+        times = []
+
+        def handler():
+            if t.regs.get(STS, 0) & 2 and t.regs.get(DINTEN, 0) & 2:
+                times.append(m.clock.cycles)
+                t.write32(STS, ~2 & 0xFFFF)
+                t.write32(CCR1, (t.read32(CCR1) + 1000) & 0xFFFF)
+        t.update_irq = handler
+        t.write32(CCR1, 1000)
+        t.write32(DINTEN, 2)
+        t.write32(CTRL1, 1)
+        start = m.clock.cycles
+        _wait(m, 200_500 * div)
+        assert times == [start + 1000 * div * (i + 1) for i in range(200)]
+
+
+def test_timer_compare_ignores_inputs_and_honours_preload():
+    for m, t, div in _timers():
+        t.write32(ARR, 9999)
+        t.write32(0x18, 1 | 8 << 8)                    # channel 1 an input, channel 2's value preloaded
+        t.write32(CCR1, 100)
+        t.write32(CCR1 + 4, 200)
+        t.external_cc = 1 << 3                         # channel 3 driven by a board model
+        t.write32(CCR1 + 8, 300)
+        t.write32(CCR1 + 12, 400)
+        irqs = _irqs_of(m, t)
+        t.write32(DINTEN, 0x1E)
+        t.write32(CTRL1, 1)
+        start = m.clock.cycles
+        _wait(m, 1000 * div)
+        assert irqs == [(start + 200 * div, 4), (start + 400 * div, 16)]
+        t.write32(CCR1 + 4, 5000)                      # from the next period on
+        _wait(m, 15_000 * div)
+        assert irqs[2:] == [(start + 10_400 * div, 16), (start + 15_000 * div, 4)]
+        t.capture(1)
+        assert irqs[-1] == (m.clock.cycles, 2) and t.read32(CCR1) == 6000
+
+
+def test_basic_timers_have_no_compare_flags():
+    m = _g4()
+    t = m.bus.get("TIM6")
+    t.write32(ARR, 99)
+    t.write32(CTRL1, 1)
+    _wait(m, 1000)
+    assert t.read32(STS) == 1
