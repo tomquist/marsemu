@@ -250,6 +250,9 @@ class UsartV2(n32.Usart):
             return max(300, int(256 * clk / brr))
         return max(1200, int(clk / brr))
 
+    def frame_bits(self) -> int:
+        return 10       # word length, parity and stop bits are not modelled here
+
     #: STM32G4: position of each UART's clock selection in RCC_CCIPR
     CCIPR_SHIFT = {"USART1": 0, "USART2": 2, "USART3": 4, "UART4": 6, "UART5": 8, "LPUART1": 10}
 
@@ -317,6 +320,11 @@ class UsartV2(n32.Usart):
             cands = [n for n in self.irqs if "UART" in n.upper()] or list(self.irqs) or [self.name]
             irq = cands[0]
         return {irq: on}
+
+
+# --------------------------------------------------------------------------- DMA
+class DmaV1(n32.Dma):
+    N32 = False
 
 
 # --------------------------------------------------------------------------- I2C (v2)
@@ -1010,7 +1018,7 @@ class Fdcan(Base):
 # --------------------------------------------------------------------------- SoC builders
 G4_CLASSES = {
     "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "TAMP": TampG4, "CRC": CrcV2,
-    "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": n32.Wwdg, "DMA1": n32.Dma, "DMA2": n32.Dma,
+    "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": n32.Wwdg, "DMA1": DmaV1, "DMA2": DmaV1,
     "FDCAN1": Fdcan, "FDCAN2": Fdcan, "FDCAN3": Fdcan, "CORDIC": Cordic,
 }
 
@@ -1102,7 +1110,7 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
         ("TIM1", 0x40012C00, n32.Timer, ["TIM1_UP", "TIM1_CC"]), ("SPI1", 0x40013000, n32.Spi, ["SPI1"]),
         ("USART1", 0x40013800, UsartV2, ["USART1"]), ("TIM15", 0x40014000, n32.Timer, ["TIM15"]),
         ("TIM16", 0x40014400, n32.Timer, ["TIM16"]), ("TIM17", 0x40014800, n32.Timer, ["TIM17"]),
-        ("DMA1", 0x40020000, n32.Dma, ["DMA1_CH1", "DMA1_CH2_3", "DMA1_CH4_5"]),
+        ("DMA1", 0x40020000, DmaV1, ["DMA1_CH1", "DMA1_CH2_3", "DMA1_CH4_5"]),
         ("RCC", 0x40021000, RccF0, ["RCC"]), ("FLASH", 0x40022000, FlashF0, ["FLASH"]),
         ("CRC", 0x40023000, CrcV2, []),
     ]

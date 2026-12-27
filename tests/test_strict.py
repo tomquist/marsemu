@@ -236,11 +236,11 @@ def test_a_stack_outside_the_ram_is_a_fault(sp):
 def test_dma_to_missing_memory_is_a_transfer_error():
     m = chip()
     dma = m.bus.get("DMA1")
-    ch = (dma.channels if hasattr(dma, "channels") else dma.ch)[1]
+    ch = (dma.channels if hasattr(dma, "channels") else dma.ch)[5]                  # USART1_RX
     dma.regs.update({ch.off + 4: 4, ch.off + 8: 0x40013804, ch.off + 12: 0x20024000, ch.off: 0x81})
     ch.start()
     ch.push(1)
-    assert not ch.active() and dma.regs[0] & 0x8 and kinds(m) == [("memory", False)]
+    assert not ch.active() and dma.regs[0] & 0x80000 and kinds(m) == [("memory", False)]
 
 
 @pytest.mark.parametrize("primask", [0, 1])

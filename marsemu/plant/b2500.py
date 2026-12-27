@@ -593,6 +593,7 @@ class B2500Plant:
         if not set_b2500_soc(emu, self.pack.soc * 100):
             log.warning("no settings record to put the pack's SOC in: the firmware starts from its own idea of it, "
                         "not from %.0f %%", self.pack.soc * 100)
+        m.bus.get("UART5").line_baud = 9600             # the pack bus, on every version (see b2500bus)
         self.ext = [ExtensionPack(emu, k + 1, p) for k, p in enumerate(self.ext_packs)]
         self.afe = Sh367309(protection=afe_protection)
         self._afe_t = 0.0
@@ -628,7 +629,6 @@ class B2500Plant:
         self.tim8 = m.bus.get("TIM8")
         self.tim2 = m.bus.get("TIM2")
         self.dac = m.bus.get("DAC")
-        self.dac.handled = (0x00, 0x08, 0x14)       # CTRL and the two outputs, see _read_refs
         self.gpiob = m.bus.get("GPIOB")
         self.dt = 0.01
         self._schedule()
@@ -738,8 +738,8 @@ class B2500Plant:
         self.pv[1].set_refs(t2.get(0x40, 4374), t2.get(0x3C, 4224))
         d = self.dac.regs
         en = d.get(0x00, 0)
-        self.out[0].set_dac(d.get(0x08, 0) if en & 1 else 0)
-        self.out[1].set_dac(d.get(0x14, 0) if en & 0x10000 else 0)
+        self.out[0].set_dac(d.get(0x2C, 0) if en & 1 else 0)         # DATO1, DATO2
+        self.out[1].set_dac(d.get(0x30, 0) if en & 0x10000 else 0)
         for k in range(2):
             self.pv[k].enabled = self._pin(6 + k)       # PB6/PB7: PV converters
         if self.v1:

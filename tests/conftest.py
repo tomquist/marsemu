@@ -41,9 +41,8 @@ class PlantBench:
         self.plant.gpiob.regs[0x0C] = sum(1 << k for k in high)
 
     def output_ma(self, ma: float) -> None:
-        d = self.plant.dac.regs
-        d[0x00], d[0x08] = 0x10001, int(610 + (ma - 5) / 5.9)
-        d[0x14] = d[0x08]
+        for off, v in ((0x00, 0x10001), (0x08, int(610 + (ma - 5) / 5.9)), (0x14, int(610 + (ma - 5) / 5.9))):
+            self.plant.dac.write32(off, v)
 
     def afe_write(self, reg: int, *values: int) -> None:
         """Write front-end registers over its I2C protocol."""

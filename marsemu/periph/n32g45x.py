@@ -19,7 +19,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from unicorn import UcError
 
-from ..core.bus import Peripheral
+from ..core.bus import Peripheral, UnknownPeripheral
 from ..core.machine import ALL_REGS
 
 log = logging.getLogger("emu.periph")
@@ -545,7 +545,12 @@ class Usart(Base):
         #: transmit side: the event that ends the frame on the line, the bytes behind it, a DMA block
         self._tx_ev = None
         self._tx_hold: deque = deque()
-        self._tx_dma = None
+        self._tx_dma = self._tx_prev = None
+        #: the channel that sends, and whether the byte on the line is lost (the transmitter went off)
+        self.dma_tx = None
+        self._cut = False
+        #: status flags the CPU has seen set: a data access after that clears some of them
+        self._seen = 0
         #: a loop that polls the status register: when, registers, status, (cycles, counter) of a turn, equal turns
         self._polled = (0, None, 0, None, 0)
         #: fallback peripheral-clock divider when the RCC is not the N32 model (see pclk)
@@ -556,11 +561,13 @@ class Usart(Base):
     def reset(self):
         super().reset()
         self.regs[self.O_STS] = self.STS_RESET
-        for ev in (self.rx_event, self.idle_event, self._tx_ev, self._tx_dma and self._tx_dma[0]):
+        for ev in (self.rx_event, self.idle_event, self._tx_ev, self._tx_dma and self._tx_dma[0],
+                   self._tx_prev and self._tx_prev[0]):
             if ev:
                 ev.cancel()
         self.rx_event = self.idle_event = None
-        self._tx_ev = self._tx_dma = None
+        self._tx_ev = self._tx_dma = self._tx_prev = self.dma_tx = None
+        self._cut, self._seen = False, 0
         self._tx_hold.clear()
         self.rx.clear()
         self.dma_rx = None
@@ -585,18 +592,25 @@ class Usart(Base):
         brr = self.regs.get(self.O_BRR, 0)
         if not brr:
             return 115200
-        return max(1200, int(self.pclk() / brr))
+        return max(1, int(self.pclk() / brr))
+
+    #: length of the stop bits by CTRL2.STPB
+    STOP_BITS = (1, 0.5, 2, 1.5)
+
+    def frame_bits(self) -> float:
+        """Bits per frame: start, 8 or 9 data bits (one of them the parity, if on), stop."""
+        return (10 if self.regs.get(self.O_CR1, 0) & 0x1000 else 9) + self.STOP_BITS[self.regs.get(0x10, 0) >> 12 & 3]
 
     def byte_cycles(self) -> int:
-        # 10 bits per frame at the configured baud
         b = min(self.baud(), 2_000_000)
-        return self.m.clock.us_to_cycles(10_000_000 / b)
+        return self.m.clock.us_to_cycles(self.frame_bits() * 1_000_000 / b)
 
     def level(self):
         sts = self.regs.get(self.O_STS, 0)
         c1 = self.regs.get(self.O_CR1, 0)
         on = bool((sts & 0x80 and c1 & 0x80) or (sts & 0x40 and c1 & 0x40) or
-                  (sts & 0x20 and c1 & 0x20) or (sts & 0x10 and c1 & 0x10) or (sts & 0x08 and c1 & 0x20))
+                  (sts & 0x20 and c1 & 0x20) or (sts & 0x10 and c1 & 0x10) or (sts & 0x08 and c1 & 0x20) or
+                  (sts & 0x0E and self.regs.get(self.O_CR3, 0) & 0x41 == 0x41))      # ERRIEN with DMARXEN
         return {self.name: on}
 
     def _set(self, bits):
@@ -608,12 +622,16 @@ class Usart(Base):
     def read32(self, off):
         if off == self.O_RDR:
             v = self.regs.get(self.O_RDR, 0)
-            # reading the data register clears RXNE (and ORE/IDLE on F1-style parts)
-            self._clr(self.RXNE | (self.IDLE | self.ORE if self.O_RDR == self.O_TDR else 0))
+            # reading the data register clears RXNE; the error flags and IDLE only after a
+            # read of the status register that showed them (F1-style parts)
+            self._clr(self.RXNE | self._seen & 0x1F)
+            self._seen &= ~0x1F
             self._schedule_rx()
             return v
         if off == self.O_STS:
-            self._wait_polled(self.regs.get(off, 0))
+            self._seen = sts = self.regs.get(off, 0)
+            self._wait_polled(sts)
+            return self.regs.get(off, 0)
         return self.regs.get(off, 0)
 
     def _wait_polled(self, sts: int) -> None:
@@ -651,19 +669,62 @@ class Usart(Base):
         if off == self.O_STS:
             # F1-style: writing 0 clears TXC/RXDNE (rc_w0)
             self.regs[self.O_STS] = (self.regs.get(self.O_STS, 0) & (v | ~0x360)) & 0x3FF
+            self._seen &= self.regs[self.O_STS]
             return
+        old = self.regs.get(off, 0)
+        if off == self.O_BRR and v != old and self.m.strict and self.regs.get(self.O_CR1, 0) & self.CR1_UE:
+            self.m.violation("uart", self.name + " brcf", f"{self.name}: baud rate changed while it is enabled; the "
+                             "manual contradicts itself on whether that takes effect", note=True)
         self.regs[off] = v
         if off in (self.O_CR1, self.O_CR3):
+            if off == self.O_CR1:
+                if self.m.strict and old & ~v & (8 | self.CR1_UE):
+                    self._switched_off(old & ~v & 8)
+            else:
+                if v & ~old & 0x80 and self.dma_tx is not None:
+                    self.dma_tx.request()
+                if v & ~old & self.CR3_DMAR:
+                    self._dma_unread()
             self.update_irq()
             self._schedule_rx()
 
+    def _switched_off(self, txen: int) -> None:
+        """Strict mode: the transmitter went off.  Without TXEN the frame on the line
+        is garbled, without UEN it still ends; what waits behind it is lost."""
+        lost = len(self._tx_hold)
+        if self._tx_dma is not None:
+            n = len(self._tx_dma[2])
+            self.dma_tx.stop()                      # its flags do not come any more
+            lost += n - len(self._tx_dma[2])
+        elif self._tx_ev is None:
+            return
+        self._tx_hold.clear()
+        self._cut = bool(txen)
+        if txen or lost:
+            self.m.violation("uart", self.name + " cut", f"{self.name} is switched off while it still sends")
+
+    def _garble_last(self, data: bytes) -> bytes:
+        if self._cut and data:
+            data = data[:-1] + bytes((data[-1] ^ 0xA5,))
+        self._cut = False
+        return data
+
     def _line(self, data: bytes) -> bytes:
         """``data`` as it arrives over a line whose ends may have different baud rates."""
-        if not self.m.strict or not self.line_baud:
+        if not self.m.strict:
             return data
-        baud = self.baud() if self.regs.get(self.O_BRR, 0) else 0
-        if abs(baud / self.line_baud - 1) < 0.04:
-            return data
+        brr = self.regs.get(self.O_BRR, 0)
+        baud = self.baud() if brr >= 16 else 0      # the smallest divider is 1
+        if baud:
+            if not self.line_baud:
+                return data
+            # what a receiver tolerates that takes noise for an error, with 8 data bits
+            if abs(baud / self.line_baud - 1) < (0.0333 if brr & 15 else 0.0375):
+                if not self.regs.get(self.O_CR1, 0) & 0x1400:
+                    return data
+                self.m.violation("uart", self.name + " format", f"{self.name} uses 9 data bits or a parity bit, what is "
+                                 "connected to it 8 data bits without parity")
+                return bytes(b ^ 0xA5 for b in data)
         self.m.violation("uart", self.name + " baud", f"{self.name} runs at {baud} baud, what is connected to it at "
                          f"{self.line_baud}" if baud else f"{self.name} is used without a baud rate")
         return bytes(b ^ 0xA5 for b in data)        # some garbage
@@ -679,12 +740,19 @@ class Usart(Base):
         """Bytes the data register holds behind the one on the line."""
         return 1
 
+    def _clear_tc(self) -> None:
+        """Data was written: with one data register that clears TC only after a
+        read of the status register that showed it."""
+        if self.O_RDR != self.O_TDR or self._seen & self.TC:
+            self._clr(self.TC)
+            self._seen &= ~self.TC
+
     def _tx_byte(self, b: int) -> None:
         """The CPU wrote ``b``: on the line at once if it is free, else it waits
         with TXE clear while the data register is full."""
         if self._tx_off():
             return
-        self._clr(self.TC)
+        self._clear_tc()
         if self._tx_ev is None and self._tx_dma is None:
             self._tx_frame(b, self.m.now())
         elif len(self._tx_hold) < self.tx_depth():
@@ -704,7 +772,7 @@ class Usart(Base):
                 self._set(self.TXE)
             else:
                 self._set(self.TXE if self._tx_dma else self.TXE | self.TC)
-            self._tx(bytes((b,)))
+            self._tx(self._garble_last(bytes((b,))) if self._cut else bytes((b,)))
             self.update_irq()
         self._tx_ev = self.m.clock.at(start + self.byte_cycles(), end, self.name + "-tx")
 
@@ -752,7 +820,7 @@ class Usart(Base):
         if not self.rx or not self.rx_enabled():
             return
         dma = self.dma_rx if (self.regs.get(self.O_CR3, 0) & self.CR3_DMAR) else None
-        if dma is not None and dma.active():
+        if dma is not None and dma.active() and (dma.ndtx or self.O_RDR != self.O_TDR):
             b = self.rx.popleft()
             dma.push(b)
             self.rx_total += 1
@@ -792,22 +860,31 @@ class Usart(Base):
             self._set(self.IDLE)
             self.update_irq()
 
-    def dma_from_memory(self, ch, data: bytes) -> int:
+    def dma_ahead(self) -> int:
+        """How long before the end of a block the DMA has written its last byte: that one
+        waits in the data register while the one before it is on the line."""
+        return 2 * self.byte_cycles()
+
+    def dma_from_memory(self, ch, data: bytes) -> Optional[int]:
+        self.dma_tx = ch
+        if self.m.strict and not self.regs.get(self.O_CR3, 0) & 0x80:       # DMATXEN off: no requests yet
+            return None
         clock, bc, start = self.m.clock, self.byte_cycles(), self.m.now()
-        if self._tx_dma is not None:                # what is left of a stopped block goes first
-            ev, _, block, _ = self._tx_dma
-            ev.cancel()
-            self._tx_dma = None
-            self._tx(block)
-            start = max(start, ev.when)
-        self._clr(self.TC)
+        if self._tx_dma is not None:                # what is left of the block before goes first
+            self._tx_prev = self._tx_dma
+            start = max(start, self._tx_dma[0].when)
+        self._clear_tc()
         if self._tx_off():
             data = b""
         if self._tx_ev is not None:                 # behind the bytes the CPU wrote
             start = self._tx_ev.when + bc * len(self._tx_hold)
 
         def done():
-            block = self._tx_dma[2]
+            block = self._garble_last(rec[2])
+            if self._tx_dma is not rec:             # another block follows without a gap
+                self._tx_prev = None
+                self._tx(block)
+                return
             self._tx_dma = None
             # a circular channel goes on without a gap: no TC between its passes
             more = self._tx_hold or ch.active() and ch.cfg() & 0x20
@@ -817,7 +894,7 @@ class Usart(Base):
                 self._tx_frame(self._tx_hold.popleft(), clock.cycles)
             self.update_irq()
         end = start + bc * len(data)
-        self._tx_dma = clock.at(end, done, self.name + "-txc"), done, data, start
+        self._tx_dma = rec = [clock.at(end, done, self.name + "-txc"), done, data, start]
         return end - clock.cycles
 
     def dma_stopped(self) -> None:
@@ -829,15 +906,47 @@ class Usart(Base):
         n = min(len(data), max(0, -((start - now) // bc)))
         if n < len(data):
             ev.cancel()
-            self._tx_dma = self.m.clock.at(start + n * bc, done, self.name + "-txc"), done, data[:n], start
+            self._tx_dma[0] = self.m.clock.at(start + n * bc, done, self.name + "-txc")
+            self._tx_dma[2] = data[:n]
 
     def dma_to_memory(self, ch) -> None:
         self.dma_rx = ch
+        self._dma_unread()
         self._schedule_rx()
+
+    def _dma_unread(self) -> None:
+        """The receive DMA goes on: a byte that waits in the data register is the first it takes (F1-style parts)."""
+        ch = self.dma_rx
+        if self.O_RDR == self.O_TDR and ch is not None and self.regs.get(self.O_STS, 0) & self.RXNE and \
+                self.regs.get(self.O_CR3, 0) & self.CR3_DMAR and ch.active() and ch.ndtx:
+            self._clr(self.RXNE)
+            ch.push(self.regs.get(self.O_RDR, 0))
 
 
 # --------------------------------------------------------------------------- DMA
 _PACK = {1: "<%dB", 2: "<%dH", 4: "<%dI"}
+
+#: the requests of each DMA by their number in CHSELx (used once CHMAPEN is set), one line per
+#: channel: without the remap a channel answers those of its line
+DMA_REQUESTS = {
+    "DMA1": ("ADC1 UART5_TX I2C3_TX TIM2_CH3 TIM4_CH1",
+             "USART3_TX I2C3_RX TIM1_CH1 TIM2_UP TIM3_CH3 SPI1_RX",
+             "USART3_RX TIM1_CH2 TIM3_CH4 TIM3_UP SPI1_TX",
+             "USART1_TX TIM1_CH4 TIM1_TRIG TIM1_COM TIM4_CH2 SPI2_RX I2C2_TX",
+             "USART1_RX TIM1_UP SPI2_TX TIM2_CH1 TIM4_CH3 I2C2_RX",
+             "USART2_RX TIM1_CH3 TIM3_CH1 TIM3_TRIG I2C1_TX",
+             "USART2_TX TIM2_CH2 TIM2_CH4 TIM4_UP I2C1_RX",
+             "ADC2 UART5_RX"),
+    "DMA2": ("TIM5_CH4 TIM5_TRIG TIM8_CH3 TIM8_UP SPI3_RX UART6_RX",
+             "TIM8_CH4 TIM8_TRIG TIM8_COM TIM5_CH3 TIM5_UP SPI3_TX UART6_TX",
+             "TIM8_CH1 UART4_RX TIM6_UP DAC1",
+             "TIM5_CH2 SDIO TIM7_UP DAC2",
+             "ADC3 TIM8_CH2 TIM5_CH1 UART4_TX",
+             "QSPI_RX I2C4_TX UART7_RX",
+             "QSPI_TX I2C4_RX UART7_TX",
+             "ADC4 DVP"),
+}
+_ALL_REQUESTS = {q for lines in DMA_REQUESTS.values() for line in lines for q in line.split()}
 
 
 class DmaChannel:
@@ -855,6 +964,9 @@ class DmaChannel:
         self._sink = None
         self._waiting = False
         self._first = 0             # item a waiting transfer goes on from
+        #: how often it was disabled (a transfer that ends disables it without counting here)
+        self.stops = 0
+        self.ended = False          # disabled by the end of its transfer, not by the firmware
 
     def cfg(self) -> int:
         return self.dma.regs.get(self.off, 0)
@@ -910,6 +1022,13 @@ class DmaChannel:
             return not self._bad_memory(addr)
         return True
 
+    def _complete(self) -> None:
+        """All items are transferred (not circular): on the N32 that also disables the channel."""
+        if self.dma.N32:
+            self.dma.regs[self.off] = self.cfg() & ~1
+            self.ended = True
+        self.flag(0x2)
+
     def push(self, value: int) -> None:
         """Peripheral -> memory transfer of one item (USART RX, ADC, ...)."""
         if not self.active():
@@ -920,7 +1039,8 @@ class DmaChannel:
         size = self.msize()
         step = size if self.cfg() & 0x80 else 0
         addr = self.maddr + self.pos * step
-        if not self._write(addr, (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")):
+        mask = (1 << 8 * min(size, self.psize())) - 1          # read with PSIZE, stored with MSIZE
+        if not self._write(addr, (value & mask).to_bytes(size, "little")):
             return
         self.pos += 1
         n -= 1
@@ -928,10 +1048,12 @@ class DmaChannel:
         if n == self.total // 2 and self.half_transfer:
             self.flag(0x4)
         if n == 0:
-            self.flag(0x2)
             if self.cfg() & 0x20:  # circular
+                self.flag(0x2)
                 self.dma.regs[self.off + 4] = self.total
                 self.pos = 0
+            else:
+                self._complete()
 
     def push_many(self, values) -> None:
         """Peripheral -> memory transfer of several items (an ADC sequence):
@@ -946,7 +1068,7 @@ class DmaChannel:
                 self.push(v)
             return
         regs = self.dma.regs
-        mask = (1 << (8 * size)) - 1
+        mask = (1 << 8 * min(size, self.psize())) - 1
         i = 0
         while i < len(values):
             n = regs.get(self.off + 4, 0) & 0xFFFF
@@ -968,10 +1090,12 @@ class DmaChannel:
             if n == self.total // 2 and self.half_transfer:
                 self.flag(0x4)
             if n == 0:
-                self.flag(0x2)
                 if cfg & 0x20:  # circular
+                    self.flag(0x2)
                     regs[self.off + 4] = self.total
                     self.pos = 0
+                else:
+                    self._complete()
 
     def start(self) -> None:
         self.gen += 1
@@ -982,21 +1106,12 @@ class DmaChannel:
         owner = self.dma.m.bus.owner(self.paddr) if self.paddr else None
         if owner is not None and hasattr(owner, "_find"):  # page shared by several blocks
             owner = owner._find(self.paddr - owner.base) or owner
+        self._sink = None
         if cfg & 0x4000:  # mem2mem
-            n = self.ndtx * self.msize()
-            src, dst = (self.maddr, self.paddr) if cfg & 0x10 else (self.paddr, self.maddr)
-            try:
-                data = self.dma.m.read(src, n)
-            except UcError:
-                if self._bad_memory(src):
-                    return
-                raise
-            if not self._write(dst, data):
-                return
-            self.dma.regs[self.off + 4] = 0
-            self.flag(0x2)
+            if self.total:
+                self._copy()
             return
-        if owner is None:
+        if owner is None or self.dma.N32 and not self._served(owner):
             return
         if cfg & 0x10:  # memory -> peripheral
             self._sink = getattr(owner, "dma_from_memory", None)
@@ -1007,9 +1122,100 @@ class DmaChannel:
             if src is not None:
                 src(self)
 
+    def _served(self, owner) -> bool:
+        """Whether the requests of the peripheral at PADDR reach this channel (N32G45x)."""
+        cfg, m, me = self.cfg(), self.dma.m, f"{self.dma.name} channel {self.idx}"
+        if not hasattr(owner, "dma_from_memory" if cfg & 0x10 else "dma_to_memory"):
+            off = self.paddr - owner.base
+            m.bus.note(owner, off, "DMA", 0)
+            if m.strict:
+                m.violation("unmodelled", f"{self.dma.name}.{self.idx}", f"{me} is set up for {owner.name} "
+                            f"{owner.reg_name(off)}: marsemu does not model such transfers", note=True)
+            return False
+        if m.strict and cfg & 0x40 and self.total > 1:
+            m.violation("dma", me + " pinc", f"{me} increments the address of {owner.name}'s data register")
+        req = owner.name if isinstance(owner, Adc) else owner.name + ("_TX" if cfg & 0x10 else "_RX")
+        if req not in _ALL_REQUESTS:
+            return True
+        lines, regs = DMA_REQUESTS[self.dma.name], self.dma.regs
+        if regs.get(0xA8, 0) & 1:
+            sel, names = regs.get(self.off + 0x10, 0) & 0x3F, " ".join(lines).split()
+            if sel < len(names) and names[sel] == req:
+                return True
+        elif req in lines[self.idx - 1].split():
+            return True
+        text = f"{me} is set up for {req}, whose requests do not reach it"
+        if not m.strict:
+            log.warning(text)
+            return True
+        m.violation("dma", f"{me} {req}", text)
+        return False
+
+    #: bus time per item of a memory-to-memory transfer, in cycles (assumed)
+    COPY_CYCLES = 4
+
+    def _copy(self) -> None:
+        """Memory to memory: at once, its flags after the bus time (N32G45x)."""
+        cfg, n, m, clock = self.cfg(), self.total, self.dma.m, self.dma.m.clock
+        mem = self.maddr, min(self.msize(), 4), cfg & 0x80
+        per = self.paddr, min(self.psize(), 4), cfg & 0x40
+        (src, size, inc), (dst, dsize, dinc) = (mem, per) if cfg & 0x10 else (per, mem)
+        if self._register(src):
+            items = [self._access(src + (i * size if inc else 0), size) for i in range(n)]
+        else:
+            k = n if inc else 1
+            try:
+                items = struct.unpack(_PACK[size] % k, m.read(src, k * size))
+            except UcError:
+                if self._bad_memory(src):
+                    return
+                raise
+            items = items if inc else items * n
+        mask = (1 << 8 * dsize) - 1
+        if self._register(dst):
+            for i, v in enumerate(items):
+                self._access(dst + (i * dsize if dinc else 0), dsize, v & mask)
+        else:
+            items = items if dinc else items[-1:]
+            if not self._write(dst, struct.pack(_PACK[dsize] % len(items), *[v & mask for v in items])):
+                return
+        self.dma.regs[self.off + 4] = 0
+        if not self.dma.N32:
+            self.flag(0x2)
+            return
+        gen = self.gen
+
+        def half():
+            if gen == self.gen:
+                self.flag(0x4)
+
+        def done():
+            if gen == self.gen:
+                self._complete()
+        start = m.now()
+        clock.at(start + self.COPY_CYCLES * (n // 2), half, f"{self.dma.name}-ch{self.idx}-half")
+        clock.at(start + self.COPY_CYCLES * n, done, f"{self.dma.name}-ch{self.idx}")
+
+    def _register(self, addr: int) -> bool:
+        """Whether ``addr`` belongs to a peripheral marsemu knows."""
+        if not 0x40000000 <= addr < 0x60000000:
+            return False
+        p = self.dma.m.bus.owner(addr)
+        return not isinstance(p, UnknownPeripheral)
+
+    def _access(self, addr: int, size: int, value: Optional[int] = None) -> int:
+        """Read, or write ``value`` to, a register the way the CPU does."""
+        off = addr & 3
+        p, reg = self.dma.m.bus.route(addr - off)
+        if value is None:
+            return p.read(reg + off, size)
+        p.write(reg + off, size, value)
+        return value
+
     def stop(self) -> None:
         """The channel was disabled: nothing of its transfer happens any more."""
         self.gen += 1
+        self.stops += 1
         self._waiting = False
         stopped = getattr(getattr(self._sink, "__self__", None), "dma_stopped", None)
         if stopped is not None:
@@ -1043,9 +1249,19 @@ class DmaChannel:
             raise
         delay = self._sink(self, data)
         self._waiting, self._first = delay is None, first
-        if delay is None:
-            return
         gen = self.gen
+        if delay is None:
+            if self.dma.m.strict:
+                def check():
+                    if gen == self.gen and self._waiting:
+                        name = self._sink.__self__.name
+                        self.dma.m.violation("dma", f"{self.dma.name}.{self.idx} {name}", f"{self.dma.name} channel "
+                                             f"{self.idx} waits for {name}, whose transmit DMA is not enabled")
+                clock.after_ms(100, check, self.dma.name + "-check")
+            return
+        # the last item is written before the peripheral has sent it (N32G45x)
+        ahead = getattr(self._sink.__self__, "dma_ahead", None) if self.dma.N32 and not circular else None
+        ahead = ahead() if ahead else 0
         self.dma.regs[self.off + 4] = n - first if circular else 0
 
         def half():
@@ -1057,24 +1273,30 @@ class DmaChannel:
                 return
             if circular and first == 0 and self.half_transfer:
                 self.flag(0x4)
+            if not circular:
+                self._complete()
+                return
             if end == n:
                 self.flag(0x2)
-            if circular:
-                self._send(end % n)
+            self._send(end % n)
         if circular:
             delay = delay or clock.us_to_cycles(self.PACE_US * (end - first))
         elif self.half_transfer:
             if delay > 1:
-                clock.after(delay // 2, half, f"{self.dma.name}-ch{self.idx}-half")
+                clock.after(delay // 2 - ahead, half, f"{self.dma.name}-ch{self.idx}-half")
             else:
                 half()
         if delay:
-            clock.after(delay, done, f"{self.dma.name}-ch{self.idx}")
+            clock.after(delay - ahead, done, f"{self.dma.name}-ch{self.idx}")
         else:
             done()
 
 
 class Dma(Base):
+    #: the N32G45x's rules: fixed or selected requests per channel, registers that are locked
+    #: while the channel is on, a channel that is off after its last item, flags on the bus' time
+    N32 = True
+
     def __init__(self, machine, name, base):
         self.ch = [None] + [DmaChannel(self, i) for i in range(1, 9)]
         super().__init__(machine, name, base)
@@ -1122,21 +1344,61 @@ class Dma(Base):
     def write32(self, off, v):
         if off == 0x04:  # INTCLR
             # a channel's global bit clears its other flags too, and the global flag
-            # follows them (from memory of the STM32 manuals, same INTCLR layout)
+            # follows them (from memory of the STM32 manuals, same INTCLR layout; the N32's
+            # manual says of the global bit only that it clears the global flag)
+            if self.m.strict:
+                g = v & 0x11111111
+                if self.regs.get(0x00, 0) & 0xEEEEEEEE & g * 0xF & ~v:
+                    self.m.violation("dma", self.name + " global clear", f"{self.name}: flags cleared with the global bit "
+                                     "alone; by the manual that clears only the global flag", note=True)
             f = self.regs.get(0x00, 0) & ~(v | (v & 0x11111111) * 0xF) & 0xEEEEEEEE
             self.regs[0x00] = f | (f >> 1 | f >> 2 | f >> 3) & 0x11111111
             return
         if off == 0x00:
             return
         old = self.regs.get(off, 0)
+        if self.N32:
+            v = self._locked(off, old, v)
         self.regs[off] = v
         if off >= 0x08 and off < 0xA8 and (off - 0x08) % 0x14 == 0:
             ch = self.ch[(off - 0x08) // 0x14 + 1]
+            if ch.ended:
+                ch.ended = False
+                if v & 1 and self.m.strict:
+                    self.m.violation("dma", f"{self.name}.{ch.idx} rearm", f"{self.name} channel {ch.idx} is enabled again "
+                                     "without a disable: relies on the end of a transfer to disable it", note=True)
             if v & 1 and not old & 1:
                 ch.start()
             elif old & 1 and not v & 1:
                 ch.stop()
             self.update_irq()
+
+    def _locked(self, off: int, old: int, v: int) -> int:
+        """What a write of ``v`` leaves in a register (N32G45x)."""
+        if off >= 0xA8:
+            if off == 0xA8 and v & ~old & 1:        # the selections start from their defaults
+                for i in range(8):
+                    self.regs[0x18 + 0x14 * i] = 0
+            return v
+        i, reg = divmod(off - 0x08, 0x14)
+        if reg == 0x10:                             # CHSELx: only with the remap on
+            if self.regs.get(0xA8, 0) & 1:
+                return v
+            if v and self.m.strict:
+                self.m.violation("dma", self.name + " chsel", f"{self.name}: request selected while CHMAPEN is off")
+            return old
+        if not self.regs.get(0x08 + 0x14 * i, 0) & 1:
+            return v
+        if reg == 0:
+            if not v & 1:
+                return v
+            new = old & ~0xE | v & 0xE              # the interrupt enables: the manual locks them too, once
+        else:
+            new = old
+        if self.m.strict and (v != old):
+            self.m.violation("dma", f"{self.name}.{i + 1} locked {reg if new != v else ''}", f"{self.name} channel {i + 1}: "
+                             f"{self.reg_name(off)} written while the channel is on", note=new == v)
+        return new
 
 
 # --------------------------------------------------------------------------- Timers
@@ -1448,7 +1710,8 @@ class AdcTimer(Timer):
 # --------------------------------------------------------------------------- ADC
 class Adc(Base):
     """ADC with software and timer triggers, the analog watchdog and its
-    interrupts (shared by ADC1/2 and ADC3/4).  A sequence converts at once."""
+    interrupts (shared by ADC1/2 and ADC3/4).  A sequence samples at its start
+    and delivers all its results when the last conversion is over."""
 
     #: external triggers by EXTRSEL (regular) and EXTJSEL (injected) as (timer, channel),
     #: channel 0 for TRGO; from the vendor's n32g45x_adc.h.  6 is an EXTI line or, remapped,
@@ -1460,6 +1723,19 @@ class Adc(Base):
                            (("TIM1", 0), ("TIM1", 4), ("TIM4", 3), ("TIM8", 2), ("TIM8", 4), ("TIM5", 0))),
     }
 
+    #: sampling time in ADC clocks by SAMPx, for SAMPSEL 0 and 1, and the conversion that follows by
+    #: CTRL3.RES (12.5 from the manual, the others from the sampling rates it gives)
+    SAMPLING = ((1.5, 7.5, 13.5, 28.5, 41.5, 55.5, 71.5, 239.5), (1.5, 2.5, 4.5, 7.5, 19.5, 61.5, 181.5, 601.5))
+    CONVERSION = (6.5, 8.5, 10.5, 12.5)
+    #: dividers of HCLK and of the PLL clock by RCC_CFG2 (ADCHPRES, the low bits of ADCPLLPRES)
+    HCLK_DIV = (1, 2, 4, 6, 8, 10, 12, 16, 32)
+    PLL_DIV = (1, 2, 4, 6, 8, 10, 12, 16, 32, 64, 128, 256)
+    #: power-up (tSTAB, datasheet: 6 to 20 us) and the ADC clocks of a calibration
+    STAB_US, CAL_CLOCKS = 10, 82
+    #: a continuous sequence shorter than this (in strict mode, and else) is delivered several at a
+    #: time (DMA), or at its own pace as soon as somebody reads the results: saves interrupts
+    BATCH_US = 100, 1000
+
     pure_reads = (0x58,)
 
     def __init__(self, machine, name, base):
@@ -1467,7 +1743,13 @@ class Adc(Base):
         self.dma = None
         self.default = 2048
         self.provider: Optional[Callable[[str, int], Optional[int]]] = None
-        self.conv_event = None
+        #: ends of the running conversions of the regular and the injected group
+        self._conv = [None, None]
+        #: (channels, cycles) of each group's sequence, for the RCC_CFG2 it was made with
+        self._plan, self._plan_cfg2 = None, None
+        self._cal = None
+        self._ready = 0             # when the power-up is over
+        self._due = 0               # when a slowed-down continuous sequence would have been over
         self._triggers = next(t for names, t in self.TRIGGERS.items() if name in names)
         #: pending events of the regular and the injected group's timer trigger
         self._trig_ev = [None, None]
@@ -1477,11 +1759,20 @@ class Adc(Base):
     def reset(self):
         super().reset()
         self.regs[0x24] = 0xFFF  # WDGHIGH
-        self.regs[0x58] = 0x60  # CTRL3: RDY | PDRDY
+        self.regs[0x58] = 0x43  # CTRL3: PDRDY, 12 bits
+        self._plan = None
+        self._stop()
         for i, ev in enumerate(self._trig_ev):
             if ev is not None:
                 ev.cancel()
                 self._trig_ev[i] = None
+
+    def _stop(self) -> None:
+        """Switched off: conversions and a calibration end."""
+        for ev in (*self._conv, self._cal):
+            if ev is not None:
+                ev.cancel()
+        self._conv, self._cal, self._ready = [None, None], None, 0
 
     def level(self):
         sts, c1, c3 = (self.regs.get(o, 0) for o in (0x00, 0x04, 0x58))
@@ -1494,47 +1785,161 @@ class Adc(Base):
             v = self.provider(self.name, ch)
             if v is not None:
                 return v & 0xFFF
-        if ch == 16:  # temperature sensor ~25 C
-            return 1750
-        if ch == 17:  # internal reference 1.2 V @ 3.3 V
-            return 1490
-        return self.values.get(ch, self.default)
+        if ch < 16:
+            return self.values.get(ch, self.default)
+        # inside the chip: temperature sensor (1.32 V at 30 degC, -4.1 mV/degC: 25 degC here), VBAT/2 (both
+        # only ADC1), 1.2 V reference
+        inside = {16: 1663, 17: 2048, 18: 1490} if self.name == "ADC1" else {18: 1490}
+        if ch in inside and self.m.strict and not (self.regs.get(0x58, 0) >> 11 if ch == 17 else
+                                                   self.regs.get(0x08, 0) >> 23) & 1:
+            self.m.violation("adc", f"{self.name} ch{ch}", f"{self.name} converts channel {ch} without "
+                             + ("CTRL3.VBATMEN" if ch == 17 else "CTRL2.TEMPEN"))
+            return 0
+        return self.values.get(ch, inside.get(ch, self.default))
 
     def sequence(self) -> List[int]:
-        n = ((self.regs.get(0x2C, 0) >> 20) & 0xF) + 1
+        """The channels of the regular group; without scan mode only the first (assumed: the
+        manual says only that the sequence is not scanned)."""
+        n = ((self.regs.get(0x2C, 0) >> 20) & 0xF) + 1 if self.regs.get(0x04, 0) & 0x100 else 1
         seq = []
         for i in range(n):
             reg = 0x34 if i < 6 else (0x30 if i < 12 else 0x2C)
             seq.append((self.regs.get(reg, 0) >> (5 * (i % 6))) & 0x1F)
         return seq
 
+    def _injected(self) -> List[int]:
+        reg = self.regs.get(0x38, 0)
+        jl = ((reg >> 20) & 3) + 1
+        return [reg >> (5 * (4 - jl + i)) & 0x1F for i in range(jl if self.regs.get(0x04, 0) & 0x100 else 1)]
+
+    def _divider(self, cfg2: int) -> int:
+        """HCLK cycles per ADC clock; 0 without one."""
+        if not self.regs.get(0x58, 0) & 0x10:       # CKMOD
+            return self.HCLK_DIV[min(cfg2 & 0xF, 8)]
+        if not cfg2 & 0x100:
+            return 0
+        ahb = self.m.bus.get("RCC").regs.get(0x04, 0) >> 4 & 0xF        # HCLK = PLL clock / AHBPRES
+        shift = 0 if ahb < 8 else ahb - 7 if ahb < 12 else ahb - 6
+        return max(1, self.PLL_DIV[min(cfg2 >> 4 & 0xF, 11)] >> shift)
+
+    def _sequences(self):
+        """(channels, cycles) of the regular and the injected group."""
+        cfg2 = self.m.bus.get("RCC").regs.get(0x2C, 0)
+        if self._plan is None or cfg2 != self._plan_cfg2:
+            get = self.regs.get
+            sampling = self.SAMPLING[get(0x5C, 0) >> 3 & 1]
+            conv = self.CONVERSION[get(0x58, 0) & 3]
+            div = self._divider(cfg2)
+
+            def clocks(ch):
+                reg, i = (0x10, ch) if ch < 10 else (0x0C, ch - 10) if ch < 18 else (0x5C, 0)
+                return sampling[get(reg, 0) >> 3 * i & 7] + conv
+            self._plan = [(seq, int(sum(map(clocks, seq)) * (div or 1))) for seq in (self.sequence(), self._injected())]
+            self._plan_cfg2 = cfg2
+            if self.m.strict:
+                self._check_clock(cfg2, div)
+            elif not div:
+                log.warning("%s runs on the PLL's ADC clock, which is off", self.name)
+        return self._plan
+
+    def _check_clock(self, cfg2: int, div: int) -> None:
+        """Strict mode: the clocks an ADC needs."""
+        mhz = self.m.clock.hz / 1e6 / div if div else 0
+        if not mhz:
+            self.m.violation("adc", self.name + " clock", f"{self.name} runs on the PLL's ADC clock, which is off")
+        elif mhz > 72:                  # the manual says 80 MHz in some places, 72 in others
+            self.m.violation("adc", f"{self.name} clock {mhz > 80}", f"{self.name} runs at {mhz:g} MHz, more than "
+                             + ("80" if mhz > 80 else "72"), note=mhz <= 80)
+        hse, ctrl = cfg2 >> 10 & 1, self.m.bus.get("RCC").regs.get(0x00, 0)
+        timing = 8 / ((cfg2 >> 11 & 0x1F) + 1) if ctrl & (0x10000 if hse else 1) else 0
+        if timing != 1:                 # what crystal the board has is not known: 8 MHz assumed
+            self.m.violation("adc", f"ADC 1 MHz {hse}", f"the ADC's timing clock is {timing:g} MHz instead of 1 MHz",
+                             note=bool(hse and timing))
+
     def read32(self, off):
         if off == 0x4C:
             self.regs[0x00] = self.regs.get(0x00, 0) & ~2
+            if self._due:
+                self._hurry()
             return self.regs.get(0x4C, 0)
         if off == 0x58:
-            return self.regs.get(0x58, 0) | 0x60
+            v = self.regs.get(0x58, 0) & ~0x60
+            if not self.regs.get(0x08, 0) & 1:
+                return v | 0x40                                     # PDRDY
+            return v | 0x20 if self.m.now() >= self._ready else v   # RDY
         return self.regs.get(off, 0)
 
     def write32(self, off, v):
         if off == 0x00:
             self.regs[0x00] = self.regs.get(0x00, 0) & v
+            if self._due and not v & 2:
+                self._hurry()
             return
         if off == 0x08:
-            v &= ~(1 << 2) & ~(1 << 3)  # calibration completes instantly
-            old = self.regs.get(0x08, 0)
-            start = v & ((1 << 22) | (1 << 21)) if v & 1 else 0
-            self.regs[0x08] = v & ~start
-            if (old | v) & 0x108000:
-                self._arm()
-            if start:
-                self._convert(injected=bool(start & (1 << 21)))
-                return
+            self._control(v)
+            return
         self.regs[off] = v
-        if off == 0x08 and v & 1 and v & 2 and v & (1 << 8):  # continuous + DMA
-            self._convert()
-        elif off in (0x04, 0x58):
+        self._plan = None
+        if off in (0x04, 0x58):
+            if off == 0x04 and v & 0xF1C00:
+                self.m.bus.note(self, off, "mode", v)
+                if self.m.strict:
+                    self.m.violation("unmodelled", self.name + " mode", f"{self.name}: marsemu does not model "
+                                     "discontinuous, automatic injected and dual mode", note=True)
             self.update_irq()
+
+    def _control(self, v: int) -> None:
+        """A write to CTRL2."""
+        old = self.regs.get(0x08, 0)
+        v &= ~(1 << 3)
+        start = v & ((1 << 22) | (1 << 21)) if v & 1 else 0
+        v &= ~((1 << 22) | (1 << 21))
+        # ON written again with nothing else changed starts the regular group
+        again = v & 1 and v == old and not v & 4 and not start
+        self.regs[0x08] = v & ~4 | (4 if self._cal else 0)
+        if not v & 1:
+            if old & 1:
+                self._stop()
+                self.regs[0x08] &= ~4
+        elif not old & 1:
+            self._ready = self.m.now() + self.m.clock.us_to_cycles(self.STAB_US)
+        if v & 4 and not self._cal:
+            self._calibrate()
+        if (old | v) & 0x108000:
+            self._arm()
+        if again:
+            self._convert()
+        for injected, bit, on, sel in ((1, 21, 15, 12), (0, 22, 20, 17)):
+            if start >> bit & 1:
+                if not (v >> on & 1 and v >> sel & 7 == 7):
+                    text = (f"{self.name}: software start of the {'injected' if injected else 'regular'} group, "
+                            "which is not its selected and enabled trigger")
+                    if self.m.strict:
+                        self.m.violation("adc", f"{self.name} start {injected}", text)
+                        continue
+                    log.warning(text)
+                self._convert(injected)
+
+    def _calibrate(self) -> None:
+        """ENCAL was set: it stays so until the calibration is over."""
+        m = self.m
+        self.regs[0x08] |= 4
+        if m.strict:
+            if self._conv[0] is not None and self.regs[0x08] & 2:
+                m.violation("adc", self.name + " calibration", f"{self.name}: calibration during a continuous conversion "
+                            "never ends")
+                return
+            if not self.regs[0x08] & 1 or m.now() < self._ready:
+                m.violation("adc", self.name + " calibration early", f"{self.name}: calibration before the ADC is ready",
+                            note=True)
+
+        def done():
+            self._cal = None
+            self.regs[0x08] = self.regs.get(0x08, 0) & ~4
+            d = self.regs.get(0x58, 0) & 4                          # CALDIF: the factor for differential inputs
+            self.regs[0x54] = self.regs.get(0x54, 0) & ~(0x7F0000 if d else 0x7F) | (0x400000 if d else 0x40)
+        cycles = self.CAL_CLOCKS * (self._divider(m.bus.get("RCC").regs.get(0x2C, 0)) or 1)
+        self._cal = m.clock.at(max(m.now(), self._ready) + cycles, done, self.name + "-cal")
 
     # -- external triggers
     def _source(self, injected: int):
@@ -1600,54 +2005,169 @@ class Adc(Base):
         # a stopped timer cancels this event, except a one-pulse one that stops itself with this update
         if not self.regs.get(0x08, 0) & 1 or not src:
             return
-        if injected or self.conv_event is None:     # else: continuous and already running
-            self._convert(injected=bool(injected))
+        self._convert(injected)
         self._schedule_trigger(injected, src)
 
-    def _watch(self, ch: int, val: int, enable: int) -> None:
+    def _watch(self, ch: int, val: int, enable: int) -> bool:
         """Analog watchdog: compare a converted value if ``enable`` (CTRL1) is on for its group."""
         c1 = self.regs.get(0x04, 0)
         if c1 & enable and not (c1 & 0x200 and c1 & 0x1F != ch) and \
                 not self.regs.get(0x28, 0) & 0xFFF <= val <= self.regs.get(0x24, 0) & 0xFFF:
             self.regs[0x00] = self.regs.get(0x00, 0) | 1
+            return True
+        return False
 
-    def _convert(self, injected: bool = False) -> None:
-        c1 = self.regs.get(0x04, 0)
-        if injected:
-            jl = ((self.regs.get(0x38, 0) >> 20) & 3) + 1
-            for i in range(jl):
-                ch = (self.regs.get(0x38, 0) >> (5 * (4 - jl + i))) & 0x1F
-                self.regs[0x3C + 4 * i] = val = self.sample(ch)
-                self._watch(ch, val, 1 << 22)
-            self.regs[0x00] = self.regs.get(0x00, 0) | 0x4 | 0x8 | 0x40
-            self.update_irq()
+    def _convert(self, injected: int = 0) -> None:
+        """A start of a group: its samples now, its results when the conversions are over."""
+        m, now = self.m, self.m.now()
+        if self._conv[injected] is not None:
+            # assumed: the manual does not say what a trigger does during a conversion
+            if m.strict and (injected or not self.regs.get(0x08, 0) & 2):
+                m.violation("adc", f"{self.name} busy {injected}", f"{self.name} is started again before its conversion is "
+                            "over: taken as lost", note=True)
             return
-        seq = self.sequence()
-        dma_on = self.regs.get(0x08, 0) & (1 << 8)
-        taken = False
-        for ch in seq:
-            val = self.sample(ch)
-            self.regs[0x4C] = val
-            if c1 & (1 << 23):
-                self._watch(ch, val, 1 << 23)
-            if dma_on and self.dma is not None:
-                taken = self.dma.active() and self.dma.ndtx > 0
-                self.dma.push(val)
-        # the DMA's read of DAT clears ENDC, like the CPU's
-        self.regs[0x00] = self.regs.get(0x00, 0) & ~2 | (0x30 if taken else 0x32)
-        if c1 & 0xE0 or self.regs.get(0x58, 0) & 0x300:
+        chans, cycles = self._sequences()[injected]
+        if m.strict:
+            if self.regs.get(0x58, 0) & 0x10 and not self._divider(self._plan_cfg2):
+                return                                              # no clock
+            if now < self._ready:
+                m.violation("adc", self.name + " start early", f"{self.name} is started before it is ready", note=True)
+            if not self.regs.get(0x04, 0) & 0x100 and self.regs.get(0x38 if injected else 0x2C, 0) & \
+                    (0x300000 if injected else 0xF00000):
+                m.violation("adc", f"{self.name} scan {injected}", f"{self.name} has a sequence of several channels, but scan "
+                            "mode is off: taken as one conversion", note=True)
+        start, other = max(now, self._ready, self._cal.when if self._cal else 0), self._conv[1 - injected]
+        if other is not None:
+            if injected:                                            # the regular group waits meanwhile
+                other.cancel()
+                self._conv[0] = m.clock.at(other.when + cycles, other.fn, other.name)
+            else:
+                start = max(start, other.when)
+        vals = [self.sample(ch) for ch in chans]
+        self.regs[0x00] = self.regs.get(0x00, 0) | (8 if injected else 0x10)
+        end = (lambda: self._injected_end(chans, vals)) if injected else (lambda: self._regular_end(chans, vals))
+        self._conv[injected] = m.clock.at(start + cycles, end, self.name)
+
+    def _injected_end(self, chans, vals) -> None:
+        self._conv[1] = None
+        regs, drop = self.regs, 6 - 2 * (self.regs.get(0x58, 0) & 3)
+        left = regs.get(0x08, 0) & 0x800
+        for i, (ch, val) in enumerate(zip(chans, vals)):
+            val >>= drop
+            self._watch(ch, val, 1 << 22)
+            val -= regs.get(0x14 + 4 * i, 0) & 0xFFF
+            regs[0x3C + 4 * i] = (val << 3 + drop if left else val) & 0xFFFF    # bits 15 (14) up: the sign
+        # ENDC comes with either group; that ENDCA does too is what its description says, another table does not
+        regs[0x00] = regs.get(0x00, 0) | 0x66
+        self.update_irq()
+
+    def _regular_end(self, chans=None, vals=None, times: int = 1) -> None:
+        """The regular group is converted (``times``: so often since the last call)."""
+        when = self._conv[0].when
+        self._conv[0], self._due = None, 0
+        regs = self.regs
+        c1, c2, res = regs.get(0x04, 0), regs.get(0x08, 0), regs.get(0x58, 0) & 3
+        if vals is None:                                            # continuous
+            chans = self._sequences()[0][0]
+            vals = [self.sample(ch) for ch in chans]
+        if res != 3:
+            vals = [v >> 6 - 2 * res for v in vals]
+        aborted = False
+        if c1 & (1 << 23):
+            for i, ch in enumerate(chans):
+                if self._watch(ch, vals[i], 1 << 23) and c1 & 0x140 == 0x140:
+                    # scan mode with the watchdog's interrupt on: the scan ends here (that ENDC does not
+                    # come, and that the next start begins with the first channel, is assumed)
+                    vals, aborted = vals[:i + 1], True
+                    if self.m.strict:
+                        self.m.violation("adc", self.name + " abort", f"{self.name}: the analog watchdog's interrupt ends "
+                                         "the scan; what follows is not documented", note=True)
+                    break
+        if c2 & 0x800:                                              # left-aligned (below 12 bits: assumed)
+            vals = [v << 10 - 2 * res for v in vals]
+        regs[0x4C] = vals[-1]
+        dma, taken = self.dma if c2 & 0x100 else None, False
+        if dma is not None and dma.active() and dma.ndtx:
+            if times > 1:
+                if times > 2 * dma.total:                           # the same, short of some full turns of the buffer
+                    times = dma.total + times % dma.total
+                vals = vals * times
+            # the DMA's read of DAT clears ENDC, like the CPU's
+            taken = bool(dma.cfg() & 0x20) or dma.ndtx >= len(vals)
+            dma.push_many(vals)
+        regs[0x00] = regs.get(0x00, 0) & ~2 | (0x20 if taken or aborted else 0x22) | (0x10 if c2 & 3 == 3 else 0)
+        if c1 & 0xE0 or regs.get(0x58, 0) & 0x300:
             self.update_irq()
-        if self.regs.get(0x08, 0) & 2 and self.conv_event is None:  # continuous: refresh every ms
-            def again():
-                self.conv_event = None
-                if self.regs.get(0x08, 0) & 3 == 3:
-                    self._convert()
-            self.conv_event = self.m.clock.after_ms(1, again, self.name)
+        if c2 & 3 == 3:
+            cycles = self._sequences()[0][1]
+            floor = self.m.clock.us_to_cycles(self.BATCH_US[not self.m.strict])
+            n = 1
+            if cycles < floor:
+                n = -(-floor // cycles)
+                if dma is None:
+                    self._due = when + cycles
+            self._conv[0] = self.m.clock.at(when + n * cycles, lambda: self._regular_end(times=n), self.name)
+
+    def _hurry(self) -> None:
+        """A result of a slowed-down continuous conversion was fetched: the next one comes at its own time."""
+        ev, now, cycles = self._conv[0], self.m.now(), self._sequences()[0][1]
+        when, self._due = self._due, 0
+        if when <= now:
+            when += ((now - when) // cycles + 1) * cycles
+        if ev is not None and when < ev.when:
+            ev.cancel()
+            self._conv[0] = self.m.clock.at(when, self._regular_end, self.name)
 
     def dma_to_memory(self, ch) -> None:
         self.dma = ch
-        if self.regs.get(0x08, 0) & 1 and self._source(0) is None:
-            self._convert()
+
+
+# --------------------------------------------------------------------------- DAC
+class Dac(Base):
+    """DAC: what is written to a holding register reaches the output (DATOx) at
+    once, or with the trigger on (CTRL.TxEN) when that comes.  Of the triggers only
+    the software's is modelled.  Noise and triangle wave (WxEN) are not: the
+    B2500 leaves the noise on with its amplitude of one count."""
+
+    #: holding registers: offset -> (channel, position, bits missing below 12) of the values in it
+    HOLD = {0x08: ((0, 0, 0),), 0x0C: ((0, 4, 0),), 0x10: ((0, 0, 4),),
+            0x14: ((1, 0, 0),), 0x18: ((1, 4, 0),), 0x1C: ((1, 0, 4),),
+            0x20: ((0, 0, 0), (1, 16, 0)), 0x24: ((0, 4, 0), (1, 20, 0)), 0x28: ((0, 0, 4), (1, 8, 4))}
+
+    def reset(self):
+        super().reset()
+        self.hold = [0, 0]
+
+    def write32(self, off, v):
+        if off in (0x2C, 0x30):                     # outputs: read-only
+            return
+        fields = self.HOLD.get(off)
+        if off == 0x04:                             # SOTTR: cleared by the hardware
+            for k in (0, 1):
+                c = self.regs.get(0x00, 0) >> 16 * k
+                if v >> k & 1 and c & 4:
+                    if c & 0x38 == 0x38:
+                        self.regs[0x2C + 4 * k] = self.hold[k]
+                    elif self.m.strict:
+                        self.m.violation("dac", f"DAC{k + 1} trigger", f"DAC{k + 1}: software trigger, but another one is "
+                                         "selected")
+            return
+        self.regs[off] = v
+        if fields:
+            for k, pos, low in fields:
+                self.hold[k] = (v >> pos & 0xFFF >> low) << low
+        elif off != 0x00:
+            return
+        for k in (0, 1):
+            c = self.regs.get(0x00, 0) >> 16 * k
+            hardware = c & 5 == 5 and c & 0x38 != 0x38
+            if hardware:
+                self.m.bus.note(self, 0x00, "trigger", v)
+                if self.m.strict:
+                    self.m.violation("unmodelled", f"DAC{k + 1}", f"DAC{k + 1}: marsemu does not model its hardware "
+                                     "triggers and updates the output at once", note=True)
+            if hardware or not c & 4:
+                self.regs[0x2C + 4 * k] = self.hold[k]
 
 
 # --------------------------------------------------------------------------- I2C
@@ -1917,6 +2437,8 @@ class Spi(Base):
     def __init__(self, machine, name, base):
         self.device: Optional[SpiDevice] = None
         self.dma_rx = self.dma_tx = None
+        #: when the DMA's last frame ends (N32G45x: BUSY until then), 0 if none is on the line
+        self._busy = 0
         super().__init__(machine, name, base)
         self.register_levels()
 
@@ -1924,6 +2446,7 @@ class Spi(Base):
         super().reset()
         self.regs[0x08] = 0x02
         self.dma_rx = self.dma_tx = None
+        self._busy = 0
 
     def frame_cycles(self) -> int:
         """Core cycles per 8-bit frame, from CTRL1.BR and the N32's APB prescaler."""
@@ -1944,7 +2467,7 @@ class Spi(Base):
             self.regs[0x08] = self.regs.get(0x08, 0) & ~1
             return self.regs.get(0x0C, 0)
         if off == 0x08:
-            return self.regs.get(0x08, 0) | 2
+            return self.regs.get(0x08, 0) | (0x82 if self._busy else 2)
         return self.regs.get(off, 0)
 
     def write32(self, off, v):
@@ -1967,17 +2490,26 @@ class Spi(Base):
             self.regs[0x08] = self.regs.get(0x08, 0) | 3
         self.update_irq()
 
+    def dma_ahead(self) -> int:
+        """See :meth:`Usart.dma_ahead`."""
+        return 2 * self.frame_cycles()
+
     def dma_from_memory(self, ch, data: bytes) -> Optional[int]:
         self.dma_tx = ch
         if not self.regs.get(0x04, 0) & 2:      # TDMAEN off: no requests yet
             return None
         out = bytes(self.device.xfer(b) for b in data) if self.device else b"\xff" * len(data)
-        gen = ch.gen
+        stops, clock = ch.stops, self.m.clock
+        delay = self.frame_cycles() * len(data)
+        if ch.dma.N32:
+            delay += max(0, self._busy - clock.cycles)
+            self._busy = until = clock.cycles + delay
 
         def end():
-            if ch.gen == gen:
+            if ch.dma.N32 and self._busy == until:
+                self._busy = 0
+            if ch.stops == stops:
                 self._received(out)
-        delay = self.frame_cycles() * len(data)
         self.m.clock.after(delay, end, self.name + "-dma")
         return delay
 
@@ -2496,7 +3028,7 @@ class Wwdg(Base):
 
 CLASSES = {
     "RCC": Rcc, "FLASH": FlashCtl, "EXTI": Exti, "DMA1": Dma, "DMA2": Dma, "IWDG": Iwdg, "RTC": Rtc,
-    "CRC": Crc, "PWR": Pwr, "QSPI": Qspi, "BKP": Bkp, "WWDG": Wwdg,
+    "CRC": Crc, "DAC": Dac, "PWR": Pwr, "QSPI": Qspi, "BKP": Bkp, "WWDG": Wwdg,
     "CAN1": Can, "CAN2": Can,
 }
 for _n in ("USART1", "USART2", "USART3", "UART4", "UART5", "UART6", "UART7"):

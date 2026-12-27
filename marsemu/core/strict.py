@@ -11,7 +11,9 @@ device.  In strict mode (N32G45x boards, ``Emulator(strict=True)``, ``--strict``
 * a peripheral whose clock is off ignores writes and reads as 0, and a pulse on
   its reset bit resets it;
 * the serial ports send only with their transmitter on, garble what goes over a
-  line whose other end has another baud rate, and lose bytes that nobody reads.
+  line whose other end has another baud rate, and lose bytes that nobody reads;
+* DMA channels, ADCs and the DAC do nothing without the mapping, the request bit,
+  the clock or the trigger they need.
 
 Each is an entry of :meth:`marsemu.core.machine.Machine.violations`; an access to
 a peripheral without its clock is only a note there, as shipped firmware makes
