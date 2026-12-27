@@ -89,6 +89,42 @@ def test_v1_pass_through_leaves_the_battery_alone(b2500_bench):
     assert b.pack_power() == pytest.approx(-p.STANDBY_W, abs=0.1)
 
 
+@pytest.mark.parametrize("pins", [(12,), (7,), (7, 12)])
+def test_v1_pv2_has_one_operating_point(b2500_bench, pins):
+    """One panel: its voltage is the output's while it passes through, and it
+    gives its power once, whatever is switched on."""
+    b = b2500_bench("b2500-v1", pv=[0, 300])
+    b.pins(*pins)
+    p, through = b.plant, 12 in pins
+    peak = 0.0
+    for _ in range(600):
+        b.run(0.1)
+        assert p.out[1].power + p.pv[1].power <= 301
+        peak = max(peak, p.pv_power[1])
+    st = p.status()
+    assert peak > 290 and st["pv_w"][1] > 280 and st["passthrough"] is through
+    if through:
+        assert st["pv_w"][1] == st["out_w"][1] and st["pv_v"][1] == st["out_v"][1] < 40
+        assert b.pack_power() == pytest.approx(-p.STANDBY_W, abs=0.1)
+    else:
+        assert st["out_w"][1] == 0 and b.pack_power() == pytest.approx(300 * 0.97 - 4, abs=2)
+    assert p._sample("ADC2", 5) == v_to_adc(p.pv[1].v)
+    assert p._sample("ADC2", 12) == pv_i_to_adc(p.pv[1].i, 8.0), "what this sensor sees in pass-through is not known"
+
+
+def test_v1_pv2_moves_between_pass_through_and_its_converter(b2500_bench):
+    b = b2500_bench("b2500-v1", pv=[0, 300])
+    b.pins(12)
+    b.run(60)
+    b.pins(7)
+    b.run(2)
+    st = b.plant.status()
+    assert st["out_w"][1] == 0 and st["pv_w"][1] == pytest.approx(300, abs=1) and b.pack.current_a > 5
+    b.pins(7, 12)
+    b.run(0.1)
+    assert b.plant.pv[1].i == 0 and b.pack.current_a < 0, "the converter gets nothing at once"
+
+
 def test_whole_device_runs_on_a_synthetic_image(b2500_image):
     from marsemu.plant.b2500 import B2500
     d = B2500(b2500_image, pv=[300, 0], pack=pack(0.37), extension_packs=1, control_kwargs={"profile": "b2500-v3"})

@@ -623,8 +623,12 @@ class B2500Plant:
         dt = self.dt
         self._read_refs()
         vb = self.pack.voltage
+        through = self.passthrough_on
         for c in self.pv:
-            c.step(dt, vb)
+            if not (through and c is self.pv[1]):
+                c.step(dt, vb)
+        if through:
+            self.pv[1].i = 0.0                        # the panel hangs on output 2, not on its converter
         solar = sum(c.dc_power for c in self.pv)
         # no pack to discharge: the outputs share what the PV leaves
         spare = math.inf if self._packs(charge=False) else max(0.0, solar - self.STANDBY_W)
@@ -632,6 +636,8 @@ class B2500Plant:
             dc_max = spare / (len(self.out) - k)
             o.step(dt, vb, dc_max) if self.v1 else o.step(dt, dc_max)
             spare += o.dc_power
+        if through:
+            self.pv[1].v = self.out[1].v              # one panel, one voltage
         used = self.STANDBY_W - sum(o.dc_power for o in self.out)
         if solar > used and not self._packs(charge=True):
             for c in self.pv:                         # no pack to charge: the converters back off to what is used
@@ -674,12 +680,22 @@ class B2500Plant:
             a.set_peak(w)
 
     @property
+    def passthrough_on(self) -> bool:
+        """v1: the PV2 panel is feeding output 2 directly (PB12), past its converter."""
+        return self.v1 and self.out[1].passthrough is not None and self.arrays[1].isc > 0
+
+    @property
+    def pv_power(self) -> List[float]:
+        """What each panel gives, W, to its converter or straight to output 2."""
+        return [self.pv[0].power, self.out[1].power if self.passthrough_on else self.pv[1].power]
+
+    @property
     def ac_power(self) -> float:
         return sum(inv.ac_power for inv in self.inverters)
 
     def status(self) -> dict:
         return {
-            "pv_w": [round(c.power, 1) for c in self.pv],
+            "pv_w": [round(w, 1) for w in self.pv_power],
             "pv_v": [round(c.v, 2) for c in self.pv],
             "pv_ref_v": [round(c.v_ref, 2) for c in self.pv],
             "pv_ilim_a": [round(c.i_lim, 2) for c in self.pv],
@@ -693,6 +709,7 @@ class B2500Plant:
             "i_a": round(self.pack.current_a, 2),
             "fets": self.afe.fets(),
             "afe_trips": sorted(self.afe.trips),
+            **({"passthrough": self.passthrough_on} if self.v1 else {}),
             **({"ext": [{"soc": round(q.soc * 100, 2), "pack_v": round(q.voltage, 2), "i_a": round(q.current_a, 2)}
                         for q in self.ext_packs]} if self.ext_packs else {}),
         }

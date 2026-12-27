@@ -429,6 +429,11 @@ marsemu b2500 FIRMWARE.bin --pv 300,300 --load 200
 | HMA V119–V220, V241–V255, HMJ V100 | `b2500-v2` | timers and PV charging (these builds have no CT support) |
 | HMB V121–V144 (v1 hardware) | `b2500-v1` | switched outputs and the PV2 pass-through relay |
 
+In v1 pass-through the PV2 panel hangs on output 2: its converter gets nothing,
+the PV2 voltage the firmware reads is the output's, and `status()` counts the
+panel's power once (`passthrough` says so). Whether the board's PV2 current
+sensor sees that power is not known; it reads 0 here.
+
 All of them start from the pack's state of charge: the profiles seed the
 settings record at 0x0803F000 the way the factory does, and the plant keeps
 the SOC there. Which ADC channel carries which signal depends on the build;

@@ -559,7 +559,7 @@ class B2500Session(DeviceSession):
 
     def _sample(self) -> dict:
         afe = self.plant.afe
-        return {"pv": round(sum(c.power for c in self.plant.pv), 1), "bal": bool(afe.balancing())}
+        return {"pv": round(sum(self.plant.pv_power), 1), "bal": bool(afe.balancing())}
 
     def _set_ambient(self, c: float) -> None:
         self.plant.heatsink_c = c + 3.0
@@ -606,9 +606,9 @@ class B2500Session(DeviceSession):
         st, afe, d = self.plant, self.plant.afe, self.dev
         return {
             "heatsink": round(st.heatsink_c, 1),
-            "pv": [{"avail": round(a, 1), "w": round(c.power, 1), "v": round(c.v, 2), "a": round(c.i, 3),
+            "pv": [{"avail": round(a, 1), "w": round(w, 1), "v": round(c.v, 2), "a": round(c.i, 3),
                     "v_ref": round(c.v_ref, 2), "i_lim": round(c.i_lim, 2), "on": bool(c.enabled)}
-                   for a, c in zip(self.sun, st.pv)],
+                   for a, c, w in zip(self.sun, st.pv, st.pv_power)],
             "out": [{"w": round(o.power, 1), "v": round(o.v, 2), "a": round(o.i, 3),
                      "i_lim": round(o.i_lim, 3), "on": bool(o.enabled)} for o in st.out],
             "inv": [{"v_set": round(i.v_set, 2)} for i in st.inverters],
