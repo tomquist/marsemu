@@ -729,6 +729,8 @@ class B2500Plant:
             return "channels are inputs"
         if not mode & 0x40 or not mode & 0x4000:        # OCxMD 0-3; 4 and 5 force a level
             return "no PWM mode"
+        if not mode & 0x2020:                           # both forced: the counter does not matter
+            return None
         if not tim._top():
             return "auto-reload is 0"
         hz = self.m.clock.hz / (tim.period() * (1 + tim.centre))

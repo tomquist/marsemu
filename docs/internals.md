@@ -154,9 +154,10 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   address at which it knows no peripheral is a note.
 * *power stage* (B2500): an enable pin counts only as an output of the port, and
   a PV converter only while the timer that makes its references runs with its
-  channels and outputs on, in a PWM mode, at 1 kHz or more (assumed limit; the firmware uses 36 kHz).
+  channels and outputs on, in a PWM mode at 1 kHz or more (assumed limit; the firmware uses 36 kHz) or forced to a level.
 * *timers*: bits that `BKDT.LCKCFG` locks, and a channel's direction while it is on, keep
-  their values. Input capture, a slave mode or a break input is a note: nothing drives them.
+  their values, as does `LCKCFG` after the first write to `BKDT`; no switch to centre-aligned
+  counting in a running timer. Input capture, a slave mode or a break input is a note: nothing drives them.
 
 An empty list is no proof that a firmware works on a device. Not covered: the time
 instructions take, alignment and

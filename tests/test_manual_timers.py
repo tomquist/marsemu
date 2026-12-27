@@ -101,6 +101,17 @@ def test_a_reload_value_of_0_stops_the_counter():
     assert t.read32(STS) & 1 and t.overflows == 2
 
 
+def test_a_reload_value_of_0_stops_a_counter_that_is_past_0():
+    m, t = tim("TIM3", (AR, 99), (DINTEN, 1), (CTRL1, 1))
+    pass_time(m, 40)
+    t.write32(AR, 0)
+    pass_time(m, 100_000)
+    assert t.read32(CNT) == 40 and t.read32(STS) == 0 and m.clock.next_deadline() is None
+    t.write32(AR, 99)
+    pass_time(m, 60)
+    assert t.read32(STS) & 1 and t.read32(CNT) == 0
+
+
 # ------------------------------------------------------------------ repetition counter
 @pytest.mark.parametrize("dinten", [0, 1])
 def test_an_update_comes_every_repcnt_plus_1_overflows(dinten):
@@ -235,6 +246,8 @@ def test_events_by_software():
     assert t.read32(STS) & 0x60 == 0x60 and pending("TIM1_TRG_COM")
     t.write32(EVTGEN, 0x80)
     assert t.read32(STS) & 0x80 and pending("TIM1_BRK") and not t.read32(BKDT) & 0x8000
+    m, t = tim("TIM6", (EVTGEN, 0xFE))                      # has only the update
+    assert t.read32(STS) == 0
 
 
 def test_what_waits_for_an_unmodelled_input_is_named():
@@ -280,6 +293,7 @@ def test_the_b2500s_references_are_duty_cycles(b2500_bench):
 @pytest.mark.parametrize("writes, why", [
     ([], None), ([(CCMOD2, 0x6000)], "no PWM mode"), ([(CCMOD2, 0x6061)], "channels are inputs"),
     ([(PSC, 7199), (EVTGEN, 1)], "a PWM of 5 Hz"), ([(AR, 0)], "auto-reload is 0"),
+    ([(CCMOD2, 0x5040), (AR, 0)], None),                    # forced levels need no counter
     ([(BKDT, 0x4000)], None)])
 def test_strict_mode_wants_a_real_pwm_for_a_converter(b2500_bench, writes, why):
     plant = b2500_bench().plant
@@ -309,9 +323,26 @@ def test_strict_mode_keeps_locked_bits():
     t.write32(CTRL2, 0x120)
     assert [t.read32(o) for o in (BKDT, CCMOD1, CCEN, CTRL2)] == [0x0320, 0x68, 1, 0x20]
     assert [v["kind"] for v in m.violations()] == ["timer"] * 4
+    t.write32(CCMOD2, 1)                                    # channel 3 is an input: its polarity is free
+    t.write32(CCEN, 1 | 0x200)
+    assert t.read32(CCEN) == 0x201 and len(m.violations()) == 4
     t.reset()
     t.write32(BKDT, 0x30)
     assert t.read32(BKDT) == 0x30
+
+
+def test_strict_mode_takes_the_lock_level_only_once():
+    m, t = tim("TIM8", (BKDT, 0x8000), (BKDT, 0x8000), strict=True)
+    assert m.violations() == []
+    t.write32(BKDT, 0x8300)
+    assert t.read32(BKDT) == 0x8000 and "keeps bits 0x300 " in m.violations()[0]["text"]
+
+
+def test_strict_mode_reports_centre_aligned_counting_set_in_a_running_timer():
+    m, t = tim("TIM1", (AR, 99), (CTRL1, 0x20), (CTRL1, 0x21), strict=True)
+    assert m.violations() == []
+    m, t = tim("TIM1", (AR, 99), (CTRL1, 1), (CTRL1, 0x21), strict=True)
+    assert "centre-aligned" in m.violations()[0]["text"]
 
 
 def test_strict_mode_keeps_ccxsel_while_the_channel_is_on():

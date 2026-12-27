@@ -1302,7 +1302,7 @@ class Timer(Base):
 
     def _check_top(self, count: int) -> None:
         self.past = False
-        self.past = count > self._top() and not self.down
+        self.past = count > self._top() and not self.down and not self._blocked()
 
     def _update_event(self) -> None:
         """The preloaded values take effect."""
@@ -1312,12 +1312,15 @@ class Timer(Base):
         """Bring the count and the flags up to now."""
         regs = self.regs
         ctrl = regs.get(0x00, 0)
-        if not ctrl & self.CEN or self._blocked():
+        if not ctrl & self.CEN:
+            return
+        leg = self._leg()
+        if leg <= 1 and self._blocked():
             return
         elapsed = self.m.clock.cycles - self.t0
         tick, last, flags = self._tick(), self._pos(regs.get(0x24, 0)), 0
         updis = self.MANUAL and ctrl & self.UDIS
-        while elapsed >= (length := tick * (leg := self._leg())):
+        while elapsed >= (length := tick * leg):
             n = elapsed // length
             if self.past:
                 n = 1
@@ -1350,7 +1353,7 @@ class Timer(Base):
                 if self.MANUAL:
                     every = self._repeat() + 1
                     self.rep = every - 1 - n % every
-            tick = self._tick()
+            tick, leg = self._tick(), self._leg()
             if self._blocked():
                 self.t0, elapsed = self.m.clock.cycles, 0
                 break
@@ -1456,6 +1459,11 @@ class Timer(Base):
         flags = 0
         if first <= last:
             top = self._top()
+            if not self.centre and not self.down and last <= top:       # the usual case, fast
+                for flag, ccr in self._compares():
+                    if first <= ccr <= last:
+                        flags |= flag
+                return flags
             for flag, ccr in self._compares():
                 at = self._position(ccr, top, self.down != other)
                 if at is not None and first <= at <= last:
@@ -1625,6 +1633,9 @@ class N32Timer(Timer):
     def _new_mode(self, old: int, new: int) -> None:
         top = self._top()
         self._drop_held()
+        if old & new & self.CEN and new & 0x60 and not old & 0x60 and self.m.strict:
+            self.m.violation("timer", f"{self.name}+camsel", f"{self.name}: switched to centre-aligned counting while "
+                             "it runs, which the manual does not allow")
         turned = (old ^ new) & 0x70 and self.CHANNELS.get(self.name, 4)
         if turned:
             self.centre = bool(new & 0x60)
@@ -1762,6 +1773,8 @@ class N32Timer(Timer):
 
     def _generate(self, v: int) -> None:
         """EVTGEN's events other than the update: compare, COM, trigger, break."""
+        if not self.CHANNELS.get(self.name, 4):             # TIM6 and TIM7 have none
+            return
         flags = v & 0x1E
         for ch in range(1, 5):
             if v >> ch & 1 and self.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3:
@@ -1783,14 +1796,16 @@ class N32Timer(Timer):
         lock = self.regs.get(0x44, 0) >> 8 & 3 if self.name in self.APB2_TIMERS else 0
         keep, why = 0, "locked by BKDT.LCKCFG"
         if off == 0x44:
-            if self.bkdt_written:                           # LCKCFG: once per reset
-                v = v & ~0x300 | old & 0x300
-            self.bkdt_written = True
             keep = 0x7CFF if lock > 1 else 0x70FF if lock else 0
+            if self.bkdt_written:                           # LCKCFG: once per reset
+                keep |= 0x300
+            self.bkdt_written = True
         elif off == 0x04:
             keep = 0x7F00 if lock else 0                    # OIx, OIxN
         elif off == 0x20:
-            keep = 0x2AAA if lock > 1 else 0                # CCxP, CCxNP
+            for i in range(4 if lock > 1 else 0):           # CCxP, CCxNP of the outputs
+                if not self.regs.get(0x18 + (i >> 1) * 4, 0) >> (i & 1) * 8 & 3:
+                    keep |= 0xA << 4 * i
         else:
             for i in (0, 1):
                 n = i + (2 if off == 0x1C else 0)
