@@ -1721,6 +1721,11 @@ class SpiNorFlash(SpiDevice):
         self.wel = False
         self.selected = False
         self.dirty = False
+        #: how long an erase or a page program keeps the BUSY bit set (0: done at once);
+        #: while busy only the status registers can be read, other commands are ignored
+        self.erase_ms = 0.0
+        self.program_ms = 0.0
+        self._busy_until = 0
         if cs is not None:
             gpio, pin = cs
             gpio.watchers.append(lambda p, lvl: self._cs(lvl == 0) if p == pin else None)
@@ -1757,6 +1762,14 @@ class SpiNorFlash(SpiDevice):
             self._finish()
         self.cmd = []
 
+    @property
+    def busy(self) -> bool:
+        return self.m.clock.cycles < self._busy_until
+
+    def _start_busy(self, ms: float) -> None:
+        if ms:
+            self._busy_until = self.m.clock.cycles + self.m.clock.ms_to_cycles(ms)
+
     def _addr(self) -> int:
         return ((self.cmd[1] << 16) | (self.cmd[2] << 8) | self.cmd[3]) % len(self.mem)
 
@@ -1764,6 +1777,11 @@ class SpiNorFlash(SpiDevice):
         self.cmd.append(b)
         op = self.cmd[0]
         n = len(self.cmd)
+        if self.busy:
+            if op == 0x05:
+                return 0x01
+            if op != 0x35:
+                return 0xFF
         if op == 0x9F:
             return self.jedec[n - 2] if 2 <= n <= 1 + len(self.jedec) else 0xFF
         if op == 0x90:
@@ -1783,6 +1801,8 @@ class SpiNorFlash(SpiDevice):
 
     def _finish(self) -> None:
         op = self.cmd[0]
+        if self.busy:
+            return
         if op == 0x06:
             self.wel = True
         elif op == 0x04:
@@ -1793,11 +1813,13 @@ class SpiNorFlash(SpiDevice):
             self.mem[a:a + size] = b"\xff" * size
             self.wel = False
             self.dirty = True
+            self._start_busy(self.erase_ms)
             self._changed(a, size)
         elif op in (0xC7, 0x60) and self.wel:
             self.mem[:] = b"\xff" * len(self.mem)
             self.wel = False
             self.dirty = True
+            self._start_busy(self.erase_ms)
             self._changed(0, len(self.mem))
         elif op == 0x01 and len(self.cmd) >= 2 and self.wel:
             if len(self.cmd) >= 3:
@@ -1806,6 +1828,7 @@ class SpiNorFlash(SpiDevice):
         elif op in (0x02, 0x32):
             if self.wel and len(self.cmd) > 4:
                 self._changed(self._addr() & ~0xFF, 0x100)
+                self._start_busy(self.program_ms)
             self.wel = False
 
     def save(self) -> None:

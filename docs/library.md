@@ -128,6 +128,9 @@ N32G45x boards have a 4 MB serial NOR flash on the QSPI controller
 OTA images, the MQTT server configuration and the OTA URL slots there.  It
 starts erased; `--state-dir` keeps it as `qspiflash.bin`, and
 `--spi-flash QSPI=FILE` backs it with a file of your own.
+Erase and page program finish at once unless you set
+`emu.qspi_flash.erase_ms` and `emu.qspi_flash.program_ms`: the BUSY bit then
+stays set for that long (emulated time), and only the status registers answer.
 
 `plant/cosim.py` (lockstep timeline, CAN delivery at exact arrival times),
 `plant/canbus.py` and `plant/remote.py` (an MCU in its own process) are

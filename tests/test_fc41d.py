@@ -493,3 +493,40 @@ def test_qspi_flash_is_kept_in_the_state_dir(tmp_path):
     n32g45x.build(m2)
     attach_qspi_flash(m2, path=path, size=1 << 16)
     assert m2.read(0x90000010, 1) == b"\x42"
+
+
+def test_spi_nor_flash_stays_busy_for_the_configured_time():
+    from marsemu.periph.n32g45x import SpiNorFlash
+    m = Machine()
+    n32g45x.build(m)
+    fl = SpiNorFlash(m, size=1 << 16)
+    fl.erase_ms, fl.program_ms = 40.0, 2.0
+
+    def tx(*bs):
+        out = [fl.xfer(b) for b in bs]
+        fl._end()
+        return out
+
+    def busy():
+        return tx(0x05, 0)[1] & 1
+
+    tx(0x06)
+    tx(0x02, 0, 0x10, 0, 1, 2, 3)
+    assert busy()
+    assert tx(0x03, 0, 0x10, 0, 0)[4] == 0xFF  # reads are not answered while busy
+    tx(0x06)                                   # and write enable is ignored
+    m.advance(0.003)
+    assert not busy()
+    assert tx(0x03, 0, 0x10, 0, 0, 0, 0)[4:] == [1, 2, 3]
+    tx(0x20, 0, 0x10, 0)                       # so this erase does nothing
+    assert tx(0x03, 0, 0x10, 0, 0)[4] == 1
+    tx(0x06)
+    tx(0x20, 0, 0x10, 0)
+    m.advance(0.039)
+    assert busy()
+    m.advance(0.002)
+    assert not busy()
+    assert tx(0x03, 0, 0x10, 0, 0)[4] == 0xFF
+    tx(0x06)
+    tx(0xC7)                                   # chip erase takes erase_ms too
+    assert busy()
