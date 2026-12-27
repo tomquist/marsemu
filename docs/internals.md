@@ -49,8 +49,10 @@ uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matte
   `core/_guard.c`, a C callback that also counts the instructions in place of Unicorn's own
   counter, looks at every instruction before it runs. One hook in place of two keeps the run time about
   where it was (strict mode takes a few percent more). It is optional like the C2000 accelerator: without it the two CCR
-  traps and these checks of strict mode are missing (strict mode warns). Code in
-  external RAM is not checked.
+  traps and these checks of strict mode are missing (strict mode warns). Only code in the flash and the SRAM
+  at its main address is checked, not in external RAM or CCM RAM. Unicorn cannot stop inside an IT block: a fault there
+  is prepared by the hook, which keeps the registers and sends the block's loads and stores to an address without memory,
+  and is taken with the registers put back, as if the block had stopped at the instruction.
 * **Not modelled**: the MPU (no known image turns it on; strict mode lists it), imprecise bus faults (a store
   is always reported at its own instruction), `CCR.BFHFNMIGN`, DebugMonitor, writes to the active and pending bits of
   SHCSR, `SCR.SLEEPONEXIT`, `FPDSCR`, and access to the FPU for privileged code only (CPACR 0b01 counts as on).

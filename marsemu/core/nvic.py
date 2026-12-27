@@ -86,6 +86,7 @@ class Nvic(Peripheral):
         g.arm(G.LAZY, bool(self.fpccr & 1) and g.armed(G.LAZY))
         g.arm(G.FP_OFF, fpu_off)
         g.arm(G.FP, fpu_off or g.armed(G.LAZY))
+        g.arm(G.IT, strict or trap or g.armed(G.DIVIDE))
 
     def guard_privilege(self) -> None:
         """The firmware uses unprivileged code: from now on its accesses to system registers are bus errors."""

@@ -205,17 +205,18 @@ class Machine:
         self.uc.hook_add(UC_HOOK_MEM_FETCH_UNMAPPED, self._on_fetch_unmapped)
 
     # ------------------------------------------------------------- utilities
-    def violation(self, kind: str, key: str, text: str, note: bool = False) -> None:
+    def violation(self, kind: str, key: str, text: str, note: bool = False, pc: Optional[int] = None) -> None:
         """Strict mode: the firmware did something that does not work on the chip;
-        ``note``: shipped firmware does it too, with no harm."""
+        ``note``: shipped firmware does it too, with no harm; ``pc``: where, if not at the PC."""
         v = self._violations.get((kind, key))
         if v is not None and (note or not v["note"]):
             v["count"] += 1
             return
         # (a violation takes the place of a note)
-        self._violations[kind, key] = {"kind": kind, "text": text, "note": note, "count": 1, "pc": self.pc,
+        pc = self.pc if pc is None else pc
+        self._violations[kind, key] = {"kind": kind, "text": text, "note": note, "count": 1, "pc": pc,
                                        "t": round(self.clock.seconds, 6)}
-        log.log(logging.INFO if note else logging.WARNING, "strict: %s (pc=0x%08x)", text, self.pc)
+        log.log(logging.INFO if note else logging.WARNING, "strict: %s (pc=0x%08x)", text, pc)
 
     def is_ram(self, addr: int, size: int) -> bool:
         """Whether ``size`` bytes from ``addr`` are RAM that the board has."""
@@ -485,6 +486,8 @@ class Machine:
         their reset flags.  For a power-on make a new machine."""
         self.reset_count += 1
         self._rescan_unmask_exits()
+        if self.guard:
+            self.guard.rewatch()
         self._vectors.clear()
         for p in self.bus.peripherals.values():
             p.system_reset(why) if why else p.reset()
@@ -733,6 +736,8 @@ class Machine:
                 self.rw(A.UC_ARM_REG_CONTROL, want)
         self.rw(A.UC_ARM_REG_XPSR, (xpsr & ~0x1FF & ~(1 << 9)) | (1 << 24) | (0 if to_thread else (xpsr & 0x1FF)))
         self.rw(A.UC_ARM_REG_PC, vals[6] | 1)
+        if xpsr & IT_BITS and self.guard:
+            self.guard.resume_block(vals[6], xpsr)
         if self.exc_trace:
             log.debug("<- %s to 0x%08x", nv.name_of(done), vals[6])
         # tail-chain anything that became pending meanwhile
@@ -776,6 +781,9 @@ class Machine:
             self._enter(exc, lr)
 
     def _on_intr(self, uc, intno, _ud):
+        if self.guard and self.guard.state.saved:       # a fault comes before this instruction
+            uc.emu_stop()
+            return
         if intno == EXCP_EXCEPTION_EXIT:
             self._exception_return(self.pc | 1)
         elif intno == EXCP_SWI:
@@ -826,8 +834,7 @@ class Machine:
         g = self.guard
         if g is None or not g.state.hit:
             return False
-        hit, addr = g.state.hit, g.state.addr
-        g.state.hit = 0
+        hit, addr, pc = g.take_hit()
         if hit == G.FP:
             self._fault("floating-point instruction with the FPU off (CPACR)", USAGEFAULT, NOCP)
         elif hit == G.DIVIDE:
@@ -838,13 +845,17 @@ class Machine:
             if hit == G.CONTROL:
                 self.nvic.guard_privilege()
             else:
-                self.violation("memory", f"unaligned {self.pc:x}", f"unaligned access to a peripheral at "
-                               f"0x{addr:08x}: what it does is not defined")
-            g.state.skip = self.pc
+                self.violation("memory", f"unaligned {pc:x}", f"unaligned access to a peripheral at "
+                               f"0x{addr:08x}: what it does is not defined", pc=pc)
+            if self.pc == pc:               # else it was done, in an IT block
+                g.state.skip = pc
         return True
 
     def _cpu_error(self, e: UcError) -> None:
         """Unicorn cannot execute what is at the PC: raise the fault that it is."""
+        if self.guard and self.guard.state.saved:       # in an IT block: made to fail by the guard
+            self._checked()
+            return
         self.fault = f"{e} at pc=0x{self.pc:08x}"
         log.error("emulation error: %s", self.fault)
         if self.fault_policy == "stop":
@@ -867,6 +878,8 @@ class Machine:
         self._fault(f"bus error at 0x{nv.bfar:08x}", BUSFAULT, BFARVALID | PRECISERR)
 
     def _on_unmapped(self, uc, access, addr, size, value, _ud):
+        if self.guard and self.guard.state.saved:       # see _cpu_error
+            return False
         page = addr & ~0xFFF
         if self.strict:
             self._bus_error = addr
@@ -1316,10 +1329,11 @@ class Machine:
                     counter.start(pc | 1, 0 if self._exits_on else 1, insns)
                 except UcError as e:
                     self.running = False
+                    done = counter.value()
                     self._cpu_error(e)
                     if self._stop:
                         break
-                    clock.advance(budget)
+                    clock.advance(budget if done is None else max(1, min(done, insns)) * cpi)
                     break
                 self.running = False
                 done = counter.value()

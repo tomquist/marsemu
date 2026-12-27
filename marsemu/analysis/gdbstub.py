@@ -334,7 +334,8 @@ class GdbServer:
         self._stepping_over = pc
         try:
             m.counter.start(pc | 1, 0, 1)
-            m._checked()
+            if m._checked() and m.pc == pc and not m._stop:     # listed only: now it is done
+                m.counter.start(pc | 1, 0, 1)
         except UcError as e:
             log.warning("step: %s", e)
         finally:

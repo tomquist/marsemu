@@ -79,6 +79,55 @@ def test_other_unaligned_accesses_fault_with_unalign_trp_only(op, strict):
     assert taken(run(m)) == ([USAGE], UNALIGNED, 0x08000200)
 
 
+#: with r2 = RAM, r5 = RAM + 2, r6 = RAM + 1, r3 = 1, r7 = 2, lr = all ones, at 0x08000202:
+#: the address that makes the instruction fault with UNALIGN_TRP, or None
+ADDRESSES = [
+    ("strh r0,[r2,r3]", "d052", RAM+1),
+    ("ldrh r0,[r2,r3]", "d05a", RAM+1),
+    ("ldrsh r0,[r2,r3]", "d05e", RAM+1),
+    ("str r0,[r5,#4]", "6860", RAM+6),
+    ("ldrh r0,[r6,#2]", "7088", RAM+3),
+    ("ldr.w r0,[r2,#0x102]", "d2f80201", RAM+0x102),
+    ("ldr.w r0,[r2,r3,lsl #1]", "52f81300", RAM+2),
+    ("ldr r0,[r2,#-3]!", "52f8030d", RAM-3),
+    ("ldr r0,[r2,#3]!", "52f8030f", RAM+3),
+    ("ldr.w r0,[pc,#6]", "dff80600", 0x0800020A),
+    ("ldr.w r0,[pc,#-2]", "5ff80200", 0x08000202),
+    ("ldrex r0,[r5,#8]", "55e8020f", RAM+10),
+    ("ldrd r0,r1,[r5,#8]", "d5e90201", RAM+10),
+    ("ldrd r0,r1,[r5],#8", "f5e80201", RAM+2),
+    ("strd r0,r1,[r5,#-8]!", "65e90201", RAM-6),
+    ("vldr s0,[r5,#-8]", "15ed020a", RAM-6),
+    ("vldmia r5!,{s0}", "b5ec010a", RAM+2),
+    ("ldrh r0,[r5]", "2888", None),
+    ("strh r0,[r5]", "2880", None),
+    ("ldrh r0,[r2,r7]", "d05b", None),
+    ("ldr r0,[r2,r7]", "d059", RAM+2),
+    ("ldrsh.w r0,[r5]", "b5f90000", None),
+    ("strh.w r0,[r6,#0x101]", "a6f80101", None),
+    ("ldr r0,[r2],#1", "52f8010b", None),
+    ("ldr.w r0,[r2,r3,lsl #2]", "52f82300", None),
+    ("ldrex r0,[r2,#4]", "52e8010f", None),
+    ("ldrexb r0,[r6]", "d6e84f0f", None),
+    ("tbb [r6,r3]", "d6e803f0", None),
+    ("ldrd r0,r1,[pc,#4]", "dfe90101", None),
+    ("vldr s0,[pc,#4]", "9fed010a", None),
+    ("vmov s2,s3,r0,r6", "46ec110a", None),
+    ("ldrh.w pc,[r2,#1]: a hint", "b2f801f0", None),
+]
+
+
+@needs_guard
+@pytest.mark.parametrize("name, op, addr", ADDRESSES, ids=[a[0] for a in ADDRESSES])
+def test_the_address_of_every_kind_of_load_and_store(name, op, addr):
+    m = cpu(NOP + op, RAM, 1, r5=RAM + 2, r6=RAM + 1, r7=2)
+    m.write(RAM - 8, bytes(24))
+    m.bus.write(CCR, 0x208)
+    run(m)
+    assert (m.nvic.active, m.nvic.cfsr) == (([USAGE], UNALIGNED) if addr else ([], 0))
+    assert addr is None or f"unaligned access to 0x{addr:08x} at pc=0x08000202" in m.fault
+
+
 @needs_guard
 def test_strb_and_aligned_accesses_pass_with_unalign_trp():
     m = cpu("1070" "1280", RAM + 1)                 # strb r0,[r2] ; strh r2,[r2]
@@ -98,6 +147,80 @@ def test_an_instruction_that_an_it_block_skips_does_not_fault():
 
 
 @needs_guard
+@pytest.mark.parametrize("op", [*ALWAYS.values(), *TRAPPED.values(), "90fbf3f0", "9058", "52f82200"],
+                         ids=[*ALWAYS, *TRAPPED, "sdiv", "ldr r0,[r2,r2]", "ldr.w r0,[r2,r2,lsl #2]"])
+@pytest.mark.parametrize("then", ["1360", "20b5", "1ded000a", "c4bf0127"],
+                         ids=["str r3,[r2]", "push {r5,lr}", "vldr s0,[sp]", "two blocks"])
+def test_a_fault_inside_an_it_block_leaves_everything_as_it_was(op, then):
+    # nop ; ittt eq ; moveq r5,#1 ; op ; then
+    m = cpu("00bf" "02bf" "0125" + op + then, RAM + 1, 0, xpsr=0x41000000, r0=7)
+    before, below = m.read(RAM, 32), m.read(SP - 0x40, 0x20)
+    m.bus.write(CCR, 0x218)
+    if then == "c4bf0127":                      # the block ends with the op: itt eq
+        m.load_flash(bytes.fromhex("04bf"), 0x202)
+    run(m)
+    active, cfsr, pc = taken(m)
+    assert active == [USAGE] and cfsr in (UNALIGNED, DIVBYZERO) and pc == 0x08000206
+    r0, _, r2, r3 = struct.unpack("<4I", m.read(m.reg("sp"), 16))
+    assert (r0, r2, r3, m.reg("r5"), m.reg("sp")) == (7, RAM + 1, 0, 1, SP - 0x20)
+    assert m.read(RAM, 32) == before and m.read(SP - 0x40, 0x20) == below and m.reg("s0") == 0
+    # the ITSTATE of the op, for the return to it
+    psr = m.r32(m.reg("sp") + 0x1C)
+    assert psr >> 8 & 0xFC | psr >> 25 & 3 == (8 if then == "c4bf0127" else 4)
+    assert [v["kind"] for v in m.violations()] == ["fault"]
+
+
+@needs_guard
+@pytest.mark.parametrize("cycles", range(1, 7))
+def test_a_slice_that_ends_inside_an_it_block_skips_no_check(cycles):
+    # nop ; itttt eq ; 2 x moveq r5,#1 ; ldrdeq r0,r1,[r2] ; moveq r5,#2
+    m = cpu("00bf" "01bf" "0125" "0125" "d2e90001" "0225", RAM + 1, xpsr=0x41000000)
+    run(m, cycles)
+    run(m)
+    assert taken(m) == ([USAGE], UNALIGNED, 0x08000208) and m.reg("r5") == 1
+
+
+@needs_guard
+@pytest.mark.parametrize("op", ["d550", "42f80350"])
+def test_an_index_register_does_not_bring_a_faulting_store_back_to_memory(op):
+    # it eq ; streq r5,[r2,r3]: r3 is large
+    m = cpu("08bf" + op, RAM + 1 - 0x2F000000 & 0xFFFFFFFF, 0x2F000000, r5=0x55, xpsr=0x41000000)
+    m.bus.write(CCR, 0x208)
+    m.write(0x20000000, bytes(0x1000))
+    run(m)
+    assert taken(m) == ([USAGE], UNALIGNED, 0x08000202) and m.read(0x20000000, 0x1000) == bytes(0x1000)
+
+
+@needs_guard
+def test_an_svc_after_a_fault_inside_an_it_block_is_not_taken():
+    # itt eq ; udiveq r0,r0,r3 ; svceq 0
+    m = cpu("04bf" "b0fbf3f0" + SVC0, xpsr=0x41000000)
+    m.bus.write(CCR, 0x210)
+    run(m)
+    assert taken(m) == ([USAGE], DIVBYZERO, 0x08000202) and not m.nvic.irq_count[SVC]
+
+
+@needs_guard
+def test_a_return_into_an_it_block_goes_on_with_it():
+    # The handler has an IT block of its own: cmp r3,r3 ; it eq ; nopeq.
+    # ittt eq ; vmoveq.f32 s0,#1.0 ; vmoveq.f32 s1,#1.0 ; ldrdeq r4,r5,[r2,#4]; the handler turns the
+    # FPU on: str r3,[r6] ; bx lr
+    m = cpu("02bf" "b7ee000a" "f7ee000a" "d2e90145", RAM + 1, 0xF00000, fpu=False,
+            handler="9b42" "08bf" "00bf" "3360" + BX_LR, r6=CPACR, r5=9, xpsr=0x41000000)
+    run(m, 1000)
+    assert m.reg("s0") == m.reg("s1") == 0x3F800000 and m.reg("r5") == 9
+    assert m.nvic.cfsr == NOCP | UNALIGNED
+    assert "unaligned access to 0x20000105 at pc=0x0800020a" in m.fault
+
+
+@needs_guard
+def test_an_unaligned_peripheral_access_inside_an_it_block_is_listed_once():
+    # ite eq ; ldreq r0,[r2] ; movne r4,#1 ; ldr r1,[r2]
+    m = run(cpu("0cbf" "1068" "0124" "1168", 0x40021001, xpsr=0x41000000))
+    assert [(v["pc"], v["count"]) for v in m.violations()] == [(0x08000202, 1), (0x08000206, 1)]
+
+
+@needs_guard
 def test_code_in_ram_is_checked_too():
     m = cpu("1047", 0x20000201)                     # bx r2
     m.write(0x20000200, bytes.fromhex("d3e90001") + SPIN)       # ldrd r0,r1,[r3]
@@ -106,11 +229,12 @@ def test_code_in_ram_is_checked_too():
 
 
 @needs_guard
-def test_an_unaligned_access_to_a_peripheral_is_listed_and_done():
-    m = run(cpu("1068" "0124", 0x40021001))         # ldr r0,[r2] ; movs r4,#1
+@pytest.mark.parametrize("addr", [0x40021001, 0xE000ED15])
+def test_an_unaligned_access_to_a_peripheral_is_listed_and_done(addr):
+    m = run(cpu("1068" "0124", addr))               # ldr r0,[r2] ; movs r4,#1
     assert m.reg("r4") == 1 and m.nvic.active == []
     v, = m.violations()
-    assert "0x40021001" in v["text"] and not v["note"] and v["pc"] == 0x08000200
+    assert f"0x{addr:08x}" in v["text"] and not v["note"] and v["pc"] == 0x08000200
 
 
 # ------------------------------------------------------------------ division, FPU
@@ -219,6 +343,12 @@ def test_an_exception_return_clears_faultmask():
     assert m.nvic.cfsr == UNDEFINSTR and m._locked is None       # the UDF reached a handler
 
 
+def test_a_fault_costs_no_more_time_than_the_instructions_took():
+    m = cpu("1068", 0x30000000)                     # ldr r0,[r2]
+    m.run(cycles=10_000, until=lambda: m.nvic.active)
+    assert m.nvic.active == [BUS] and m.clock.cycles < 10
+
+
 def test_a_disabled_fault_escalates_and_keeps_its_cause():
     m = run(cpu(UDF, enabled=False))
     assert taken(m) == ([HARD], UNDEFINSTR, 0x08000200) and m.nvic.hfsr == FORCED
@@ -318,6 +448,34 @@ def test_a_bad_stack_on_exception_return():
     assert m.nvic.cfsr & UNSTKERR and (m._locked or m.nvic.active == [HARD])
 
 
+def test_a_bad_stack_of_a_hard_fault_escalates_the_stacking_fault_too():
+    m = run(cpu(UDF, sp=0x30000010, primask=1))     # BusFault, on but masked, is no more urgent
+    assert m.nvic.active == [HARD] and m.nvic.hfsr == FORCED and m.nvic.cfsr == UNDEFINSTR | STKERR
+    assert not m.nvic.pend_set
+
+
+def test_a_frame_in_the_flash_is_no_frame_in_strict_mode():
+    m = cpu(SVC0, 0x08000100, handler="9546" + BX_LR)            # mov sp,r2 ; bx lr
+    m.load_flash(struct.pack("<8I", 0, 0, 0, 0, 0, 0, 0x08000202, 1 << 24), 0x100)
+    run(m)
+    assert m.nvic.cfsr & UNSTKERR
+
+
+def test_a_return_from_an_exception_that_is_not_active():
+    m = run(cpu(SVC0, handler=NOP * 40 + BX_LR), 20)
+    assert m.nvic.active == [SVC]
+    m.nvic.active.clear()
+    assert run(m).nvic.cfsr == INVPC
+
+
+@pytest.mark.parametrize("ccr, sp", [(0x200, SP + 4), (0, SP)])
+def test_a_return_realigns_the_stack_only_with_stkalign(ccr, sp):
+    m = cpu(SVC0, r3=1 << 24 | 1 << 9, handler="0793" + BX_LR)   # str r3,[sp,#0x1c]
+    m.bus.write(CCR, ccr)
+    run(m)
+    assert m.nvic.active == [] and m.reg("sp") == sp
+
+
 @pytest.mark.parametrize("ccr, sp", [(0x200, SP - 8 - 0x20), (0, SP - 4 - 0x20)])
 def test_stkalign_aligns_the_frame_to_eight_bytes(ccr, sp):
     m = cpu(PUSH + SVC0 + NOP, handler="6c46" + BX_LR)           # push {r0} ; svc 0 - mov r4,sp ; bx lr
@@ -336,6 +494,16 @@ def test_unprivileged_code_cannot_reach_system_registers(op, reg):
     assert taken(m) == ([BUS], BFARVALID | PRECISERR, 0x08000204) and m.nvic.bfar == reg
     assert m.nvic.peek(reg - 0xE0000000) == before
     assert run(cpu(op, reg)).nvic.active == []
+
+
+@needs_guard
+def test_the_firmware_can_allow_unprivileged_code_the_stir():
+    STIR = 0xE000EF00
+    for ccr, reg, active in ((0x202, STIR, []), (0x200, STIR, [BUS]), (0x202, 0xE000ED10, [BUS])):
+        # ldr r0,[r2] (privileged) ; msr control,r3 ; str r5,[r2]
+        m = cpu("1068" "83f31488" "1560", reg, 1, r5=7)
+        m.bus.write(CCR, ccr)
+        assert run(m).nvic.active == active and m.nvic.pending[16 + 7] is (active == [])
 
 
 def test_unprivileged_code_cannot_unmask():
@@ -388,3 +556,35 @@ def test_without_the_c_extension_the_rest_still_works(monkeypatch):
     m = run(cpu(CPSID_I + SVC0))
     assert m.guard is None and m.nvic.active == [HARD] and m.nvic.hfsr == FORCED
     assert run(cpu("d2e90001", RAM + 1)).nvic.active == []       # ldrd: not checked
+
+
+# ------------------------------------------------------------------ the hook
+@needs_guard
+def test_an_exception_in_a_watch_function_ends_the_run():
+    m = cpu(NOP)
+
+    def fail():
+        raise KeyboardInterrupt
+    assert m.guard.watch(0x08000200, fail)
+    with pytest.raises(KeyboardInterrupt):
+        run(m)
+
+
+@needs_guard
+def test_an_idle_loop_is_found_in_code_that_came_later():
+    m = cpu(NOP + NOP)
+    m.set_idle_loop(0x08000204)                 # b . ; then nop ; b .-2 as a new program puts it there
+    m.load_flash(bytes.fromhex("00bf" "fde7"), 0x204)
+    m.reset()
+    run(m, 100_000)
+    assert m.idle_sleeps
+
+
+@needs_guard
+def test_a_gdb_step_gets_past_a_listed_access():
+    from marsemu.analysis.gdbstub import GdbServer
+    m = cpu("1068", 0x40021001)
+    g = GdbServer.__new__(GdbServer)
+    g.m = m
+    g._step()
+    assert m.pc == 0x08000202 and len(m.violations()) == 1
