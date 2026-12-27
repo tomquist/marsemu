@@ -306,7 +306,9 @@ def test_a_channel_answers_only_the_requests_mapped_to_it(adc, dma, ch, remap, o
     dma_setup(m, ch, P2M, 4, a.base + 0x4C, RAM, dma)
     a.write32(0x08, ADC_SW | ADC_DMA)
     us(m, 100)
-    assert (d.ch[ch].ndtx == 3) is ok and found(m) == ([] if ok else [("dma", False)])
+    assert (d.ch[ch].ndtx == 3) is ok
+    us(m, 100_000)                                          # until then a timer may still be set up to ask
+    assert found(m) == ([] if ok else [("dma", False)])
 
 
 def test_a_request_is_selected_only_with_the_remap_on_which_clears_the_selections():
@@ -666,3 +668,84 @@ def test_a_store_that_ends_a_slice_is_not_done_twice():
     tick()
     m.run(cycles=100_000)
     assert len(got) > 500 and got == list(range(1, len(got) + 1))
+
+
+# ------------------------------------------------------------------ the blocks together
+@pytest.mark.parametrize("disable", [False, True])
+@pytest.mark.parametrize("dma, ch, paddr, kind", [
+    ("DMA1", 3, 0x40000034, ("unmodelled", True)),          # TIM2_CCDAT1, but TIM2_UP is on channel 2
+    ("DMA2", 3, 0x40007408, ("unmodelled", True)),          # the DAC's own request, on the line of TIM6_UP
+    ("DMA1", 2, 0x40013804, ("dma", False))])               # USART1_DAT on the line of USART3_TX
+def test_a_channel_that_nobody_asks_is_listed(dma, ch, paddr, kind, disable):
+    m = strict()
+    m.running = True
+    m.bus.get("TIM2").write32(0x0C, 0x100)                  # asks on DMA1 channel 2 only
+    if ch == 2:
+        m.bus.get("TIM2").write32(0x0C, 0)
+    d = dma_setup(m, ch, M2P, 4, paddr, RAM, dma)
+    us(m, 1000)
+    assert found(m) == []
+    if disable:
+        d.write32(0x08 + 0x14 * (ch - 1), 0)
+    else:
+        us(m, 100_000)
+    assert found(m) == [kind]
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_timer_sets_the_pace_of_a_uart(late):
+    m = strict()
+    u, out = uart(m)
+    t = m.bus.get("TIM2")
+    t.write32(0x2C, 49_999)
+    if not late:
+        t.write32(0x0C, 0x100)
+    m.write(RAM, b"abcd")
+    dma_setup(m, 2, M2P & ~0x20, 4, u.addr_dat, RAM)        # TIM2_UP
+    t.write32(0x0C, 0x100)
+    t.write32(0x00, 1)
+    pass_time(m, 125_000)
+    assert out == [b"a", b"b"]
+    us(m, 100_000)
+    assert b"".join(out) == b"abcd" and found(m) == []
+
+
+def test_a_timer_whose_dma_writes_it_still_triggers_the_adc():
+    m = strict()
+    adc, t, at = adc_on(m), m.bus.get("TIM3"), []
+    adc.provider = lambda name, ch: at.append(m.clock.cycles - start)
+    t.write32(0x2C, 9999)
+    t.write32(0x04, 2 << 4)
+    t.write32(0x0C, 0x100)
+    dma_setup(m, 3, M2P | 0x20 | 0x500, 4, t.base + 0x34, RAM)
+    adc.write32(0x08, 1 | 1 << 20 | 4 << 17)                # T3_TRGO
+    t.write32(0x00, 1)
+    start = m.clock.cycles
+    pass_time(m, 45_000)
+    assert at == [10_000, 20_000, 30_000, 40_000]
+
+
+def test_dma_goes_on_after_a_reset_of_the_peripheral_alone():
+    m = strict()
+    rcc = m.bus.get("RCC")
+    u = m.bus.get("USART1")
+    dma_setup(m, 5, 0x81, 4, u.addr_dat, RAM)               # before the firmware's DeInit and Init
+    rcc.write32(0x0C, 1 << 14)
+    rcc.write32(0x0C, 0)
+    uart(m, ctrl3=0x40)
+    u.inject(b"ABCD")
+    pass_time(m, 6 * u.byte_cycles())
+    assert m.read(RAM, 4) == b"ABCD"
+    spi, got = m.bus.get("SPI1"), []
+    spi.device = type("Dev", (), {"xfer": lambda self, b: got.append(b) or b})()
+    dma_setup(m, 3, M2P, 4, SPI1_DAT, RAM)
+    rcc.write32(0x0C, 1 << 12)
+    rcc.write32(0x0C, 0)
+    spi.write32(0x00, 0x344)
+    spi.write32(0x04, 2)
+    assert bytes(got) == b"ABCD"
+    pass_time(m, spi.frame_cycles())
+    rcc.write32(0x0C, 1 << 12)                              # in the middle of the pass
+    rcc.write32(0x0C, 0)
+    pass_time(m, 10 * spi.frame_cycles())
+    assert spi.read32(0x08) == 2 and found(m) == []         # nothing of it arrives any more

@@ -72,7 +72,8 @@ names come from the vendor SVD files (`data/*.json`) and show up in traces.
 
 How exact the DMA, the ADC and the serial blocks are:
 
-* **DMA to a peripheral**: the model on the other end gets a transfer's bytes at
+* **DMA to a peripheral** (other than the N32G45x's I2C, which fetches its items one at a time
+  while the remaining count goes down): the model on the other end gets a transfer's bytes at
   its start (circular channels: half a buffer at a time), and the half and
   complete flags come after the bus time. The remaining count reads 0 from the
   start, in circular mode its value at the start of the current half. Peripherals that report
@@ -84,10 +85,12 @@ How exact the DMA, the ADC and the serial blocks are:
   transfer switches it off, item sizes and increments count (PINC on a peripheral's
   data register is only reported), memory-to-memory transfers take an assumed
   4 cycles per item. A channel answers the requests of its line in the manual's
-  table, or what CHSELx selects; others are only logged outside strict mode.
-  A timer's update and compare requests move an item each, to or from any register. Transfers
-  paced by the DAC, SDIO or QSPI, and those with another register than the data register of an
-  ADC or a serial block, do not happen: they are logged in `unmodelled()`.
+  table, or what CHSELx selects; outside strict mode the request of an ADC or a serial block is
+  served on another channel too, with a warning. A timer's update and compare requests move
+  an item each, to or from any register; for the data register of a serial block or ADC outside strict
+  mode only if the timer's request is on before the channel is. Transfers paced by the DAC, SDIO
+  or QSPI, and those with another register of an ADC or a serial block, do not happen: they
+  are logged in `unmodelled()`, 0.1 s after the start if a timer could still ask for the items.
 * **I2C** (N32G45x; the rules are those of its reference manual): a master with 7-bit
   addresses. Each start, stop and byte takes its time at the speed that `CLKCTRL` and the
   APB clock give, and raises its flags when it ends; two received bytes are held (`BSF`),
@@ -133,8 +136,9 @@ How exact the DMA, the ADC and the serial blocks are:
   the software trigger; hardware triggers (taken as immediate), noise and triangle wave are not modelled.
 * **ADC**: on the STM32s a sequence converts at once, and a continuous one is refreshed every
   millisecond. On the N32G45x a conversion takes the time that the sampling times, the
-  resolution and the ADC clock give; its samples are taken at the start of the sequence and
-  all results (with one ENDCA) come at its end. A continuous sequence shorter than 1 ms (strict
+  resolution and the ADC clock give; its samples are taken at the start of the sequence (in
+  continuous mode, from the second delivery on, when the results come; a batch repeats one
+  set of samples) and all results (with one ENDCA) come at its end. A continuous sequence shorter than 1 ms (strict
   mode: 0.1 ms) is delivered several at a time to the DMA, so its interrupts come once
   in that time; without DMA it keeps its pace as long as the results are read. Power-up
   (10 µs) and calibration take their time too. The end-of-conversion, injected and analog
@@ -397,10 +401,10 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
   the factory records so firmware never needs it.
 * The CH395 Ethernet controller is modelled for the Venus D only (`ch395=True`,
   see [interfaces](interfaces.md)); elsewhere such builds only see a register file.
-* Flash operations that the chip refuses (from memory of the STM32 manuals) are
-  carried out, with one warning each in the log: a store or an erase while the
-  flash is locked, a store without the program bit, or over a cell that was not
-  erased (a wild pointer, usually).
+* Outside strict mode, flash operations that the chip refuses are carried out, with one
+  warning each in the log: a store or an erase while the flash is locked, a store without
+  the program bit or of the wrong size, or over a cell that was not erased (a wild pointer,
+  usually). The rules are from the N32G45x's manual, for the STM32s from memory of theirs.
 * N32G45x: the low-power modes (STOP, STANDBY) are plain sleep; the LSE is ready at
   once (2 s on a device); the LSI cannot be measured with TIM5; a pin's own output or
   pull makes no EXTI edge; SAC, RNGC and the comparators' filter have no model; code

@@ -121,6 +121,7 @@ class ClockGate:
 
     def _written(self, off: Optional[int], old: int, new: int) -> None:
         """The RCC was written, or reset (``off`` None)."""
+        from ..periph.n32g45x import reset_peripheral
         if off is None or off in RESET_OF:
             self.m.bus.forget_routes()
             return
@@ -130,7 +131,7 @@ class ClockGate:
                 for name, (reg, bit) in CLOCKS.items():
                     if reg == en and new & ~old & 1 << bit and name in self.m.bus.peripherals \
                             and name not in NO_RESET:
-                        self.m.bus.get(name).reset()
+                        reset_peripheral(self.m.bus.get(name))
 
 
 def enable(machine, seed: int = 0) -> None:

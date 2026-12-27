@@ -506,6 +506,21 @@ def test_i2c_transmit_dma_that_waits_is_listed_only_without_its_request_bit(monk
     assert len(b.violations()) == listed
 
 
+def test_i2c_transmit_dma_that_is_done_is_not_listed(monkeypatch):
+    b = Bus(monkeypatch, strict=True)
+    b.w(CTRL2, 36 | 0x800)
+    b.address(0)
+    b.clear()
+    d, off = dma(b.m, 6, 0x80 | 0x10 | 1, 2, b.i2c.base + DAT)
+    b.bits(30)
+    assert len(b.slave.got) == 2 and not d.read32(off) & 1
+    d.write32(off, 0)
+    b.w(CTRL2, 36)
+    b.m.clock.cycles += b.m.clock.hz // 5
+    b.m.clock.run_due()
+    assert b.violations() == []
+
+
 # ------------------------------------------------------------------ SPI
 MASTER = 0x344                                              # SSMEN, SSEL, SPIEN, MSEL
 

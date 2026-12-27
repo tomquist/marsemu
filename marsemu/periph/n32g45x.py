@@ -1255,6 +1255,10 @@ class DmaChannel:
         #: how often it was disabled (a transfer that ends disables it without counting here)
         self.stops = 0
         self.ended = False          # disabled by the end of its transfer, not by the firmware
+        #: the peripheral whose own requests the channel answers
+        self.owner = None
+        #: lists a channel that nobody asks for an item, once that is certain
+        self._judge = None
 
     def cfg(self) -> int:
         return self.dma.regs.get(self.off, 0)
@@ -1312,6 +1316,7 @@ class DmaChannel:
 
     def _complete(self) -> None:
         """All items are transferred (not circular): on the N32 that also disables the channel."""
+        self._waiting = False
         if self.dma.N32:
             self.dma.regs[self.off] = self.cfg() & ~1
             self.ended = True
@@ -1349,6 +1354,7 @@ class DmaChannel:
         cfg, bus = self.cfg(), self.dma.m.bus
         if not cfg & 1 or cfg & 0x4000 or not self.ndtx:
             return
+        self._judge = None
         if not cfg & 0x10:
             self.push(bus.read(paddr, self.psize()))
             return
@@ -1370,6 +1376,7 @@ class DmaChannel:
             if self._bad_memory(addr):
                 return None
             raise
+        self._waiting = False
         self.pos += 1
         n -= 1
         self.dma.regs[self.off + 4] = n
@@ -1435,13 +1442,14 @@ class DmaChannel:
         owner = self.dma.m.bus.owner(self.paddr) if self.paddr else None
         if owner is not None and hasattr(owner, "_find"):  # page shared by several blocks
             owner = owner._find(self.paddr - owner.base) or owner
-        self._sink = None
+        self._sink = self.owner = self._judge = None
         if cfg & 0x4000:  # mem2mem
             if self.total:
                 self._copy()
             return
         if owner is None or self.dma.N32 and not self._served(owner):
             return
+        self.owner = owner
         if cfg & 0x10:  # memory -> peripheral
             self._sink = getattr(owner, "dma_from_memory", None)
             if self._sink is not None and self.total:
@@ -1452,43 +1460,57 @@ class DmaChannel:
                 src(self)
 
     def _served(self, owner) -> bool:
-        """Whether the requests of the peripheral at PADDR reach this channel (N32G45x)."""
+        """Whether the requests of the peripheral at PADDR itself reach this channel (N32G45x)."""
         cfg, m, me = self.cfg(), self.dma.m, f"{self.dma.name} channel {self.idx}"
         off, own = self.paddr - owner.base, getattr(owner, "DMA_REG", None)
-        if own is None and self._timed():
-            return False                        # the timer's requests move the items (request_item)
-        if off != own:
-            m.bus.note(owner, off, "DMA", 0)
-            if m.strict:
-                m.violation("unmodelled", f"{self.dma.name}.{self.idx}", f"{me} is set up for {owner.name} "
-                            f"{owner.reg_name(off)}: marsemu does not model such transfers", note=True)
-            return False
-        if m.strict and cfg & 0x40 and self.total > 1:
-            m.violation("dma", me + " pinc", f"{me} increments the address of {owner.name}'s data register")
-        req = owner.name if isinstance(owner, Adc) else owner.name + ("_TX" if cfg & 0x10 else "_RX")
-        if req not in _ALL_REQUESTS:
-            return True
-        lines, regs = DMA_REQUESTS[self.dma.name], self.dma.regs
-        if regs.get(0xA8, 0) & 1:
-            sel, names = regs.get(self.off + 0x10, 0) & 0x3F, " ".join(lines).split()
-            if sel < len(names) and names[sel] == req:
+        if off == own:
+            if m.strict and cfg & 0x40 and self.total > 1:
+                m.violation("dma", me + " pinc", f"{me} increments the address of {owner.name}'s data register")
+            req = owner.name if isinstance(owner, Adc) else owner.name + ("_TX" if cfg & 0x10 else "_RX")
+            if req not in _ALL_REQUESTS or req in self._requests():
                 return True
-        elif req in lines[self.idx - 1].split():
-            return True
-        text = f"{me} is set up for {req}, whose requests do not reach it"
-        if not m.strict:
-            log.warning(text)
-            return True
-        m.violation("dma", f"{me} {req}", text)
+            if self._timers_ask():
+                return False                    # a timer sets the pace (see request_item)
+            text = f"{me} is set up for {req}, whose requests do not reach it"
+            if not m.strict:
+                log.warning(text)
+                return True
+
+            def judge():
+                m.violation("dma", f"{me} {req}", text)
+        else:
+            if self._timers_ask():
+                return False
+
+            def judge():
+                m.bus.note(owner, off, "DMA", 0)
+                if m.strict:
+                    m.violation("unmodelled", f"{self.dma.name}.{self.idx}", f"{me} is set up for {owner.name} "
+                                f"{owner.reg_name(off)}: marsemu does not model such transfers", note=True)
+        if off != own and own is not None or not any(
+                q.startswith("TIM") and not q.endswith(("_TRIG", "_COM")) for q in self._requests()):
+            judge()
+            return False
+        # the firmware may turn a timer's requests on only after the channel
+        self._judge, gen = judge, self.gen
+
+        def check():
+            if gen == self.gen and self._judge is not None and not self._timers_ask():
+                self._judge()
+                self._judge = None
+        m.clock.after_ms(100, check, self.dma.name + "-check")
         return False
 
-    def _timed(self) -> bool:
-        """Whether a timer's update or compare requests can reach this channel (N32G45x)."""
+    def _requests(self) -> List[str]:
+        """The requests that reach this channel: those of its line, or the selected one (N32G45x)."""
         lines, regs = DMA_REQUESTS[self.dma.name], self.dma.regs
-        names = lines[self.idx - 1].split()
         if regs.get(0xA8, 0) & 1:
-            names = " ".join(lines).split()[regs.get(self.off + 0x10, 0) & 0x3F:][:1]
-        return any(q.startswith("TIM") and not q.endswith(("_TRIG", "_COM")) for q in names)
+            return " ".join(lines).split()[regs.get(self.off + 0x10, 0) & 0x3F:][:1]
+        return lines[self.idx - 1].split()
+
+    def _timers_ask(self) -> bool:
+        """Whether a timer's requests that reach this channel are on."""
+        return any(p.asks_dma(self) for p in self.dma.m.bus.peripherals.values() if isinstance(p, N32Timer))
 
     #: bus time per item of a memory-to-memory transfer, in cycles (assumed)
     COPY_CYCLES = 4
@@ -1553,6 +1575,9 @@ class DmaChannel:
 
     def stop(self) -> None:
         """The channel was disabled: nothing of its transfer happens any more."""
+        if self._judge is not None and not self._timers_ask():
+            self._judge()
+        self._judge = None
         self.gen += 1
         self.stops += 1
         self._waiting = False
@@ -1594,7 +1619,7 @@ class DmaChannel:
             if self.dma.m.strict:
                 def check():
                     owner = self._sink.__self__
-                    if gen == self.gen and self._waiting and getattr(owner, "dma_off", lambda: True)():
+                    if gen == self.gen and self._waiting and self.active() and getattr(owner, "dma_off", lambda: True)():
                         name = owner.name
                         self.dma.m.violation("dma", f"{self.dma.name}.{self.idx} {name}", f"{self.dma.name} channel "
                                              f"{self.idx} waits for {name}, which or whose transmit DMA is not enabled")
@@ -1631,6 +1656,17 @@ class DmaChannel:
             clock.after(delay - ahead, done, f"{self.dma.name}-ch{self.idx}")
         else:
             done()
+
+
+def reset_peripheral(p) -> None:
+    """Reset ``p`` alone, by its bit in the RCC or its own: the DMA goes on, and its
+    channels serve the next requests of ``p``."""
+    p.reset()
+    for name in ("DMA1", "DMA2"):
+        dma = p.m.bus.peripherals.get(name)
+        for ch in dma.ch[1:] if isinstance(dma, Dma) else ():
+            if ch.owner is p and ch.active() and ch.ndtx:       # none left: all of it was handed over
+                setattr(p, "dma_tx" if ch.cfg() & 0x10 else "dma_rx", ch)
 
 
 class Dma(Base):
@@ -2302,26 +2338,32 @@ class N32Timer(Timer):
                 if requests >> i & 1:
                     self._dma(i)
 
-    def _dma(self, i: int) -> None:
-        """Serve one request: an item, or a burst through DADDR."""
-        name, routes = self.DMA_REQUESTS[self.name]
-        dma, bus = self.m.bus.peripherals.get(name), self.m.bus
+    def _dma_channels(self, i: int) -> List[DmaChannel]:
+        """The channels that request ``i`` (update, compare 1-4) reaches."""
+        name, routes = self.DMA_REQUESTS.get(self.name, ("", ()))
+        dma = self.m.bus.peripherals.get(name)
         if dma is None or i >= len(routes) or routes[i] is None:
-            return
+            return []
         default, number = routes[i]
         if dma.regs.get(0xA8, 0) & 1:
-            channels = [c for c in dma.ch[1:] if dma.regs.get(c.off + 0x10, 0) & 0x3F == number]
-        else:
-            channels = [dma.ch[default]]
-        for c in channels:
+            return [c for c in dma.ch[1:] if dma.regs.get(c.off + 0x10, 0) & 0x3F == number]
+        return [dma.ch[default]]
+
+    def asks_dma(self, channel: DmaChannel) -> bool:
+        """Whether a request that is on (DINTEN) reaches ``channel``."""
+        on = self.regs.get(0x0C, 0) >> 8 & 0x1F
+        return bool(on) and any(on >> i & 1 and channel in self._dma_channels(i) for i in range(5))
+
+    def _dma(self, i: int) -> None:
+        """Serve one request: an item, or a burst through DADDR."""
+        for c in self._dma_channels(i):
             if not c.active():
                 continue
             if c.paddr == self.base + 0x4C:
                 dctrl = self.regs.get(0x48, 0)
                 for k in range((dctrl >> 8 & 0x1F) + 1):
                     c.request_item(self.base + 4 * ((dctrl & 0x1F) + k))
-            # blocks that move their DMA data themselves (USART, ADC, ...) make their own requests
-            elif not hasattr(bus.owner(c.paddr), "dma_from_memory" if c.cfg() & 0x10 else "dma_to_memory"):
+            elif c.owner is None:           # else it answers the block's own requests
                 c.request_item(c.paddr + (c.pos * c.psize() if c.cfg() & 0x40 else 0))
 
     # -- registers
@@ -2694,10 +2736,14 @@ class Adc(Base):
                 (tim.adcs.append if n in used else tim.adcs.remove)(self)
 
     def _schedule_trigger(self, injected: int, src) -> None:
-        if self._trig_ev[injected] is not None:
-            self._trig_ev[injected].cancel()
-            self._trig_ev[injected] = None
+        ev = self._trig_ev[injected]
+        if ev is not None and src and ev.when <= self.m.clock.cycles:
+            return                      # due now, only not run yet: it schedules the next one
         delay = self._next_trigger(*src) if src else None
+        ev = self._trig_ev[injected]    # may be a new one: the timer's DMA writes the timer
+        if ev is not None:
+            ev.cancel()
+            self._trig_ev[injected] = None
         if delay is not None:
             self._trig_ev[injected] = self.m.clock.after(delay, lambda: self._triggered(injected), self.name + "-trg")
 
@@ -3107,7 +3153,7 @@ class I2c(Base):
 
     def _write_ctrl1(self, v: int) -> None:
         if v & self.SWRESET:                        # in reset until the bit is written 0
-            self.reset()
+            reset_peripheral(self)
             self.regs[self.CTRL1] = self.SWRESET
             return
         if not v & self.EN:
@@ -3431,11 +3477,13 @@ class Spi(Base):
         self.dma_rx = self.dma_tx = None
         #: when the DMA's last frame ends (N32G45x: BUSY until then), 0 if none is on the line
         self._busy = 0
+        self._resets = 0
         super().__init__(machine, name, base)
         self.register_levels()
 
     def reset(self):
         super().reset()
+        self._resets += 1                   # what is on the line is lost
         self.regs[0x08] = 0x02
         self.dma_rx = self.dma_tx = None
         self._on = self._wide = False       # SPIEN and MSEL; 16-bit frames
@@ -3587,13 +3635,15 @@ class Spi(Base):
             at = ch.maddr + ch._first * step
             data = [int.from_bytes(self.m.read(at + i * step, size), "little") for i in range(len(data))]
         out = [self._frame(b) for b in data]
-        stops, clock = ch.stops, self.m.clock
+        stops, resets, clock = ch.stops, self._resets, self.m.clock
         delay = self.frame_cycles() * len(data)
         if ch.dma.N32:
             delay += max(0, self._busy - clock.cycles)
             self._busy = until = clock.cycles + delay
 
         def end():
+            if self._resets != resets:
+                return
             if ch.dma.N32 and self._busy == until:
                 self._busy = 0
             if ch.stops == stops:
