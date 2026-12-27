@@ -338,3 +338,12 @@ def test_each_part_of_the_reference_timer_counts(b2500_bench, reg, value):
     plant.tim8.regs[reg] = value
     plant._read_refs()
     assert not plant.pv[0].enabled and plant.pv[1].enabled
+
+
+def test_the_wifi_modules_chip_shares_the_bus_code():
+    from marsemu.bk7231n.machine import Arm9Machine
+    from marsemu.core.bus import PollResolver
+    m = Arm9Machine(hz=120_000_000, flash_size=0x10000, ram=[(0x400000, 0x10000)], windows=[(0x800000, 0x10000)])
+    p, off = m.bus.route(0x800010)
+    p.write32(off, 5)
+    assert [p.read32(off) for _ in range(PollResolver.threshold)][0] == 5

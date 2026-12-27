@@ -104,6 +104,9 @@ class InstructionCounter:
 
 
 class Arm9Machine:
+    #: the bus asks; strict mode (core.strict) knows the N32G45x only
+    strict = False
+
     def __init__(self, *, hz: int, flash_size: int, ram: List[tuple], windows: List[tuple], cpi: float = 2,
                  slice_cycles: int = 60_000):
         self.uc = uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
