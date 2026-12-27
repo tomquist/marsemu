@@ -332,13 +332,20 @@ class GdbServer:
             m.clock.advance(m.cpi)
             return "S05"
         self._stepping_over = pc
+        m.stepping = True
         try:
-            m.counter.start(pc | 1, 0, 1)
-            if m._checked() and m.pc == pc and not m._stop:     # listed only: now it is done
-                m.counter.start(pc | 1, 0, 1)
-        except UcError as e:
-            log.warning("step: %s", e)
+            for _ in range(2):
+                try:
+                    m.counter.start(pc | 1, 0, 1)
+                except UcError as e:
+                    if not (m.guard and m.guard.state.saved):
+                        log.warning("step: %s", e)
+                        m._bus_error = m._fetch_error = None
+                        break
+                if not m._checked() or m.pc != pc or m._stop:
+                    break                       # else it was listed only: now it is done
         finally:
             self._stepping_over = None
+            m.stepping = False
         m.clock.advance(m.cpi)
         return "S05"

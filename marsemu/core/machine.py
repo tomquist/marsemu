@@ -145,7 +145,6 @@ class Machine:
         self.strict = False
         self._violations: Dict[tuple, dict] = {}
         self._bus_error: Optional[int] = None       # address of an access that found nothing
-        self._refused_pc = 0                        # where refuse_access() stopped the CPU
         self._fetch_error: Optional[int] = None     # and of an instruction fetch
         #: RAM besides the SRAM: (base, size), or None
         self.ext_ram: Optional[tuple] = None
@@ -165,6 +164,7 @@ class Machine:
         self.boot_vtor = 0
         self.level_sources: Dict[int, list] = {}
         self.running = False
+        self.stepping = False       # a debugger executes one instruction
         self._early = False
         self.early_stops = 0
         self.early_stop_cycles = 128
@@ -191,7 +191,8 @@ class Machine:
         self.guard: Optional[G.Guard] = None
         if G.ON_INSN:
             self.guard = G.Guard(self.uc, [(flash_base, flash_size, self.flash), (sram_base, sram_size, self.sram),
-                                           (0, flash_size, self.flash)])
+                                           (0, flash_size, self.flash)],
+                                 lambda: self.nvic.guard_privilege())
         self.counter = self.guard or Counter(self.uc)
         #: pages of unmapped memory the firmware touched -> entry of Bus.unmodelled()
         self.auto_pages: Dict[int, dict] = {}
@@ -822,38 +823,33 @@ class Machine:
 
     def refuse_access(self, addr: int) -> None:
         """The access of the running instruction to a peripheral at ``addr`` is a bus error."""
-        self._bus_error, self._refused_pc = addr, self.pc
-        self.uc.emu_stop()
+        self._bus_error = addr
+        self.guard.refuse(self.pc)
 
     def _checked(self) -> bool:
         """After a stop of the CPU: raise the fault it stopped for, if any."""
-        if self._bus_error is not None:
-            self.rw(A.UC_ARM_REG_PC, self._refused_pc | 1)
-            self._access_fault()
-            return True
         g = self.guard
         if g is None or not g.state.hit:
             return False
         hit, addr, pc = g.take_hit()
-        if hit == G.FP:
+        if hit == G.REFUSED:
+            self._access_fault()
+        elif hit == G.FP:
             self._fault("floating-point instruction with the FPU off (CPACR)", USAGEFAULT, NOCP)
         elif hit == G.DIVIDE:
             self._fault("division by zero", USAGEFAULT, DIVBYZERO)
-        elif hit != G.CONTROL and (hit != G.SINGLE or g.armed(G.TRAP)):
+        elif hit != G.SINGLE or g.armed(G.TRAP):
             self._fault(f"unaligned access to 0x{addr:08x}", USAGEFAULT, UNALIGNED)
         else:
-            if hit == G.CONTROL:
-                self.nvic.guard_privilege()
-            else:
-                self.violation("memory", f"unaligned {pc:x}", f"unaligned access to a peripheral at "
-                               f"0x{addr:08x}: what it does is not defined", pc=pc)
+            self.violation("memory", f"unaligned {pc:x}", f"unaligned access to a peripheral at "
+                           f"0x{addr:08x}: what it does is not defined", pc=pc)
             if self.pc == pc:               # else it was done, in an IT block
                 g.state.skip = pc
         return True
 
     def _cpu_error(self, e: UcError) -> None:
         """Unicorn cannot execute what is at the PC: raise the fault that it is."""
-        if self.guard and self.guard.state.saved:       # in an IT block: made to fail by the guard
+        if self.guard and self.guard.state.saved:       # made to fail by the guard, or after a refused access
             self._checked()
             return
         self.fault = f"{e} at pc=0x{self.pc:08x}"
@@ -904,6 +900,8 @@ class Machine:
         return True
 
     def _on_fetch_unmapped(self, uc, access, addr, size, value, _ud):
+        if self.guard and self.guard.state.saved:       # see _cpu_error
+            return False
         if addr >= 0xFFFFFF00:
             # bx lr with EXC_RETURN while unicorn did not see handler mode
             self._exception_return(addr | 1)

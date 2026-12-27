@@ -8,8 +8,9 @@
  * Unicorn cannot stop inside an IT block (it runs one like a single instruction),
  * and calls the hook only for the instructions whose condition holds.  A fault
  * there is prepared for instead: the registers are kept, this load or store and
- * the later ones of the block get an address where nothing is mapped, and guard.py
- * puts the registers back when the CPU has stopped, at the end of the block at the latest.
+ * the later ones of the block get an address where nothing is mapped, a later MSR
+ * gets the value that its register has, and guard.py puts the registers back when
+ * the CPU has stopped, at the end of the block at the latest.
  */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -22,7 +23,7 @@ enum {
     SINGLE = 2,         /* loads or stores a word or halfword */
     DIVIDE = 4,
     FP = 8,             /* may be a floating-point instruction */
-    CONTROL = 16,       /* MSR; armed: tell when it gives up the privilege */
+    CONTROL = 16,       /* MSR; armed: call privilege() when it may give that up */
     EXCLUSIVE = 32,     /* LDREX, STREX and their halfword forms, or TBH */
     WATCH = 64,         /* the first halfword of a watched address */
     IT = 128,
@@ -30,6 +31,7 @@ enum {
     FP_OFF = 0x100,     /* no access to the FPU */
     LAZY = 0x200,       /* the frame's FP part is still to be stored */
     TRAP = 0x400,       /* CCR.UNALIGN_TRP */
+    REFUSED = 0x800,    /* hit only: a peripheral refused the access, see on_refused */
 };
 
 struct region {
@@ -51,10 +53,12 @@ struct guard {
     uint32_t fp[34];            /* S0-S31, FPSCR, CONTROL */
     uint32_t it_at, it_state;   /* address and ITSTATE of an instruction of the last IT block */
     void (*visit)(uint32_t pc);
+    void (*privilege)(void);
     int (*stop)(void *uc);      /* uc_emu_stop */
     int (*reg_read)(void *uc, int regid, void *value);  /* uc_reg_read */
     int (*reg_write)(void *uc, int regid, const void *value);   /* uc_reg_write */
     int32_t r0, sp, lr, xpsr, s0, fpscr, control;       /* register numbers */
+    int32_t special[21];        /* the same by the SYSm of an MSR, 0: none, or in regs[] */
     uint8_t kind[0x10000];      /* by an instruction's first halfword */
 };
 
@@ -136,12 +140,20 @@ static void keep(void *uc, struct guard *g, uint32_t it)
     g->saved = 1;
 }
 
-/* have the instruction, if it is a load or store, use an address where nothing is mapped */
+/* have the instruction, if it is a load or store, use an address where nothing is mapped,
+ * and if it is an MSR, change nothing */
 static void divert(void *uc, const struct guard *g, uint32_t hw, uint32_t hw2)
 {
     static const uint32_t nowhere = 0xf1000000, zero = 0;
-    uint32_t op = hw >> 11, base = 15, index = 15;
+    uint32_t op = hw >> 11, base = 15, index = 15, v = 0;
 
+    if ((hw & 0xfff0) == 0xf380) {
+        if ((hw2 & 0xff) < 21 && g->special[hw2 & 0xff]) {
+            g->reg_read(uc, g->special[hw2 & 0xff], &v);
+            g->reg_write(uc, reg_id(g, hw & 15), &v);
+        }
+        return;
+    }
     if (op == 0x0a || op == 0x0b)
         base = hw >> 3 & 7, index = hw >> 6 & 7;
     else if (op >= 0x0c && op <= 0x11)
@@ -160,6 +172,18 @@ static void divert(void *uc, const struct guard *g, uint32_t hw, uint32_t hw2)
     if (index != 15)
         g->reg_write(uc, reg_id(g, index), &zero);
     g->reg_write(uc, reg_id(g, base), &nowhere);
+}
+
+/* A peripheral refuses the access of the instruction at pc, which is being executed.  The CPU
+ * stops after it at the earliest, so what it loads is taken back like after a fault in an IT block. */
+static void on_refused(void *uc, struct guard *g, uint32_t pc)
+{
+    if (g->saved)
+        return;
+    keep(uc, g, in_block(g, pc));
+    g->hit = REFUSED;
+    g->pc = pc;
+    g->stop(uc);
 }
 
 static void on_insn(void *uc, uint64_t address, uint32_t size, void *user_data)
@@ -232,7 +256,7 @@ static void on_insn(void *uc, uint64_t address, uint32_t size, void *user_data)
             hit = DIVIDE;
     } else if (kind == CONTROL) {
         if ((hw2 & 0xffff) == 0x8814 && reg(uc, g, base) & 1)
-            hit = CONTROL;
+            g->privilege();                     /* before it is done: the rest of an IT block counts too */
     } else if (kind == EXCLUSIVE) {
         if (hw & 0x80) {                        /* halfword and byte forms, TBB and TBH */
             if ((hw2 & 0xffe0) == 0xf000) {
@@ -299,7 +323,7 @@ static void on_insn(void *uc, uint64_t address, uint32_t size, void *user_data)
     it = in_block(g, pc);
     if (!it)
         g->stop(uc);                            /* the instruction is not executed */
-    else if (hit != CONTROL && (hit != SINGLE || g->armed & TRAP)) {
+    else if (hit != SINGLE || g->armed & TRAP) {
         keep(uc, g, it);
         divert(uc, g, hw, hw2);
     }
@@ -321,6 +345,7 @@ PyMODINIT_FUNC PyInit__guard(void)
 {
     PyObject *m = PyModule_Create(&module);
     if (m && (PyModule_AddObject(m, "ON_INSN", PyLong_FromVoidPtr((void *)on_insn)) < 0 ||
+              PyModule_AddObject(m, "ON_REFUSED", PyLong_FromVoidPtr((void *)on_refused)) < 0 ||
               PyModule_AddObject(m, "PREPARE", PyLong_FromVoidPtr((void *)prepare)) < 0)) {
         Py_DECREF(m);
         return NULL;

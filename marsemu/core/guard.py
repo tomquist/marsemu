@@ -13,17 +13,21 @@ from unicorn import arm_const as A
 from unicorn.unicorn_py3.unicorn import uclib as _uclib
 
 try:
-    from ._guard import ON_INSN, PREPARE
+    from ._guard import ON_INSN, ON_REFUSED, PREPARE
 except ImportError:                             # no C compiler at install time
-    ON_INSN = PREPARE = None
+    ON_INSN = ON_REFUSED = PREPARE = None
 
 # as in _guard.c
 MULTI, SINGLE, DIVIDE, FP, CONTROL, EXCLUSIVE, WATCH, IT = 1, 2, 4, 8, 16, 32, 64, 128
-FP_OFF, LAZY, TRAP = 0x100, 0x200, 0x400
+FP_OFF, LAZY, TRAP, REFUSED = 0x100, 0x200, 0x400, 0x800
+#: what MSR writes, by its SYSm
+SPECIAL = {8: A.UC_ARM_REG_MSP, 9: A.UC_ARM_REG_PSP, 16: A.UC_ARM_REG_PRIMASK, 17: A.UC_ARM_REG_BASEPRI,
+           18: A.UC_ARM_REG_BASEPRI, 19: A.UC_ARM_REG_FAULTMASK, 20: A.UC_ARM_REG_CONTROL}
 
 NO_LIMIT = (1 << 64) - 1
 
 _Visit = ctypes.CFUNCTYPE(None, ctypes.c_uint32)
+_Privilege = ctypes.CFUNCTYPE(None)
 
 
 class _Region(ctypes.Structure):
@@ -37,10 +41,11 @@ class _State(ctypes.Structure):
                 ("watch", ctypes.c_uint32 * 16), ("watches", ctypes.c_uint32),
                 ("pc", ctypes.c_uint32), ("saved", ctypes.c_uint32), ("regs", ctypes.c_uint32 * 16),
                 ("fp", ctypes.c_uint32 * 34), ("it_at", ctypes.c_uint32), ("it_state", ctypes.c_uint32),
-                ("visit", _Visit),
+                ("visit", _Visit), ("privilege", _Privilege),
                 ("stop", ctypes.c_void_p), ("reg_read", ctypes.c_void_p), ("reg_write", ctypes.c_void_p),
                 ("r0", ctypes.c_int32), ("sp", ctypes.c_int32), ("lr", ctypes.c_int32), ("xpsr", ctypes.c_int32),
                 ("s0", ctypes.c_int32), ("fpscr", ctypes.c_int32), ("control", ctypes.c_int32),
+                ("special", ctypes.c_int32 * 21),
                 ("kind", ctypes.c_uint8 * 0x10000)]
 
 
@@ -52,7 +57,8 @@ class Guard:
 
     ok = True
 
-    def __init__(self, uc, regions):
+    def __init__(self, uc, regions, privilege: Callable[[], None] = lambda: None):
+        """``privilege()`` is called before the instruction that gives up the privilege (check CONTROL)."""
         self.uc = uc
         self.state = s = _State(limit=NO_LIMIT, skip=1, armed=WATCH)
         for i, (base, size, buf) in enumerate(regions):
@@ -61,11 +67,15 @@ class Guard:
         s.reg_read = ctypes.cast(_uclib.uc_reg_read, ctypes.c_void_p).value
         s.reg_write = ctypes.cast(_uclib.uc_reg_write, ctypes.c_void_p).value
         s.s0, s.fpscr, s.control = A.UC_ARM_REG_S0, A.UC_ARM_REG_FPSCR, A.UC_ARM_REG_CONTROL
+        for sysm, r in SPECIAL.items():
+            s.special[sysm] = r
         s.r0, s.sp, s.lr, s.xpsr = A.UC_ARM_REG_R0, A.UC_ARM_REG_SP, A.UC_ARM_REG_LR, A.UC_ARM_REG_XPSR
         ctypes.CFUNCTYPE(None, ctypes.c_void_p)(PREPARE)(ctypes.addressof(s))
         self._watched: dict = {}
         self._raised = None
         s.visit = self._visit = _Visit(self._visited)
+        s.privilege = self._privilege = _Privilege(lambda: self._call(privilege))
+        self._on_refused = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)(ON_REFUSED)
         handle = ctypes.c_size_t()
         err = _uclib.uc_hook_add(uc._uch, ctypes.byref(handle), UC_HOOK_CODE, ctypes.c_void_p(ON_INSN),
                                  ctypes.byref(s), ctypes.c_uint64(1), ctypes.c_uint64(0))
@@ -84,11 +94,18 @@ class Guard:
             raise e
 
     def _visited(self, pc: int) -> None:
+        self._call(self._watched[pc])
+
+    def _call(self, fn: Callable[[], None]) -> None:
         try:
-            self._watched[pc]()
+            fn()
         except BaseException as e:      # a Ctrl-C too: ctypes would only print it
             self._raised = e
             self.uc.emu_stop()
+
+    def refuse(self, pc: int) -> None:
+        """From a peripheral: the access of the instruction at ``pc`` is a fault, and stops the CPU."""
+        self._on_refused(self.uc._uch, ctypes.addressof(self.state), pc)
 
     def take_hit(self) -> tuple:
         """The check that stopped the CPU (0: none), the address of its data and that of the instruction.

@@ -482,8 +482,10 @@ class _Privileged(Peripheral):
 
     def _refused(self, off: int) -> bool:
         m, a = self.m, self.base + off
-        if not m.running or not m.unprivileged() or (a & ~3 == 0xE000EF00 and self.nvic.ccr & 2):    # USERSETMPEND
+        if not (m.running or m.stepping) or not m.unprivileged() or (a & ~3 == 0xE000EF00 and self.nvic.ccr & 2):    # USERSETMPEND
             return False
+        if m.guard.state.saved:                 # the next word of a refused LDM or STM
+            return True
         m.violation("memory", f"unprivileged {a:x}", f"unprivileged access to the system register at 0x{a:08x}")
         m.refuse_access(a)
         return True

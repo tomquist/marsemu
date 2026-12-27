@@ -201,6 +201,32 @@ def test_an_svc_after_a_fault_inside_an_it_block_is_not_taken():
 
 
 @needs_guard
+@pytest.mark.parametrize("sysm, reg, before, value", [
+    ("10", "primask", 0, 1), ("11", "basepri", 0, 0x10), ("12", "basepri", 0x80, 0x10), ("13", "faultmask", 0, 1),
+    ("14", "control", 0, 1), ("14", "control", 0, 2), ("08", "msp", SP, RAM), ("09", "psp", RAM + 0x200, RAM)])
+def test_an_msr_after_a_fault_inside_an_it_block_is_not_done(sysm, reg, before, value):
+    # itt eq ; sdiveq r0,r0,r3 ; msreq <reg>,r5
+    m = cpu("04bf" "90fbf3f0" "85f3" + sysm + "88", r5=value, xpsr=0x41000000, psp=RAM + 0x200)
+    m.set_reg(reg, before)
+    m.bus.write(CCR, 0x210)
+    m.nvic.prio[USAGE] = 0
+    run(m)
+    assert taken(m) == ([USAGE], DIVBYZERO, 0x08000202)
+    assert m.reg(reg) == (SP - 0x20 if reg == "msp" else before)
+    assert m.reg("psp") == RAM + 0x200
+
+
+@needs_guard
+def test_an_exception_return_after_a_fault_inside_an_it_block_is_not_taken():
+    # svc 0 ; the handler: cmp r3,r3 ; itt eq ; sdiveq r0,r0,r3 ; bxeq lr
+    m = cpu(SVC0, handler="9b42" "04bf" "90fbf3f0" + BX_LR)
+    m.bus.write(CCR, 0x210)
+    m.nvic.prio[SVC] = 0x80
+    m.run(cycles=25)
+    assert m.nvic.cfsr == DIVBYZERO and m.nvic.active[:2] == [SVC, USAGE]
+
+
+@needs_guard
 def test_a_return_into_an_it_block_goes_on_with_it():
     # The handler has an IT block of its own: cmp r3,r3 ; it eq ; nopeq.
     # ittt eq ; vmoveq.f32 s0,#1.0 ; vmoveq.f32 s1,#1.0 ; ldrdeq r4,r5,[r2,#4]; the handler turns the
@@ -497,6 +523,26 @@ def test_unprivileged_code_cannot_reach_system_registers(op, reg):
 
 
 @needs_guard
+@pytest.mark.parametrize("op", ["1068", "1360", "52f8040b", "07ca"],
+                         ids=["ldr r0,[r2]", "str r3,[r2]", "ldr r0,[r2],#4", "ldm r2,{r0-r2}"])
+@pytest.mark.parametrize("drop", ["before", "inside", "no block"])
+def test_a_refused_access_leaves_everything_as_it_was(op, drop):
+    # msr control,r3 ; ittt eq ; moveq r5,#1 ; op ; streq r6,[r4]
+    code, pc = {"before": ("83f31488" "02bf" "0125" + op + "2660", 0x08000208),
+                "inside": ("02bf" "83f31488" + op + "2660", 0x08000206),
+                "no block": ("83f31488" + op + "2660", 0x08000204)}[drop]
+    m = cpu(code, VTOR, 1, r0=7, r4=RAM, r6=0x55, xpsr=0x41000000)
+    before, vtor = m.read(RAM, 4), m.bus.read(VTOR)
+    run(m)
+    assert taken(m) == ([BUS], BFARVALID | PRECISERR, pc) and m.nvic.bfar == VTOR
+    r0, _, r2, r3 = struct.unpack("<4I", m.read(m.reg("sp"), 16))
+    assert (r0, r2, r3, m.read(RAM, 4), m.nvic.peek(VTOR - 0xE0000000)) == (7, VTOR, 1, before, vtor)
+    psr = m.r32(m.reg("sp") + 0x1C)
+    assert psr >> 8 & 0xFC | psr >> 25 & 3 == (0 if drop == "no block" else 4)
+    assert len([v for v in m.violations() if v["kind"] == "memory"]) == 1
+
+
+@needs_guard
 def test_the_firmware_can_allow_unprivileged_code_the_stir():
     STIR = 0xE000EF00
     for ccr, reg, active in ((0x202, STIR, []), (0x200, STIR, [BUS]), (0x202, 0xE000ED10, [BUS])):
@@ -588,3 +634,17 @@ def test_a_gdb_step_gets_past_a_listed_access():
     g.m = m
     g._step()
     assert m.pc == 0x08000202 and len(m.violations()) == 1
+
+
+@needs_guard
+@pytest.mark.parametrize("code, r2, cfsr", [("08bf" "d2e90001", RAM + 1, UNALIGNED),       # it eq ; ldrdeq r0,r1,[r2]
+                                            ("83f31488" "1068", VTOR, BFARVALID | PRECISERR)])
+def test_a_gdb_step_takes_a_fault(code, r2, cfsr):
+    from marsemu.analysis.gdbstub import GdbServer
+    m = cpu(code, r2, 1, r0=7, xpsr=0x41000000)
+    g = GdbServer.__new__(GdbServer)
+    g.m = m
+    for _ in range(2):
+        g._step()
+    assert m.nvic.cfsr == cfsr and len(m.nvic.active) == 1 and not m.guard.state.saved
+    assert struct.unpack("<3I", m.read(m.reg("sp"), 12))[::2] == (7, r2)
