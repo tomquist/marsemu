@@ -1,5 +1,9 @@
 """The microcontroller models: bit-band, SysTick, resets, timers, RTC, flash."""
-from test_core import _g4, boot, m_reg, make, thumb
+import struct
+
+import pytest
+
+from test_core import BASE, _g4, boot, m_reg, make, thumb
 
 
 LDR, STR = 0x6801, 0x6001                              # ldr r1,[r0] ; str r1,[r0]
@@ -59,3 +63,58 @@ def test_mmio_trace_shows_bitband_accesses(tmp_path):
     t.f.close()
     lines = [ln.split()[2:] for ln in open(tmp_path / "t")]
     assert lines == [["wb", "GPIOB.POD", "4", "00004000"], ["rb", "GPIOB.POD", "4", "00004000"]]
+
+
+def _queued(m):
+    m.clock.next_deadline()
+    return sorted(ev.name for ev in m.clock._q if not ev.cancelled)
+
+
+@pytest.mark.parametrize("phase_ms", [0.1, 0.5, 0.95])
+def test_systick_keeps_its_rate_over_a_reset(phase_ms):
+    # ldr r0,=STK_CTRL ; ldr r1,=143999 ; str r1,[r0,#4] ; movs r2,#7 ; str r2,[r0] ; cpsie i ; loop: wfi ; b loop
+    main = thumb(0x4803, 0x4904, 0x6041, 0x2207, 0x6002, 0xB662, 0xBF30, 0xE7FD) + \
+        struct.pack("<II", 0xE000E010, 144_000 - 1)
+    m, img = make(main, {15: BASE + 0x500})
+    img[0x500:0x502] = thumb(0x4770)
+    boot(m, img)
+    m.run(seconds=0.02 + phase_ms / 1000)
+    m.request_reset("SYSRESETREQ")
+    m.run(seconds=0.05)
+    assert m.reset_count == 2 and 49 <= m.nvic.irq_count[15] <= 50
+
+
+def test_systick_stays_off_after_a_reset():
+    """Its old event must not re-arm itself (every 8 cycles, with LOAD = 0)."""
+    m, img = make(thumb(0xE7FE))
+    boot(m, img)
+    m.bus.write(0xE000E014, 144_000 - 1)
+    m.bus.write(0xE000E010, 5)
+    m.run(seconds=0.0105)
+    m.request_reset("SYSRESETREQ")
+    m.run(seconds=0.002)
+    assert "systick" not in _queued(m) and not m.bus.read(0xE000E010) & 0x10000
+
+
+@pytest.mark.parametrize("build", ["n32", "g4"])
+def test_a_reset_cancels_uart_and_rtc_events(build):
+    if build == "n32":
+        m, img = make(thumb(0xE7FE))
+        boot(m, img)
+        ctrl, cr1, ue_re = 0x08, 0x0C, 0x2004
+    else:
+        m = _g4()
+        ctrl, cr1, ue_re = 0x18, 0x00, 0x5
+    uart, rtc = m.bus.get("USART1"), m.bus.get("RTC")
+    uart.write32(cr1, ue_re)
+    uart.inject(b"ab")
+    uart.idle_event = m.clock.after_ms(1, uart._idle, "USART1-idle")
+    uart.dma_from_memory(m.bus.get("DMA1").ch[1], b"xyz")
+    rtc.write32(ctrl, 0x404)                           # wake-up timer, 1 Hz clock
+    assert _queued(m) == ["USART1-idle", "USART1-rx", "USART1-txc", "rtc-wkup"]
+    uart.reset()
+    rtc.reset()
+    assert _queued(m) == []
+    uart.write32(cr1, ue_re)                           # receives again afterwards
+    uart.inject(b"c")
+    assert _queued(m) == ["USART1-rx"]

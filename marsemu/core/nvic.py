@@ -131,6 +131,9 @@ class Nvic(Peripheral):
             self.st_event = self.m.clock.after(self._st_period(), self._st_fire, "systick")
 
     def _st_fire(self) -> None:
+        ev = self.st_event
+        if ev is None or ev.when > self.m.clock.cycles or not self.st_ctrl & 1 or not self.st_load:
+            return      # scheduled before a reset or a restart: not the running counter's event
         self.st_countflag = True
         if self.st_ctrl & 2:
             self.set_pending(SYSTICK)

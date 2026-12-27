@@ -577,10 +577,6 @@ class AdcV2(Base):
 class RtcG4(n32.Rtc):
     """G4 RTC: TR/DR/SSR/ICSR/PRER/WUTR/CR/.../SR/SCR."""
 
-    def reset(self):
-        Base.reset(self)
-        self.regs.update({0x0C: 0x07 | 0x20 | 0x10, 0x10: 0x007F00FF, 0x14: 0xFFFF})
-
     def level(self):
         sr = self.regs.get(0x50, 0)
         cr = self.regs.get(0x18, 0)

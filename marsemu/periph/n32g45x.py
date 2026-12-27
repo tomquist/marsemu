@@ -333,6 +333,7 @@ class Usart(Base):
         self.rx: deque = deque()
         self.rx_event = None
         self.idle_event = None
+        self.tx_events: List = []           # "transfer complete" of running DMA transfers
         self.tx_listeners: List[Callable[[bytes], None]] = []
         self.dma_rx = None
         self.tx_total = 0
@@ -345,6 +346,11 @@ class Usart(Base):
     def reset(self):
         super().reset()
         self.regs[self.O_STS] = self.STS_RESET
+        for ev in (self.rx_event, self.idle_event, *self.tx_events):
+            if ev:
+                ev.cancel()
+        self.rx_event = self.idle_event = None
+        self.tx_events = []
         self.rx.clear()
         self.dma_rx = None
 
@@ -473,7 +479,9 @@ class Usart(Base):
             self._set(self.TXE | self.TC)
             self.update_irq()
         delay = self.byte_cycles() * len(data)
-        self.m.clock.after(delay, done, self.name + "-txc")
+        now = self.m.clock.cycles
+        self.tx_events = [ev for ev in self.tx_events if ev.when >= now]
+        self.tx_events.append(self.m.clock.after(delay, done, self.name + "-txc"))
         return delay
 
     def dma_to_memory(self, ch) -> None:
@@ -1287,6 +1295,9 @@ class Rtc(Base):
     def reset(self):
         super().reset()
         self.regs.update({0x0C: 0x07 | 0x20 | 0x10, 0x10: 0x007F00FF, 0x14: 0xFFFF})
+        if self.wkup_ev:
+            self.wkup_ev.cancel()
+            self.wkup_ev = None
 
     def now(self) -> _dt.datetime:
         return self.epoch + _dt.timedelta(seconds=self.m.clock.seconds + self.offset)
