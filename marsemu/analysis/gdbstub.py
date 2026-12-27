@@ -9,7 +9,7 @@ Supported: register and memory read/write, software breakpoints (Z0/Z1),
 watchpoints (Z2/Z3/Z4), continue, single step, Ctrl-C, detach/kill and an
 ARM M-profile target description.  While stopped, virtual time does not
 advance; the device's peripherals (UART receive, timers) continue when the
-CPU does.  Also usable from IDA/Ghidra/radare2 as a generic GDB target.
+CPU does, and so does the rest of a whole device (plant, meter, other MCUs).  Also usable from IDA/Ghidra/radare2 as a generic GDB target.
 """
 from __future__ import annotations
 
@@ -53,8 +53,11 @@ def _h32(v: int) -> str:
 
 
 class GdbServer:
-    def __init__(self, emu, port: int, host: str = "127.0.0.1"):
+    def __init__(self, emu, port: int, host: str = "127.0.0.1", sim=None):
+        """``sim``: the :class:`~marsemu.plant.cosim.CoSim` that ``emu`` is part
+        of; "continue" then advances the whole device, not this MCU alone."""
         self.emu = emu
+        self.sim = sim
         self.m = emu.machine
         self.port = port
         self.host = host
@@ -288,6 +291,16 @@ class GdbServer:
         finally:
             self.conn.settimeout(None)
 
+    def _run(self) -> str:
+        if self.sim is None:
+            return self.emu.run(None)
+        from ..plant.cosim import DeviceHalted
+        try:
+            # a Ctrl-C between two slices only shows in self.hit
+            return self.sim.run(float("inf"), until=lambda: self.hit is not None)
+        except DeviceHalted as e:       # another MCU of the device
+            return e.halted["reason"]
+
     def _continue(self) -> str:
         self.hit = None
         pc = self.m.pc
@@ -298,7 +311,7 @@ class GdbServer:
         t.start()
         try:
             while self.hit is None:
-                reason = self.emu.run(None)
+                reason = self._run()
                 if self.hit is None and reason not in ("breakpoint", "watchpoint", "gdb interrupt"):
                     self.hit = "S05"
                     break

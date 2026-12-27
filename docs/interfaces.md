@@ -225,6 +225,29 @@ access and Ctrl‑C work; `monitor time`, `monitor at` and `monitor reset` are
 available. Peripheral registers read through the models. Ghidra and IDA can
 attach as GDB clients too.
 
+The whole-device commands except `hmi` take `--gdb` as well, along with
+`--trace-mmio`, `--trace-irq`, `--coverage`, `--inject`, `--no-watchdog`, `--uid`
+and `--device-type`:
+
+```bash
+marsemu b2500 FIRMWARE.bin --pv 300,300 --gdb 3333 --no-watchdog
+```
+
+*continue* then runs the whole device: battery, PV, meter and the other boards
+advance with the CPU up to the breakpoint, to within one slice (20 ms on a
+B2500, 1 ms on a Venus). They all apply to the control MCU only, also with
+`--serial`; BMS, inverter and MPPT boards cannot be debugged this way. `-i`,
+`--gpio` and `--adc` exist only on `run`: in a whole device the plant drives the
+pins and the ADC.
+
+## Event log
+
+`--json-log FILE` appends one JSON object per line: `{"t": …, "kind": …, "text": …}`
+for each device event (`MQTT>` published, `MQTT<` injected, `MQTT-SUB`, `BLE>`,
+`HTTP`, `SOCK>`, text on the UARTs, `AT` with `--at`). The whole-device commands
+also write their status lines there, the keys of `/status` with
+`"kind": "status"`.
+
 ## HTTP house
 
 The whole-device commands serve the house on `--http-port` (8090):

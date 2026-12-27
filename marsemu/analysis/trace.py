@@ -24,7 +24,12 @@ class MmioTracer:
         if p.name in self.skip:
             return
         m = self.emu.machine
+        if self.f.closed:       # after the end of the run: e.g. the device's shutdown
+            return
         self.f.write(f"{m.clock.seconds:.6f} {m.pc:08x} {kind} {p.name}.{p.reg_name(off)} {size} {value:08x}\n")
+
+    def close(self) -> None:
+        self.f.close()
 
 
 class Coverage:

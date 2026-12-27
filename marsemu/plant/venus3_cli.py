@@ -28,6 +28,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional
 
+from ..debugopts import DebugTools, EventPrinter, add_debug_options, emulator_options
 from ..fc41d.module import Fc41dConfig
 from ..fc41d.options import add_network_options, forward_ports, network_config
 
@@ -514,9 +515,12 @@ def _add(sub, cmd: str, model: str) -> None:
     v.add_argument("--listen-offset", type=int, default=0, metavar="N",
                    help="with --sockets real: host port = device port + N")
     v.add_argument("--status-every", type=float, default=5.0, help="print a status line every N virtual seconds")
-    v.add_argument("--json-log", metavar="FILE", help="write status lines as JSON")
+    v.add_argument("--json-log", metavar="FILE",
+                   help='write the status lines (kind "status") and device events (MQTT, BLE, HTTP, UART text, '
+                        "AT with --at) as JSON lines")
     v.add_argument("--serial", action="store_true", help="run all boards in one process (slower)")
     v.add_argument("-v", "--verbose", action="count", default=0)
+    add_debug_options(v)
 
 
 def cmd_venus3(args) -> int:
@@ -586,7 +590,8 @@ def cmd_venus3(args) -> int:
             control_kwargs={"network": net, "state_dir": args.state_dir, "external_module": args.module_serial,
                             "fc41d_firmware": args.fc41d_firmware,
                             "fc41d": Fc41dConfig(ble_mac=args.ble_mac, wifi_mac=args.wifi_mac,
-                                                 **network_config(args))},
+                                                 **network_config(args)),
+                            **emulator_options(args)},
             parallel=not args.serial, **extra)
     if args.cmd == "b2500" and temp_given:           # also when the rest is resumed
         for q in [v.pack] + v.plant.ext_packs:
@@ -659,7 +664,9 @@ def cmd_venus3(args) -> int:
         topics: List[str] = []
         e.on("mqtt_subscribe", topics.append)
         v.sim.every(30.0, lambda now: topics and e.mqtt_inject(topics[0], "cd=01"))
-    jlog = open(args.json_log, "a") if args.json_log else None
+    printer = EventPrinter(e, args, echo=False)
+    printer.attach()
+    tools = DebugTools(e, args, printer)
 
     def report(now):
         st = status()
@@ -675,12 +682,11 @@ def cmd_venus3(args) -> int:
         print(f"[{now:8.1f}] ac {st['ac_w']:7.1f} W  {ref}{pv}grid {st['grid'][args.phase]:7.1f} W  "
               f"soc {st['soc']:5.1f}%{bms}  {st['pack_v']:.2f} V  {st['i_a']:6.1f} A  "
               f"{tail}  polls {st['ct_polls']}", flush=True)
-        if jlog:
-            jlog.write(json.dumps(st) + "\n")
-            jlog.flush()
+        printer.record({**st, "kind": "status"})
     v.sim.every(args.status_every, report)
     t0 = time.time()
     try:
+        tools.serve_gdb(v.sim)      # returns when gdb detaches
         if args.seconds is None:
             while not v.sim.halted:
                 v.run(60)
@@ -690,5 +696,6 @@ def cmd_venus3(args) -> int:
         pass
     finally:
         v.close()
+        tools.finish()
     print(f"{v.time:.1f} virtual seconds in {time.time() - t0:.1f} s", flush=True)
     return halt_exit_code(v)

@@ -64,20 +64,22 @@ Examples by task, with the options that do it. `CONTROL.bin`, `BMS.bin` and
 * *Upgrade paths*: run an old image, then a new one on the same `--state-dir`,
   and see what survives in flash and EEPROM.
 * *Firmware regressions*: run two versions through the same scenario with
-  `--json-log` and diff what they publish, or put them in a CI job with the
+  `--json-log` and diff what they publish (the `MQTT>` lines), or put them in a CI job with the
   Docker image.
 
 ## Reverse engineering
 
 * *What does a field mean?* Change one input (an ADC channel, a cell
   voltage, a BMS frame) and watch which field of the `cd=1` report moves.
-* *Breakpoints and hooks*: `--gdb 3333` for GDB, Ghidra or IDA;
+* *Breakpoints and hooks*: `--gdb 3333` for GDB, Ghidra or IDA, on `run` or while
+  a whole device charges and steers (`marsemu b2500 FIRMWARE.bin --gdb 3333`);
   `machine.add_code_hook(addr, fn)` from Python.
 * *What does the firmware touch?* `--trace-mmio FILE` logs every peripheral
   access of the CPU with register names (`r`/`w`; `rb`/`wb` through the bit-band
   alias, with the whole register's value), `--coverage FILE` the executed code, `--at` the
-  full AT conversation with the Wi‑Fi module, `--json-log` every MQTT, BLE and
-  HTTP exchange.
+  full AT conversation with the Wi‑Fi module, `--json-log` what the device
+  sends over MQTT, BLE and HTTP ([format](interfaces.md#event-log)). All of them
+  work with `run` and, for the control MCU, with the whole-device commands.
 * *Look at the wires between MCUs*: CAN frames between the Venus control, BMS
   and inverter, or a serial port served on TCP (`--serve-uart UART5:7005`,
   then `marsemu decode-bus 127.0.0.1:7005` for the B2500 extension bus).

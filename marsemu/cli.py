@@ -13,6 +13,7 @@ import threading
 import time
 
 from . import __version__
+from .debugopts import DebugTools, EventPrinter, add_debug_options, emulator_options, redact_wifi  # noqa: F401
 from .emulator import Emulator
 from .fc41d.module import Fc41dConfig
 from .fc41d.options import add_network_options, forward_ports, network_config
@@ -22,17 +23,6 @@ from .profiles import PROFILES, default_device_type, detect, find_type_tables, l
 #: --realtime: how far behind wall-clock time the emulator may fall before it
 #: stops trying to catch up (see throttle in cmd_run and CoSim.run)
 REALTIME_SLACK_S = 0.05
-
-#: Wi-Fi passwords in the AT transcript: AT+QSTAAPINFO[DEF]=<ssid>,<pwd>, and
-#: the app's BLE frame "<ssid><.,.><pwd>" that a real module passes on raw.
-_WIFI_AT = re.compile(r"(AT\+QSTAAPINFO(?:DEF)?=[^,]*,)(.*)", re.IGNORECASE)
-_WIFI_BLE = re.compile(r"(<\.,\.>).*")
-
-
-def redact_wifi(text: str) -> str:
-    text = _WIFI_AT.sub(r"\1<password>", text)
-    return _WIFI_BLE.sub(r"\1<password>", text)
-
 
 log = logging.getLogger("emu.cli")
 
@@ -54,8 +44,6 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--profile", choices=sorted(PROFILES), help="board profile (default: auto-detect)")
     r.add_argument("-t", "--seconds", type=float, default=None, help="virtual seconds to run (default: forever)")
     r.add_argument("--state-dir", help="persist flash and module state (certificates, Wi-Fi) here")
-    r.add_argument("--device-type", help="factory device type to seed, e.g. HMA-1 or HMJ-2 (B2500 profiles; default: HMJ-2 for builds for the HMJ board, else the profile's)")
-    r.add_argument("--uid", help="MCU unique ID as 24 hex digits (default: derived from the image)")
     r.add_argument("--ble-mac", help=f"BLE MAC reported by the FC41D (default: {DEFAULT_BLE_MAC})")
     r.add_argument("--wifi-mac", help=f"Wi-Fi MAC reported by the FC41D (default: {DEFAULT_WIFI_MAC})")
     add_network_options(r)
@@ -88,19 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="serve a UART on a TCP port, raw bytes both ways (e.g. UART5:7005 = B2500 extension bus)")
     r.add_argument("--modbus-port", type=int, help="serve the RS485 Modbus slave as Modbus TCP on this port (Venus)")
     r.add_argument("--modbus-rtu-port", type=int, help="serve the RS485 Modbus slave as RTU over TCP on this port")
-    r.add_argument("--gdb", metavar="PORT", type=int, help="halt at reset and serve the GDB remote protocol")
-    r.add_argument("--no-watchdog", action="store_true", help="IWDG expiry does not reset (handy when debugging)")
     r.add_argument("--realtime", action="store_true", help="never run ahead of wall-clock time")
     r.add_argument("--interactive", "-i", action="store_true", help="read commands from stdin (type 'help')")
-    r.add_argument("--inject", action="append", default=[], metavar="T:TOPIC=PAYLOAD",
-                   help="at virtual second T deliver an MQTT message, e.g. '30:+/App/+/ctrl=cd=1' "
-                        "(+ in the topic is replaced by the firmware's subscription)")
     r.add_argument("--at", action="store_true", help="print the AT command transcript")
     r.add_argument("--uart", action="append", default=[], help="print only these UART consoles (default: all)")
     r.add_argument("--quiet-uart", action="store_true", help="don't print UART console output")
-    r.add_argument("--trace-mmio", metavar="FILE", help="write every peripheral access to FILE")
-    r.add_argument("--trace-irq", action="store_true", help="log exception entry/exit")
-    r.add_argument("--coverage", metavar="FILE", help="write executed basic blocks to FILE at exit")
     r.add_argument("--json-log", metavar="FILE", help="write device events (MQTT, BLE, HTTP, AT) as JSON lines")
     r.add_argument("--meter-power", metavar="A[,B,C]",
                    help="CT002/CT003: grid power the meter measures per phase at start, W (+ import); "
@@ -110,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--spi-flash", action="append", default=[], metavar="SPIn=FILE",
                    help="attach a SPI NOR flash (W25Q32) backed by FILE, e.g. SPI2=extflash.bin; "
                         "QSPI=FILE backs the N32G45x QSPI flash")
+    add_debug_options(r)
     r.add_argument("-v", "--verbose", action="count", default=0)
 
     from .plant import venus3_cli
@@ -169,49 +150,6 @@ def cmd_decode_bus(args) -> int:
 
 
 # --------------------------------------------------------------------------- helpers
-class EventPrinter:
-    def __init__(self, emu: Emulator, args):
-        self.emu = emu
-        self.args = args
-        self.json = open(args.json_log, "a") if args.json_log else None
-
-    def ts(self) -> str:
-        return f"[{self.emu.time:9.3f}]"
-
-    def out(self, kind: str, text: str, **extra) -> None:
-        if kind.startswith("AT"):
-            text = redact_wifi(text)
-        print(f"{self.ts()} {kind:<8} {text}", flush=True)
-        if self.json:
-            self.json.write(json.dumps({"t": round(self.emu.time, 4), "kind": kind, "text": text, **extra}) + "\n")
-            self.json.flush()
-
-    def attach(self) -> None:
-        e = self.emu
-        a = self.args
-        e.on("mqtt_publish", lambda t, p: self.out("MQTT>", f"{t} {p.decode('latin1')}", topic=t))
-        e.on("mqtt_subscribe", lambda t: self.out("MQTT-SUB", t))
-        e.on("mqtt_connect", lambda s: self.out("MQTT", f"connected #{s.idx} {s.host}:{s.port} id={s.client_id}"))
-        e.on("ble_notify", lambda u, d: self.out("BLE>", f"{u} {d.hex()}", data=d.hex()))
-        e.on("ble_name", lambda n: self.out("BLE", f"name {n}"))
-        e.on("http", lambda m, u, b: self.out("HTTP", f"{m} {u}" + (f" body={b[:200]!r}" if b else "")))
-        e.on("ota", lambda u: self.out("OTA", f"module update requested from {u}"))
-        e.on("wifi_config", lambda s, pw: self.out("WIFI", f"credentials set ssid={s!r}"))
-        e.on("tcp_send", lambda sid, d, extra: self.out("SOCK>", f"#{sid} {d.hex() if any(b < 32 and b not in (10, 13) for b in d) else d.decode('latin1')} {extra or ''}"))
-        if a.at:
-            e.on("at", lambda l: self.out("AT", l))
-            # answers of a real module (--module-serial), with how long after
-            # the MCU's last line they arrived (wall clock)
-            e.on("at_rx", lambda l, ms=None: self.out("AT<", l if ms is None else f"{l}  (+{ms:.0f} ms)"))
-        if not a.quiet_uart:
-            def con(ch, line):
-                if ch in ("USART1", "USART2", "USART3", "UART4", "UART5", "UART6", "UART7", "itm"):
-                    if a.uart and ch not in a.uart:
-                        return
-                    self.out(ch, line)
-            e.console_listeners.append(con)
-
-
 def start_ble_ws(emu, spec: str):
     """``--ble-ws [HOST:]PORT``: serve the emulator's Bluetooth over WebSocket."""
     from .blews import serve_ble_ws
@@ -429,9 +367,8 @@ def cmd_run(args) -> int:
     cfg = Fc41dConfig(version=args.fc41d_version, ble_mac=args.ble_mac, wifi_mac=args.wifi_mac,
                       **network_config(args), wifi_provisioned=not args.no_wifi)
     emu = Emulator(args.firmware, profile=args.profile, network=net, fc41d=cfg, state_dir=args.state_dir,
-                   uid=bytes.fromhex(args.uid) if args.uid else None, watchdog=not args.no_watchdog,
-                   fc41d_uart=args.fc41d_uart, device_type=args.device_type,
-                   external_module=args.module_serial, fc41d_firmware=args.fc41d_firmware)
+                   fc41d_uart=args.fc41d_uart, external_module=args.module_serial,
+                   fc41d_firmware=args.fc41d_firmware, **emulator_options(args))
     forward_ports(emu, args.module_port)
     m = emu.machine
     print(f"firmware {args.firmware}: profile {emu.profile.name} ({emu.profile.description}), "
@@ -465,16 +402,7 @@ def cmd_run(args) -> int:
     printer = EventPrinter(emu, args)
     printer.attach()
     announce_identity(emu, args.ble_mac, say=lambda text: printer.out("DEVICE", text))
-    if args.trace_irq:
-        m.exc_trace = True
-        logging.getLogger("emu.cpu").setLevel(logging.DEBUG)
-    if args.trace_mmio:
-        from .analysis.trace import MmioTracer
-        MmioTracer(emu, args.trace_mmio)
-    cov = None
-    if args.coverage:
-        from .analysis.trace import Coverage
-        cov = Coverage(emu)
+    tools = DebugTools(emu, args, printer)
     if args.ble_port:
         BleBridge(emu, args.ble_port)
     if args.ble_ws:
@@ -492,25 +420,6 @@ def cmd_run(args) -> int:
             ModbusGateway(emu, args.modbus_port, "tcp")
         if args.modbus_rtu_port:
             ModbusGateway(emu, args.modbus_rtu_port, "rtu")
-    subs = []
-    emu.on("mqtt_subscribe", subs.append)
-    pending = []
-    for spec in args.inject:
-        t, _, rest = spec.partition(":")
-        topic, _, payload = rest.partition("=")
-        pending.append((float(t), topic, payload.encode()))
-    pending.sort()
-
-    def injector():
-        while pending and emu.time >= pending[0][0]:
-            _, topic, payload = pending.pop(0)
-            if "+" in topic and subs:
-                from .fc41d.module import topic_matches
-                cands = [s for s in subs if topic_matches(topic, s)] or subs
-                topic = cands[0]
-            printer.out("MQTT<", f"{topic} {payload.decode('latin1')}")
-            emu.mqtt_inject(topic, payload)
-    m.slice_hooks.append(injector)
     if args.realtime:
         base = [time.time() - emu.time]
 
@@ -527,9 +436,7 @@ def cmd_run(args) -> int:
     stop_evt = threading.Event()
     if args.interactive:
         threading.Thread(target=interactive, args=(emu, stop_evt), daemon=True).start()
-    if args.gdb:
-        from .analysis.gdbstub import GdbServer
-        GdbServer(emu, args.gdb).serve()  # returns when gdb detaches
+    tools.serve_gdb()       # returns when gdb detaches
     t0 = time.time()
     try:
         reason = emu.run(args.seconds)
@@ -539,8 +446,7 @@ def cmd_run(args) -> int:
     wall = time.time() - t0
     print(f"stopped after {emu.time:.3f}s virtual ({wall:.1f}s wall): {reason}; resets={m.reset_count}"
           + (f"; last fault: {m.fault}" if m.fault else ""), flush=True)
-    if cov:
-        cov.save(args.coverage)
+    tools.finish()
     for fl in flashes:
         fl.save()
     return 0
