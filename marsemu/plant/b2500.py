@@ -962,7 +962,8 @@ class B2500:
         return self.pack.soc
 
     def status(self) -> dict:
-        st = {"t": round(self.sim.now, 3), **self.plant.status(), "temp_c": round(self.pack.temp_c, 1)}
+        st = {"t": round(self.sim.now, 3), **self.plant.status(), "temp_c": round(self.pack.temp_c, 1),
+              **self.sim.health()}
         if self.bus.status:
             st["bus"] = {k: v for k, v in self.bus.status.items() if k not in ("raw", "cmd", "len", "type")}
         return st

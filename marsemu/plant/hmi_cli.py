@@ -117,6 +117,7 @@ def cmd_hmi(args) -> int:
     from ..fc41d.net import Network
     from ..fc41d.options import forward_ports
     from .hmi import Hmi
+    from .venus3_cli import halt_exit_code
 
     logging.basicConfig(level=logging.WARNING - 10 * min(args.verbose, 2),
                         format="%(levelname)-7s %(name)s: %(message)s")
@@ -169,7 +170,7 @@ def cmd_hmi(args) -> int:
     t0 = time.time()
     try:
         if args.seconds is None:
-            while True:
+            while not dev.sim.halted:
                 dev.run(60)
         else:
             dev.run(args.seconds)
@@ -178,4 +179,4 @@ def cmd_hmi(args) -> int:
     finally:
         dev.close()
     print(f"{dev.time:.1f} virtual seconds in {time.time() - t0:.1f} s", flush=True)
-    return 0
+    return halt_exit_code(dev)

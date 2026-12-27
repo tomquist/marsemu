@@ -18,7 +18,8 @@ data from the running firmware:
   the microinverter, the house and the pack (key `T`, arrows to step, `Esc`).
 - **Telemetry and console.** Charts of the last five minutes and every bus
   message (AT commands, MQTT, CT polls, the extension bus, the front end, the
-  CT003's P1 telegrams), with filters; the console can wrap long lines and
+  CT003's P1 telegrams), with filters; the control MCU's resets and faults appear under
+  ALARM, and a halted MCU stops the session with its reason; the console can wrap long lines and
   expand. On a wide screen the separators between the panels can be dragged
   (double-click one to reset it); the sizes are kept in the browser.
 - **Controls.** House load (negative for a house that exports on its own,

@@ -7,8 +7,8 @@ import logging
 import struct
 from typing import Callable, Dict, List, Optional
 
-from unicorn import (UC_ARCH_ARM, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_UNMAPPED, UC_HOOK_MEM_READ_UNMAPPED,
-                     UC_HOOK_MEM_WRITE_PROT, UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_CODE, UC_MODE_MCLASS,
+from unicorn import (UC_ARCH_ARM, UC_ERR_INSN_INVALID, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_UNMAPPED,
+                     UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_PROT, UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_CODE, UC_MODE_MCLASS,
                      UC_MODE_THUMB, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc, UcError)
 from unicorn import arm_const as A
 
@@ -16,7 +16,7 @@ from unicorn.unicorn_py3.unicorn import uclib as _uclib
 
 from .bus import Bus
 from .clock import Clock
-from .nvic import HARDFAULT, SVCALL, USAGEFAULT, Nvic
+from .nvic import HARDFAULT, NMI, SVCALL, USAGEFAULT, Nvic
 from .ucount import Counter
 
 log = logging.getLogger("emu.cpu")
@@ -30,6 +30,15 @@ FP_FRAME_REGS = FP_REGS + (A.UC_ARM_REG_FPSCR,)
 ENTRY_REGS = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_CONTROL, A.UC_ARM_REG_SP) + FRAME_REGS + (A.UC_ARM_REG_XPSR,)
 IPSR_LR = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_LR)
 MASK_REGS = (A.UC_ARM_REG_PRIMASK, A.UC_ARM_REG_BASEPRI, A.UC_ARM_REG_FAULTMASK)
+
+
+#: Machine.run() results that mean the CPU cannot go on; anything else is the
+#: time budget, a condition, or a deliberate stop() (gdb, "quit")
+HALTS = ("fault", "bkpt", "stack fault", "deadlock", "error")
+
+
+def is_halt(reason: Optional[str]) -> bool:
+    return bool(reason) and reason.startswith(HALTS)
 
 
 class EmulationStopped(Exception):
@@ -93,6 +102,15 @@ class Machine:
         self.reset_count = 0
         self.fault: Optional[str] = None
         self.fault_policy = "hardfault"  # or "stop"
+        #: a debugger is attached: BKPT stops the CPU instead of faulting
+        self.debugger = False
+        #: resets, faults, lock-ups, halts and first accesses to unmapped memory,
+        #: oldest first: dicts with t, kind, reason, pc, lr, sp and, for a fault, cfsr and regs
+        self.events: deque = deque(maxlen=200)
+        #: called with each new entry of :attr:`events`
+        self.event_hooks: List[Callable[[dict], None]] = []
+        self._locked: Optional[str] = None
+        self.reset_hooks.append(self._unlock)
         self.exc_trace = False
         #: vector table used at reset (a bootloader would have set VTOR)
         self.boot_vtor = 0
@@ -278,7 +296,44 @@ class Machine:
 
     def feeding_watchdog(self) -> bool:
         """Asleep in a loop that reloads the watchdog on every iteration."""
-        return self._sleeping and bool(self.watchdog_waits) and self.pc in self.watchdog_waits
+        return (self._sleeping and not self._locked and bool(self.watchdog_waits)
+                and self.pc in self.watchdog_waits)
+
+    # ------------------------------------------------------- what went wrong
+    def _event(self, kind: str, reason: str, **extra) -> None:
+        """Record an event; an immediate repeat (a halted CPU that is run
+        again, a fault handler that returns to the fault) only counts up."""
+        if kind != "reset":
+            for e in list(self.events)[-2:]:
+                if e["kind"] == kind and e["reason"] == reason:
+                    e["count"] = e.get("count", 1) + 1
+                    return
+        ev = {"t": round(self.clock.seconds, 6), "kind": kind, "reason": reason, "pc": self.pc,
+              "lr": self.reg("LR"), "sp": self.reg("SP"), **extra}
+        self.events.append(ev)
+        for h in self.event_hooks:
+            h(ev)
+
+    def _watchdog_running(self) -> bool:
+        w = self.bus.peripherals.get("IWDG")
+        return w is not None and w.started and w.enabled
+
+    def _lockup(self, reason: str) -> None:
+        """The CPU cannot even enter its fault handler.  From memory (ARMv7-M):
+        the core locks up, executing nothing and taking no interrupts, until a
+        reset.  With the watchdog running, time goes on until it resets the
+        chip; without it nothing ever will, so the run ends here."""
+        if self.fault_policy != "stop" and self._watchdog_running():
+            log.error("CPU locked up (%s); the watchdog will reset it", reason)
+            self._event("lockup", reason)
+            self._locked = reason
+            self.uc.emu_stop()
+        else:
+            log.error("fatal: %s", reason)
+            self.stop(reason)
+
+    def _unlock(self) -> None:
+        self._locked = None
 
     # ---------------------------------------------------------------- reset
     def reset(self, why: Optional[str] = None) -> None:
@@ -341,8 +396,7 @@ class Machine:
         try:
             uc.mem_write(sp, data)
         except UcError:
-            log.error("stack overflow while entering %s (sp=0x%08x)", nv.name_of(exc), sp)
-            self.stop("stack fault")
+            self._lockup(f"stack fault: no memory at sp=0x{sp:08x} while entering {nv.name_of(exc)}")
             return
         self.rw(A.UC_ARM_REG_SP, sp)
         # handler mode always uses MSP; clear FPCA/SPSEL like the hardware does
@@ -360,6 +414,10 @@ class Machine:
         vector = self._vector(nv.vtor, exc)
         if self.exc_trace:
             log.debug("-> %s (ret=0x%08x) vector 0x%08x", nv.name_of(exc), return_pc, vector)
+        if exc == HARDFAULT and (not vector & 1 or vector == 0xFFFFFFFF):
+            # a handler without the Thumb bit (an empty vector) faults again at once
+            self._lockup(f"fault: no HardFault handler (vector 0x{vector:08x}) after {self.fault}")
+            return
         self.rw(A.UC_ARM_REG_PC, vector | 1)
         self._sleeping = False
         self._stalled = False
@@ -432,17 +490,20 @@ class Machine:
             self._stall_resume = True
             self.uc.emu_stop()
 
-    def _fault(self, kind: str, exc: int = HARDFAULT) -> None:
+    def _fault(self, kind: str, exc: int = HARDFAULT, cfsr: int = 0, hfsr: int = 1 << 30) -> None:
         pc = self.pc
         msg = f"{kind} at pc=0x{pc:08x} lr=0x{self.reg('LR'):08x} sp=0x{self.reg('SP'):08x}"
         self.fault = msg
-        if self.fault_policy == "stop" or HARDFAULT in self.nvic.active:
-            log.error("fatal: %s", msg)
-            self.stop("fault: " + msg)
+        self.nvic.cfsr |= cfsr
+        self._event("fault", msg, cfsr=self.nvic.cfsr, regs={
+            n: self.reg(n) for n in ("r0", "r1", "r2", "r3", "r12", "xpsr")})
+        if self.fault_policy == "stop" or HARDFAULT in self.nvic.active or NMI in self.nvic.active:
+            self._lockup("fault: " + msg)
             return
+        exc = exc if self.nvic.enabled[exc] else HARDFAULT
         log.warning("fault: %s -> %s", msg, self.nvic.name_of(exc))
-        self.nvic.hfsr |= 1 << 30
-        self._take(exc if self.nvic.enabled[exc] else HARDFAULT, pc)
+        self.nvic.hfsr |= hfsr
+        self._take(exc, pc)
 
     def _on_intr(self, uc, intno, _ud):
         if intno == EXCP_EXCEPTION_EXIT:
@@ -450,15 +511,21 @@ class Machine:
         elif intno == EXCP_SWI:
             self._take(SVCALL, self.pc)
         elif intno == EXCP_BKPT:
-            pc = self.pc
-            log.warning("BKPT at 0x%08x", pc)
-            self.stop(f"bkpt at 0x{pc:08x}")
+            if self.debugger or self.fault_policy == "stop":
+                pc = self.pc
+                log.warning("BKPT at 0x%08x", pc)
+                self.stop(f"bkpt at 0x{pc:08x}")
+            else:
+                # from memory (ARMv7-M): without a debugger BKPT escalates to
+                # HardFault, HFSR.DEBUGEVT set (DebugMonitor is not modelled)
+                self._fault("bkpt", hfsr=1 << 31)
+        # CFSR bits (UFSR half) from memory: UNDEFINSTR 16, INVSTATE 17, NOCP 19, UNALIGNED 24
         elif intno == EXCP_NOCP:
-            self._fault("NOCP (coprocessor)", USAGEFAULT)
+            self._fault("NOCP (coprocessor)", USAGEFAULT, 1 << 19)
         elif intno == EXCP_UDEF:
-            self._fault("undefined instruction", USAGEFAULT)
+            self._fault("undefined instruction", USAGEFAULT, 1 << 16)
         elif intno in (EXCP_INVSTATE, EXCP_UNALIGNED):
-            self._fault(f"usage fault {intno}", USAGEFAULT)
+            self._fault(f"usage fault {intno}", USAGEFAULT, 1 << (17 if intno == EXCP_INVSTATE else 24))
         else:
             self._fault(f"cpu exception {intno}")
 
@@ -473,6 +540,7 @@ class Machine:
         try:
             uc.mem_map(page, 0x1000)
             self._auto_pages.add(page)
+            self._event("unmapped", f"{'write to' if access == 20 else 'read of'} unmapped 0x{addr:08x}")
         except UcError:
             return False
         return True
@@ -657,7 +725,7 @@ class Machine:
                 if self._early and self._early_pc and self.rr(PC) == self._early_pc[0]:
                     self._step_over_store(*self._early_pc)
                 self._early_pc = None
-                if self._stop or self._reset_req or self._sleeping:
+                if self._stop or self._reset_req or self._sleeping or self._locked:
                     return True
             self.clock.advance(self.cpi)
             nxt = self.nvic.best_pending(self._exec_priority()) if self.nvic.pend_set else None
@@ -718,6 +786,7 @@ class Machine:
                 why, self._reset_req = self._reset_req, None
                 log.warning("system reset (%s) at t=%.3fs", why, clock.seconds)
                 self.last_reset = why
+                self._event("reset", why)
                 self.reset(why)
             clock.run_due()
             for h in self.slice_hooks:
@@ -728,9 +797,23 @@ class Machine:
             if end is not None and clock.cycles >= end:
                 self.stop_reason = "time"
                 break
+            if self._locked:
+                # locked up: only time passes, until the watchdog resets the chip
+                if self._reset_req:
+                    continue
+                target = clock.next_deadline()
+                if target is None or not self._watchdog_running():
+                    self.stop_reason = self._locked
+                    break
+                if end is not None:
+                    target = min(target, end)
+                clock.cycles = max(clock.cycles + 1, target)
+                continue
             self._check_interrupts()
             if self._stop:
                 break
+            if self._locked:
+                continue
             nd = clock.next_deadline()
             if self._sleeping:
                 # WFI: jump to the next timed event (or end of budget)
@@ -808,7 +891,10 @@ class Machine:
                         self.stop_reason = "error: " + self.fault
                         self._stop = True
                         break
-                    self._fault(str(e))
+                    if e.errno == UC_ERR_INSN_INVALID:
+                        self._fault("undefined instruction", USAGEFAULT, 1 << 16)
+                    else:
+                        self._fault(str(e))
                     clock.advance(budget)
                     break
                 self.running = False
@@ -817,7 +903,7 @@ class Machine:
                     done = insns if not self._early else self.early_stop_cycles // cpi
                 done = min(done, insns)
                 clock.advance(max(1, done) * cpi)
-                if done >= insns:
+                if done >= insns or self._locked:
                     break
                 # stopped early: find out why
                 npc = self.rr(PC)
@@ -859,4 +945,6 @@ class Machine:
                     if prev in (0xBF30, 0xBF20) and not self.nvic.pend_set:
                         self._sleeping = True
                 break
+        if is_halt(self.stop_reason):
+            self._event("halt", self.stop_reason)
         return self.stop_reason or "stopped"

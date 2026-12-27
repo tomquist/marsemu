@@ -1006,6 +1006,7 @@ function renderHud() {
 }
 function renderHudCommon() {
   $("clock").firstChild.nodeValue = "T+" + fmtT(S.t);
+  $("rate").title = SN.error || "";
   $("rate").textContent = SN.error ? "stopped: error" : !SN.running ? "paused" : `${SN.rate.toFixed(1)}× real time`;
   const set = (id, bad, txt) => { const c = $(id); c.classList.remove("off"); c.classList.toggle("bad", bad); c.lastChild.nodeValue = txt; };
   const mq = (SN.fc41d.mqtt || []).some((s) => s.connected);

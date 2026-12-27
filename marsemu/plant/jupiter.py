@@ -346,7 +346,7 @@ class Jupiter:
             kw = {"profile": "aux", **(bms_kwargs or {})}
             self.bms_emu = Emulator(bms, **kw)
             self.front = CPlusBmsFrontEnd(self.bms_emu, self.pack)
-            self.sim.add_emulator(self.bms_emu)
+            self.sim.add_emulator(self.bms_emu, "bms")
             self.bms_can = self.bus.attach(EmulatorCanNode(self.bms_emu, "CAN1", "bms"))
         self.mppt.cv_source = lambda: self.micro.bms_chg_v or None
         self.dc_sources = [self.mppt]
@@ -399,7 +399,7 @@ class Jupiter:
             "limits": [round(x) for x in mi.limits()], "connected": mi.connected,
             "mos": self.mos(),
             "temp_c": round(self.pack.temp_c, 1), "pv_w": round(sum(self.mppt.pv_w), 1),
-            "pv_limit_w": self.mppt.limit_w,
+            "pv_limit_w": self.mppt.limit_w, **self.sim.health(),
         }
 
 

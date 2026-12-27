@@ -95,6 +95,20 @@ A UART keeps received bytes the firmware is too slow for.
 `emu.machine.bus.get("USART2").rx_overruns` counts them, and `strict_rx = True` on
 the same object loses them with an overrun error, as the chip does.
 
+## Crashes and resets
+
+`emu.machine.events` keeps the last 200 resets, faults, lock-ups, halts and first
+accesses to unmapped memory, oldest first; `emu.machine.event_hooks` are called
+with each new one (Cortex-M machines only). An immediate repeat only raises the
+`count` of the entry.
+
+A whole device's `run()` ends early when one of its MCUs stops for good;
+`status()["halted"]` (or `device.sim.halted`) then says which and why, and
+running on raises `marsemu.plant.cosim.DeviceHalted`, unless a reset
+(`emu.machine.request_reset("pin")`) or a new event gets the MCU going again. Set
+`device.sim.raise_on_halt = True` to have the first `run()` raise as well.
+A deliberate `machine.stop("why")` also ends the run; the next one resumes there.
+
 ## Extending: board models
 
 Board models plug into the peripheral models without touching the core:

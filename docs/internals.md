@@ -30,6 +30,15 @@ uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matte
   EXC_RETURN, as the hardware does; otherwise a handler preempted inside FP
   code loses its condition flags.
 
+* **Crashes end like on the chip.** A fault while HardFault is active, or with no
+  usable handler or stack, locks the core up: it executes nothing, time goes on,
+  and a running IWDG resets the chip. Without one nothing would ever change, so
+  the run ends and says so. BKPT is a HardFault unless GDB is attached. Lock-up,
+  BKPT escalation and the CFSR/HFSR bits are written from memory of the ARMv7-M
+  manual, not checked against hardware; the DebugMonitor exception and the
+  BusFault/MemManage bits of CFSR are not modelled. The C2000 devices have no
+  lock-up state: a halted C28x ends the run even with its watchdog running.
+
 ## Peripherals
 
 Behavioural models (`periph/n32g45x.py`, `periph/stm32.py`, `periph/hrtim.py`)

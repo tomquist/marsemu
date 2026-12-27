@@ -324,7 +324,7 @@ def firmware_mppt(sim, bus, image, pack, strings: Sequence[float] = (0, 0, 0, 0)
         sim.add_remote(node)
     else:
         node = bus.attach(LocalMppt(image, kwargs, pack, strings, voc))
-        sim.add_emulator(node.emu)
+        sim.add_emulator(node.emu, "mppt")
     bus.monitors.append(node._watch)
     return node
 

@@ -199,7 +199,7 @@ class CtCallback:
 
 
 # --------------------------------------------------------------------------- HTTP
-def serve_http(port: int, house: House, status, set_pv=None, set_faults=None) -> ThreadingHTTPServer:
+def serve_http(port: int, house: House, status, set_pv=None, set_faults=None, events=None) -> ThreadingHTTPServer:
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -219,6 +219,8 @@ def serve_http(port: int, house: House, status, set_pv=None, set_faults=None) ->
                            | {"total": round(sum(g.values()), 1)})
             elif self.path.startswith("/status"):
                 self._json(status())
+            elif self.path.startswith("/events") and events is not None:
+                self._json(events())
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -401,6 +403,15 @@ def timed_fault(text: str) -> tuple:
     if not (0 <= at < float("inf") and name and eq):
         raise argparse.ArgumentTypeError(f"expected T:NAME=VALUE, not {text!r}")
     return at, name, value
+
+
+def halt_exit_code(device) -> int:
+    """1, with a message, if an MCU of the device halted; else 0."""
+    h = device.sim.halted
+    if not h:
+        return 0
+    print(f"{h['name']} MCU halted at t={h['t']:.3f} s: {h['reason']}", file=sys.stderr, flush=True)
+    return 1
 
 
 def add_parser(sub) -> None:
@@ -627,7 +638,7 @@ def cmd_venus3(args) -> int:
         print(f"Ethernet: Modbus TCP on 127.0.0.1:{v.ch395.host_port}", flush=True)
     status = lambda: {**v.status(), "grid": house.grid(), "ct_polls": meter.polls}
     if args.http_port:
-        serve_http(args.http_port, house, status, set_pv, set_faults)
+        serve_http(args.http_port, house, status, set_pv, set_faults, lambda: list(e.machine.events))
         print(f"grid power at http://127.0.0.1:{args.http_port}/power, status at /status", flush=True)
 
     e.on("mqtt_publish", lambda t, p: log.info("MQTT> %s %s", t, p[:200]))
@@ -635,6 +646,8 @@ def cmd_venus3(args) -> int:
     # the CPU's own reset warning is silenced with the rest of emu.cpu
     e.machine.reset_hooks.append(lambda: print(
         f"[{v.time:8.1f}] control MCU reset ({e.machine.last_reset or 'reset'})", flush=True))
+    e.machine.event_hooks.append(lambda ev: ev["kind"] in ("fault", "lockup") and print(
+        f"[{v.time:8.1f}] control MCU {ev['kind']}: {ev['reason']}", flush=True))
     if args.at:
         e.on("at", lambda line: print(f"[{v.time:8.1f}] AT  {line}", flush=True))
         e.on("at_rx", lambda line, ms=None: print(
@@ -669,7 +682,7 @@ def cmd_venus3(args) -> int:
     t0 = time.time()
     try:
         if args.seconds is None:
-            while True:
+            while not v.sim.halted:
                 v.run(60)
         else:
             v.run(args.seconds)
@@ -678,4 +691,4 @@ def cmd_venus3(args) -> int:
     finally:
         v.close()
     print(f"{v.time:.1f} virtual seconds in {time.time() - t0:.1f} s", flush=True)
-    return 0
+    return halt_exit_code(v)

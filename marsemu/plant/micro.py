@@ -731,7 +731,7 @@ def firmware_micro(sim, bus, image, pack, *, spec: Optional[MicroBoardSpec] = No
         sim.add_remote(node)
     else:
         node = bus.attach(LocalMicro(image, kwargs, pack, spec, llc_irq_divider, eeprom_path))
-        sim.add_emulator(node.emu)
+        sim.add_emulator(node.emu, "micro")
     bus.monitors.append(node._watch)
     return node
 

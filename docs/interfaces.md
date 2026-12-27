@@ -234,9 +234,18 @@ The whole-device commands serve the house on `--http-port` (8090):
 * `POST /load` with `{"A": 1500}` changes the load (negative = solar export)
 * `POST /pv` with `{"pv": [W, …]}` changes the available PV power
 * `GET /status` → the device's state (AC/DC power, SOC, pack, BMS limits,
-  MOSFETs, CT polls)
+  MOSFETs, CT polls), and the MCUs' health: `halted` (`null`, or which MCU
+  stopped for good, why and when), and the control MCU's `resets`,
+  `last_reset` and `last_fault`. A reset loop driven by the watchdog shows as a
+  rising `resets`. Resets of the other MCUs (BMS, inverter) are not counted here
+* `GET /events` → the control MCU's last 200 resets, faults, lock-ups and first
+  accesses to unmapped memory, with time, `pc`, `lr`, `sp` and, for a fault,
+  `cfsr` and `r0`-`r3`
 * `POST /fault` (B2500) with `{"cell1": 2000, "afe": "nack"}` makes sensors and
   parts fail, `null` ends a fault; the answer lists the faults in force
+
+When an MCU halts (a crash with no watchdog running), the command ends with a
+message and exit code 1.
 
 `--json-log FILE` writes the same state as one JSON line every `--status-every`
 virtual seconds, which is the way to keep a time series (the dashboard's charts

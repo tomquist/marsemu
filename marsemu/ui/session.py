@@ -127,6 +127,7 @@ class DeviceSession:
             self.house = House({"A": float(load)})
             self.meter = connect_house(self.dev, self.house, meter, self.ct_mac) if self.HAS_HOUSE else None
             self._hook_module()
+            self._hook_mcu()
             self._hook_device()
             if setup and self.HAS_HOUSE:
                 configure_self_consumption(self.dev, self.ct_mac, say=lambda text: self._log("FW", "", text))
@@ -177,6 +178,13 @@ class DeviceSession:
         with self.lock:
             self._seq += 1
             self.events.append(Event(seq=self._seq, t=round(self.dev.time, 2), ch=ch, dir=direction, text=text))
+
+    def _hook_mcu(self) -> None:
+        """Resets, faults and lock-ups of the control MCU, on the ALARM channel."""
+        hooks = getattr(self.emu.machine, "event_hooks", None)      # not on the HMI's C28x
+        if hooks is not None:
+            hooks.append(lambda ev: ev["kind"] in ("reset", "fault", "lockup") and self._log(
+                "ALARM", "", f"control MCU {ev['kind']}: {ev['reason']}"))
 
     def _hook_module(self) -> None:
         from ..cli import redact_wifi
@@ -443,6 +451,12 @@ class DeviceSession:
                 w0 = time.monotonic()
                 self.dev.run(dt)
                 w1 = time.monotonic()
+                h = self.dev.sim.halted
+                if h:
+                    self.error = f"{h['name']} MCU halted at t={h['t']:.2f} s: {h['reason']}"
+                    self._log("ALARM", "", self.error)
+                    self._take_snapshot()
+                    return
                 if self.paused:
                     self._step_s -= dt
                 # the pace you see (emulated per wall second, waits included), over the last second
@@ -493,7 +507,8 @@ class DeviceSession:
                 "w": round(self._battery_w(), 1), "temp": round(p.temp_c, 1),
                 "cells": [round(v * 1000, 1) for v in p.cell_voltages],
                 "capacity_ah": p.capacity_ah, "ah_in": round(p.charged_ah, 3), "ah_out": round(p.discharged_ah, 3)},
-            "mcu": {"pc": pc, "cycles": m.clock.cycles, "hz": m.clock.hz, "irqs": self._irqs()},
+            "mcu": {"pc": pc, "cycles": m.clock.cycles, "hz": m.clock.hz, "irqs": self._irqs(),
+                    **d.sim.health()},
             "fc41d": {"wifi": bool(mod.wifi_up), "ble": mod.ble_name, "version": mod.cfg.version, "uart": self.fc41d_uart,
                       "real": self.emu._fc41d_firmware is not None,
                       "mqtt": [{"host": s.host, "port": s.port, "connected": s.connected, "client_id": s.client_id,

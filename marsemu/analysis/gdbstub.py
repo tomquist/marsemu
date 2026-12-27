@@ -99,6 +99,7 @@ class GdbServer:
         print(f"waiting for gdb on {self.host}:{self.port} (target remote :{self.port})", flush=True)
         self.conn, _ = srv.accept()
         log.warning("gdb connected")
+        self.m.debugger = True
         while True:
             pkt = self._recv_packet()
             if pkt is None:
@@ -109,6 +110,7 @@ class GdbServer:
             if reply is not None:
                 self._send(reply)
         self._clear()
+        self.m.debugger = False
         try:
             self.conn.close()
         except OSError:
