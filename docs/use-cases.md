@@ -72,7 +72,8 @@ Examples by task, with the options that do it. `CONTROL.bin`, `BMS.bin` and
 * *Breakpoints and hooks*: `--gdb 3333` for GDB, Ghidra or IDA;
   `machine.add_code_hook(addr, fn)` from Python.
 * *What does the firmware touch?* `--trace-mmio FILE` logs every peripheral
-  access with register names, `--coverage FILE` the executed code, `--at` the
+  access of the CPU with register names (`r`/`w`; `rb`/`wb` through the bit-band
+  alias, with the whole register's value), `--coverage FILE` the executed code, `--at` the
   full AT conversation with the Wi‑Fi module, `--json-log` every MQTT, BLE and
   HTTP exchange.
 * *Look at the wires between MCUs*: CAN frames between the Venus control, BMS

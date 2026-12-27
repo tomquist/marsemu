@@ -1671,22 +1671,25 @@ def _map_bitband(machine) -> None:
         b = (b | (1 << bit)) if value & 1 else (b & ~(1 << bit))
         machine.write(addr, bytes([b & 0xFF]))
 
+    # tracers see the word register behind the alias, as kind "rb" or "wb"
     def per_rd(uc_, off, size, _):
         addr = 0x40000000 + (off >> 5)
-        bit = (off >> 2) & 31
-        word = addr & ~3
-        bitpos = bit + 8 * (addr & 3)
-        return (machine.bus.read(word, 4) >> bitpos) & 1
+        bitpos = ((off >> 2) & 7) + 8 * (addr & 3)
+        p, reg = machine.bus.route(addr & ~3)
+        v = p.read32(reg)
+        for t in machine.bus.tracers:
+            t("rb", p, reg, 4, v)
+        return (v >> bitpos) & 1
 
     def per_wr(uc_, off, size, value, _):
         addr = 0x40000000 + (off >> 5)
-        bit = (off >> 2) & 7
-        word = addr & ~3
-        bitpos = bit + 8 * (addr & 3)
-        p = machine.bus.owner(word)
-        cur = p.regs.get(word - p.base, 0)
+        bitpos = ((off >> 2) & 7) + 8 * (addr & 3)
+        p, reg = machine.bus.route(addr & ~3)
+        cur = p.regs.get(reg, 0)
         new = (cur | (1 << bitpos)) if value & 1 else (cur & ~(1 << bitpos))
-        p.write32(word - p.base, new)
+        for t in machine.bus.tracers:
+            t("wb", p, reg, 4, new)
+        p.write32(reg, new)
 
     uc.mmio_map(0x22000000, 0x02000000, sram_rd, None, sram_wr, None)
     uc.mmio_map(0x42000000, 0x00600000, per_rd, None, per_wr, None)

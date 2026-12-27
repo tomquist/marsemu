@@ -7,6 +7,10 @@ from unicorn import UC_HOOK_BLOCK
 class MmioTracer:
     """Logs every peripheral register access as ``t pc kind periph.reg size value``.
 
+    ``kind`` is ``r`` or ``w``, and ``rb`` or ``wb`` for a single bit accessed
+    through the bit-band alias: the line then shows the whole register (after
+    the write).  Transfers a DMA model makes by itself are not logged.
+
     Note: Unicorn reports the PC of the accessing instruction for MMIO, so
     the PC column is exact."""
 
