@@ -377,6 +377,12 @@ and a microinverter on each output, modelled as an MPP tracker because the
 firmware shapes the output like a PV panel and lets the inverter find the
 power. Register-level details are in `plant/b2500.py`.
 
+`--inverter-w` caps what each microinverter input draws, in W DC (AC is 4.5 %
+less), from the start-up sweep on. With 0, or `plant.inverters[k].connected =
+False`, nothing is connected: the output rests at 60 V and gives nothing. At its
+limit the model first moves to a lower voltage, as far as 16 V, then draws less
+than the reference allows; how a given real inverter behaves there is not known.
+
 The front end's charge and discharge FETs gate the main pack: with one open,
 current still flows the other way (its body diode; assumed). With no pack to
 take or supply the power, PV backs off to what the outputs use, and the

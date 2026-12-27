@@ -112,6 +112,17 @@ class PvArray:
     def current(self, v: float) -> float:
         return self.isc * self._shape(v) if v < self.voc else 0.0
 
+    def backed_off(self, v: float, p_max: float) -> Tuple[float, float]:
+        """The operating point above ``v`` and the MPP where the array gives ``p_max``."""
+        lo, hi = max(v, self.vmp), self.voc
+        for _ in range(30):
+            mid = (lo + hi) / 2
+            if mid * self.current(mid) > p_max:
+                lo = mid
+            else:
+                hi = mid
+        return hi, self.current(hi)
+
     def voltage_for(self, i: float) -> float:
         """Voltage where the curve delivers ``i`` (bisection)."""
         lo, hi = 0.0, self.voc
@@ -154,27 +165,16 @@ class PvConverter:
             # backs off towards open circuit
             p_max = self.i_lim * v_batt / self.efficiency
             if tv * ti > p_max:
-                tv, ti = self._backed_off(tv, p_max)
+                tv, ti = arr.backed_off(tv, p_max)
         k = 1 - math.exp(-dt / self.tau)
         self.v += (tv - self.v) * k
         self.i += (ti - self.i) * k
 
-    def _backed_off(self, v: float, p_max: float) -> Tuple[float, float]:
-        """The operating point above ``v`` and the MPP where the array gives ``p_max``."""
-        arr = self.array
-        lo, hi = max(v, arr.vmp), arr.voc
-        for _ in range(30):
-            mid = (lo + hi) / 2
-            if mid * arr.current(mid) > p_max:
-                lo = mid
-            else:
-                hi = mid
-        return hi, arr.current(hi)
 
     def curtail(self, dc_w: float) -> None:
         """The bus takes no more than ``dc_w`` from this converter."""
         if self.dc_power > dc_w:
-            self.v, self.i = self._backed_off(self.v, dc_w / self.efficiency)
+            self.v, self.i = self.array.backed_off(self.v, dc_w / self.efficiency)
 
     @property
     def power(self) -> float:
@@ -189,13 +189,16 @@ class PvConverter:
 class MicroInverterInput:
     """One DC input of a microinverter: an MPP tracker on its input voltage
     (a sweep of the whole range at start-up, and every ``rescan_s`` if set,
-    then perturb-and-observe on the power averaged over each step), an AC
-    power cap, and a dropout below ``drop_w``."""
+    then perturb-and-observe on the power averaged over each step), a cap on
+    its DC power, and a dropout below ``drop_w``.  With a cap of 0, or
+    :attr:`connected` False, nothing hangs on the output."""
 
     def __init__(self, max_w: float = 400.0, v_min: float = 16.0, v_max: float = 58.0,
                  step_v: float = 0.5, period_s: float = 0.5, scan_step_v: float = 1.0,
                  rescan_s: Optional[float] = None, efficiency: float = 0.955):
         self.max_w = max_w
+        #: False: the input is unplugged (or the inverter has lost its grid)
+        self.connected = True
         self.v_min = v_min
         self.v_max = v_max
         self.step_v = step_v
@@ -216,13 +219,20 @@ class MicroInverterInput:
         self.p_dc = 0.0
         self._t = 0.0
         self._e = 0.0
+        self._offered = 0.0
         self._since_scan = 0.0
         self.scanning = False
         self._best = (0.0, v_max)
 
+    @property
+    def takes_power(self) -> bool:
+        return self.connected and self.max_w > 0
+
     def starved(self, dt: float, p_dc: float) -> bool:
-        """True once the input power has been below ``drop_w`` for ``drop_s``."""
-        self._low_s = self._low_s + dt if p_dc < self.drop_w and not self.scanning else 0.0
+        """True once the input power has been below ``drop_w`` for ``drop_s``
+        (an inverter whose own cap is that low lives with less)."""
+        low = p_dc < min(self.drop_w, 0.5 * self.max_w)
+        self._low_s = self._low_s + dt if low and not self.scanning else 0.0
         if self._low_s >= self.drop_s:
             self._low_s = 0.0
             return True
@@ -234,17 +244,20 @@ class MicroInverterInput:
         self.v_set = min(self.v_max, v_open)
         self.scanning = True
         self._best = (0.0, self.v_set)
-        self._t = self._e = self._since_scan = 0.0
+        self._t = self._e = self._offered = self._since_scan = 0.0
 
-    def track(self, dt: float, p_dc: float) -> None:
+    def track(self, dt: float, p_dc: float, offered: Optional[float] = None) -> None:
+        """``p_dc``: what the inverter takes, W; ``offered``: what the source would
+        give at this voltage, if that is more."""
         self.p_dc = p_dc
         self._t += dt
         self._e += p_dc * dt
+        self._offered += (p_dc if offered is None else offered) * dt
         self._since_scan += dt
         if self._t < self.period:
             return
-        p = self._e / self._t
-        self._t = self._e = 0.0
+        p, offered = self._e / self._t, self._offered / self._t
+        self._t = self._e = self._offered = 0.0
         if self.scanning:
             if p > self._best[0]:
                 self._best = (p, self.v_set)
@@ -259,7 +272,7 @@ class MicroInverterInput:
         if self.rescan_s and self._since_scan >= self.rescan_s:
             self.start(self.v_max)
             return
-        if p > self.max_w:
+        if offered > self.max_w:
             self.v_set -= self.step_v                # limit: move off the MPP
             self.dir = -1.0
         else:
@@ -309,22 +322,29 @@ class OutputStage:
             self.v *= math.exp(-dt / 0.5)             # input capacitors discharge
             inv.track(dt, 0.0)
             return
+        if not inv.takes_power:
+            self.powered_s = 0.0
+            self.v, self.i = self.v_max, 0.0
+            inv.track(dt, 0.0)
+            return
         if self.powered_s < inv.start_s <= self.powered_s + dt:
             # connects: tracking starts from the open-circuit voltage downwards
             inv.start(self.v_max)
         self.powered_s += dt
         if self.powered_s < inv.start_s:
             # the inverter waits before it starts drawing power
-            want, v = 0.0, self.v_max
+            source, v = 0.0, self.v_max
         else:
             # CC/CV source: up to the current limit below v_max, tailing off above
             v = min(inv.v_set, self.v_max)
-            want = self.i_lim * max(0.0, min(1.0, 1.0 - (inv.v_set - self.v_max) / 2))
+            source = self.i_lim * max(0.0, min(1.0, 1.0 - (inv.v_set - self.v_max) / 2))
         d = self.slew * dt
-        self.i += max(-d, min(d, want - self.i))
+        self.i += max(-d, min(d, source - self.i))
         self.v = v
-        self.i = min(self.i, dc_max * self.efficiency / v) if v > 0 else self.i
-        inv.track(dt, self.v * self.i)
+        if v > 0:
+            # the inverter takes no more than its limit, whatever the source could give
+            self.i = min(self.i, dc_max * self.efficiency / v, inv.max_w / v)
+        inv.track(dt, self.v * self.i, min(v * source, dc_max * self.efficiency))
         if self.powered_s >= inv.start_s and inv.starved(dt, self.v * self.i):
             self.powered_s = 0.0                      # disconnected: restart sequence
 
@@ -373,15 +393,25 @@ class SwitchedOutput:
             self.v *= math.exp(-dt / 0.5)
             inv.track(dt, 0.0)
             return
+        if not inv.takes_power:
+            self.powered_s = 0.0
+            self.v = arr.voc if arr is not None else v_batt
+            self.i = self.p = 0.0
+            inv.track(dt, 0.0)
+            return
         if self.powered_s < inv.start_s <= self.powered_s + dt:
             inv.start(arr.voc if arr is not None else inv.v_max)
         self.powered_s += dt
+        limited = False
         if source == "pv":
             if self.powered_s < inv.start_s:
                 self.v, self.i = arr.voc, 0.0
             else:
                 self.v = min(inv.v_set, arr.voc)
                 self.i = arr.current(self.v)
+                limited = self.v * self.i > inv.max_w
+                if limited:                           # takes less than the panel has: its voltage rises
+                    self.v, self.i = arr.backed_off(self.v, inv.max_w)
             self.p = self.v * self.i
         else:
             # a battery is a stiff source: the inverter simply ramps to its limit
@@ -391,7 +421,7 @@ class SwitchedOutput:
             self.p = min(self.p, dc_max)
             self.i = self.p / v_batt if v_batt else 0.0
         inv.p_dc = self.p
-        if source == "pv":
+        if source == "pv" and (inv.scanning or not limited):   # at its limit it has nothing to look for
             inv.track(dt, self.p)
 
     @property

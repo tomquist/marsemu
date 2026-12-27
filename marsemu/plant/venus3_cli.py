@@ -425,7 +425,7 @@ def _add(sub, cmd: str, model: str) -> None:
                        help="battery packs in the stack, each with its own BMS (same SOC as --soc)")
     if cmd == "b2500":
         v.add_argument("--inverter-w", default="400,400", metavar="W,W",
-                       help="AC limit of the microinverter input on each output, W")
+                       help="power limit of the microinverter input on each output, W DC; 0: nothing connected")
         v.add_argument("--extension-packs", type=int, default=0, choices=[0, 1, 2],
                        help="extension battery packs on the bus (same SOC as --soc)")
     v.add_argument("-t", "--seconds", type=float, default=None, help="virtual seconds to run (default: forever)")
