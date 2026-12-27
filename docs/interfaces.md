@@ -238,6 +238,19 @@ The whole-device commands serve the house on `--http-port` (8090):
 * `POST /fault` (B2500) with `{"cell1": 2000, "afe": "nack"}` makes sensors and
   parts fail, `null` ends a fault; the answer lists the faults in force
 
+`--json-log FILE` writes the same state as one JSON line every `--status-every`
+virtual seconds, which is the way to keep a time series (the dashboard's charts
+hold the last 5 minutes and have no export).
+
+A B2500 lists both sides of everything as pairs: `pv_w`, `pv_v`, `pv_a`,
+`pv_on`, `out_w`, `out_v`, `out_a`, `out_on`, `heatsink_c`. `pv_on` and `out_on` are the
+firmware's switches, so an output that is off can be told from one that delivers
+nothing. `cells_mv` are the cells of the pack model; `afe` (`bstatus` = BSTATUS1–3,
+`balance` = bit mask of the cells being discharged, `bad_crc` = writes with a wrong
+checksum) and `adc` (counts by signal) are what the firmware can read, and
+`adc_layout` says on which channel. Until the firmware has started its ADC DMA,
+`adc_layout` shows HMA V232's.
+
 ### Faults (B2500)
 
 The same names work in `POST /fault`, as `--fault T:NAME=VALUE` (from T virtual

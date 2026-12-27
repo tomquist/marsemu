@@ -685,3 +685,57 @@ def test_dashboard_takes_the_same_faults(b2500_file):
         assert s.faults["wifi"] and "wifi" not in s.plant.overrides
     finally:
         s.stop()
+
+
+# -- status()
+def test_status_tells_what_is_switched_on_and_what_the_firmware_reads(b2500_bench):
+    b = b2500_bench(pack=pack(0.5, spread=0.1), pv=[300, 200], heatsink_c=(40.0, 30.0))
+    b.output_ma(5)                                    # on, with a reference of next to nothing
+    b.pins(6, 14)
+    b.afe_write(0x00, 0x1E)
+    b.afe_write(0x41, 0x20)                           # the MCU balances cell 14
+    b.run(20)
+    p, st = b.plant, b.plant.status()
+    assert st["pv_on"] == [True, False] and st["out_on"] == [True, False]
+    assert st["out_w"][0] < 1 and st["out_w"][1] == 0
+    assert st["pv_a"][0] * st["pv_v"][0] == pytest.approx(st["pv_w"][0], abs=0.5) and st["pv_a"][1] == 0
+    assert st["out_a"][0] == pytest.approx(p.out[0].i, abs=1e-3)
+    assert st["cells_mv"] == pytest.approx([v * 1000 for v in b.pack.cell_voltages], abs=0.1)
+    assert st["heatsink_c"] == [40, 30]
+    assert st["afe"] == {"bstatus": b.afe_read(0x43, 3), "balance": 1 << 13, "bad_crc": 0}
+    assert st["afe"]["bstatus"][2] & 0x80, "charging"
+    for sig, where in st["adc_layout"].items():
+        adc, ch = where.split(":")
+        assert st["adc"][sig] == p._sample(adc, int(ch))
+    assert set(st["adc"]) == {*HMA_V232_LAYOUT, "heatsink0", "heatsink1"}
+
+
+def test_v1_status_and_dashboard_show_which_outputs_are_on(b2500_bench):
+    b = b2500_bench("b2500-v1", pv=[0, 300])
+    b.pins(15)
+    b.run(1)
+    st = b.plant.status()
+    assert st["out_on"] == [True, False] and st["out_w"] == [0, 0], "the inverter has not started"
+    assert "out_v0" not in st["adc"] and st["adc_layout"]["out_i0"] == "ADC1:1"
+    b.pins(12)
+    b.run(60)
+    st = b.plant.status()
+    assert st["out_on"] == [False, True] and st["pv_on"] == [False, False]
+    assert st["pv_a"][1] == st["out_a"][1] > 5
+
+
+def test_dashboard_snapshot_agrees_with_status(b2500_file):
+    from marsemu.ui.session import B2500Session
+    s = B2500Session(b2500_file, extension_packs=1)
+    try:
+        s.dev.run(0.5)
+        s._take_snapshot()
+        snap, st = s.snapshot, s.plant.status()
+        for key, names in (("pv", ("w", "v", "a", "on")), ("out", ("w", "v", "a", "on"))):
+            for n in names:
+                assert [x[n] for x in snap[key]] == st[f"{key}_{n}"], (key, n)
+        assert snap["pack"]["cells"] == st["cells_mv"] and snap["afe"]["bstatus"] == st["afe"]["bstatus"]
+        assert snap["heatsink"] == max(st["heatsink_c"]) and snap["ext"][0]["soc"] == st["ext"][0]["soc"]
+        assert sorted(snap["mcu"]["adc"].values()) == sorted(st["adc"].values())
+    finally:
+        s.stop()

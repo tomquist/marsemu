@@ -45,7 +45,7 @@ import math
 import os
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
-from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, Sh367309
+from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, BSTATUS1, BSTATUS3, Sh367309
 from .battery import LfpPack
 
 log = logging.getLogger(__name__)
@@ -377,13 +377,18 @@ class SwitchedOutput:
         self.ramp = ramp_w_per_s
         self.battery_on = False
         self.passthrough: Optional[PvArray] = None
-        self.enabled = False                   # compatibility with OutputStage users
+
         self.i_lim = 0.0
         self.v = 0.0
         self.i = 0.0
         self.p = 0.0
         self.powered_s = 0.0
         self._source = None
+
+    @property
+    def enabled(self) -> bool:
+        """The firmware has connected the battery or the PV2 panel to it."""
+        return self.battery_on or self.passthrough is not None
 
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         pass
@@ -851,22 +856,40 @@ class B2500Plant:
     def ac_power(self) -> float:
         return sum(inv.ac_power for inv in self.inverters)
 
+    @property
+    def pv_current(self) -> List[float]:
+        """What each panel gives, A (see :attr:`pv_power`)."""
+        return [self.pv[0].i, self.out[1].i if self.passthrough_on else self.pv[1].i]
+
     def status(self) -> dict:
+        """The plant's truth, except ``adc`` and ``afe``: what the firmware can read.
+        ``pv_on`` and ``out_on`` are the firmware's switches (PB6/7, PB14/15; v1: also PB12)."""
+        layout = self.adc_layout
         return {
             "pv_w": [round(w, 1) for w in self.pv_power],
             "pv_v": [round(c.v, 2) for c in self.pv],
+            "pv_a": [round(i, 3) for i in self.pv_current],
+            "pv_on": [bool(c.enabled) for c in self.pv],
             "pv_ref_v": [round(c.v_ref, 2) for c in self.pv],
             "pv_ilim_a": [round(c.i_lim, 2) for c in self.pv],
             "out_w": [round(o.power, 1) for o in self.out],
             "out_v": [round(o.v, 2) for o in self.out],
+            "out_a": [round(o.i, 3) for o in self.out],
+            "out_on": [bool(o.enabled) for o in self.out],
             "out_i_lim": [round(o.i_lim, 2) for o in self.out],
             "inv_v": [round(i.v_set, 1) for i in self.inverters],
             "ac_w": round(self.ac_power, 1),
             "soc": round(self.pack.soc * 100, 2),
             "pack_v": round(self.pack.voltage, 2),
             "i_a": round(self.pack.current_a, 2),
+            "cells_mv": [round(v * 1000, 1) for v in self.pack.cell_voltages],
+            "heatsink_c": [round(t, 1) for t in self.heatsinks],
             "fets": self.afe.fets(),
             "afe_trips": sorted(self.afe.trips),
+            "afe": {"bstatus": list(self.afe.regs[BSTATUS1:BSTATUS3 + 1]), "balance": self.afe.balancing(),
+                    "bad_crc": self.afe.bad_crc},
+            "adc": {sig: self.adc[pin] for sig, pin in layout.items()},
+            "adc_layout": {sig: f"{adc}:{ch}" for sig, (adc, ch) in layout.items()},
             **({"passthrough": self.passthrough_on} if self.v1 else {}),
             **({"faults": dict(self.overrides)} if self.overrides else {}),
             **({"ext": [{"soc": round(x.pack.soc * 100, 2), "pack_v": round(x.pack.voltage, 2),

@@ -618,20 +618,19 @@ class B2500Session(DeviceSession):
 
     def _device_snapshot(self) -> dict:
         st, afe, d = self.plant, self.plant.afe, self.dev
+        s = st.status()                               # one source with /status and --json-log
         return {
             "overrides": dict(st.overrides),
-            "heatsink": round(max(st.heatsinks), 1),
-            "pv": [{"avail": round(a, 1), "w": round(w, 1), "v": round(c.v, 2), "a": round(c.i, 3),
-                    "v_ref": round(c.v_ref, 2), "i_lim": round(c.i_lim, 2), "on": bool(c.enabled)}
-                   for a, c, w in zip(self.sun, st.pv, st.pv_power)],
-            "out": [{"w": round(o.power, 1), "v": round(o.v, 2), "a": round(o.i, 3),
-                     "i_lim": round(o.i_lim, 3), "on": bool(o.enabled)} for o in st.out],
+            "heatsink": max(s["heatsink_c"]),
+            "pv": [{"avail": round(a, 1), "w": w, "v": v, "a": i, "v_ref": ref, "i_lim": lim, "on": on}
+                   for a, w, v, i, ref, lim, on in zip(self.sun, s["pv_w"], s["pv_v"], s["pv_a"], s["pv_ref_v"],
+                                                       s["pv_ilim_a"], s["pv_on"])],
+            "out": [{"w": w, "v": v, "a": i, "i_lim": round(o.i_lim, 3), "on": on}
+                    for o, w, v, i, on in zip(st.out, s["out_w"], s["out_v"], s["out_a"], s["out_on"])],
             "inv": [{"v_set": round(i.v_set, 2)} for i in st.inverters],
-            "afe": {"fets": afe.fets(), "bal": afe.balancing(),
-                    "bstatus": [afe.regs[0x43], afe.regs[0x44], afe.regs[0x45]],
+            "afe": {"fets": s["fets"], "bal": s["afe"]["balance"], "bstatus": s["afe"]["bstatus"],
                     "reads": sum(afe.reads.values()) if isinstance(afe.reads, dict) else 0},
-            "ext": [{"soc": round(q.soc * 100, 2), "v": round(q.voltage, 2), "a": round(q.current_a, 2)}
-                    for q in st.ext_packs],
+            "ext": [{"soc": x["soc"], "v": x["pack_v"], "a": x["i_a"]} for x in s.get("ext", [])],
             "bus": {k: v for k, v in (d.bus.status or {}).items() if k not in ("raw", "cmd", "len", "type")},
             "mcu": {"regs": self._registers(),
                     "adc": {f"{a} ch{c}": v for (a, c), v in sorted(st.adc.items())}},

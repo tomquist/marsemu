@@ -900,7 +900,7 @@ function renderB2500() {
   for (let i = 0; i < 2; i++) {
     const n = i + 1, pv = SN.pv[i], o = SN.out[i];
     V["pv" + n].textContent = Math.round(pv.w) + " W";
-    V["pv" + n + "s"].textContent = pv.on ? `${pv.v.toFixed(1)} V · ${pv.a.toFixed(2)} A` : "converter off";
+    V["pv" + n + "s"].textContent = pv.on || pv.w > 0 ? `${pv.v.toFixed(1)} V · ${pv.a.toFixed(2)} A` : "converter off";
     V["pv" + n + "t"].textContent = `ref ${pv.v_ref.toFixed(1)} V · ≤ ${pv.i_lim.toFixed(1)} A`;
     V["out" + n].textContent = Math.round(o.w) + " W";
     V["out" + n + "s"].textContent = o.on ? `${o.v.toFixed(1)} V · ${o.a.toFixed(2)} A` : "off";
