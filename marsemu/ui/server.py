@@ -59,6 +59,8 @@ class UiApp:
         self.module, self.module_ports = dict(module or {}), list(module_ports)
         self.session: Optional[DeviceSession] = None
         self.lock = threading.Lock()
+        #: one start or stop at a time: a start may resume what the stop before it saves
+        self._switching = threading.RLock()
         self.message: Optional[str] = None
         os.makedirs(firmware_dir, exist_ok=True)
         self._info: Dict[str, dict] = {}
@@ -98,6 +100,10 @@ class UiApp:
 
     # ---------------------------------------------------------------- device
     def start(self, opts: dict) -> dict:
+        with self._switching:
+            return self._start(opts)
+
+    def _start(self, opts: dict) -> dict:
         images = self.images()
         name = os.path.basename(str(opts.get("image", "")))
         info = next((i for i in images if i["name"] == name), None)
@@ -159,10 +165,11 @@ class UiApp:
         return {"started": name}
 
     def stop(self) -> None:
-        with self.lock:
-            sess, self.session = self.session, None
-        if sess:
-            sess.stop()
+        with self._switching:
+            with self.lock:
+                sess, self.session = self.session, None
+            if sess:
+                sess.stop()
 
     def state(self) -> dict:
         s = self.session

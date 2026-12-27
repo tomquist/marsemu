@@ -3,7 +3,7 @@ register layout of the public datasheet."""
 import pytest
 
 from marsemu.periph.sh36735 import crc8_07
-from marsemu.periph.sh367309 import BFLAG1, BFLAG2, BSTATUS1, BSTATUS2, CONF, CURRENT_TRIPS, Sh367309
+from marsemu.periph.sh367309 import BFLAG1, BFLAG2, BSTATUS1, BSTATUS2, CONF, CUR, CURRENT_TRIPS, Sh367309
 from marsemu.plant.b2500 import RSENSE_OHM, afe_ntc_kohm
 
 #: example thresholds: OV 3.80/3.65 V 1 s, UV 2.20/2.34 V 1 s, OCD1 40 mV 4 s,
@@ -202,3 +202,14 @@ def test_balancing_by_the_chip_above_balv_but_not_when_hot():
     b.set(mv=3520, cell=9, temp=65)
     b.run(3)
     assert b.chip.trips == {"OTC"} and b.chip.balancing() == 0
+
+
+def test_current_thresholds_beyond_the_measuring_range():
+    b = Bench(r0C=0xFF, r0D=0xFF, r0E=0x90)                # SC at 320 mV; CUR ends at 244 mV
+    b.set(amps=-300 / 1000 / RSENSE_OHM)
+    b.run(0.2)
+    assert not b.chip.trips
+    b.set(amps=-340 / 1000 / RSENSE_OHM)
+    b.run(0.2)
+    assert b.chip.trips == {"SC"}
+    assert int.from_bytes(b.chip.regs[CUR:CUR + 2], "big", signed=True) == -32768     # what the firmware reads

@@ -267,7 +267,8 @@ The whole-device commands serve the house on `--http-port` (8090):
   accesses to unmapped memory, with time, `pc`, `lr`, `sp` and, for a fault,
   `cfsr` and `r0`-`r3`
 * `POST /fault` (B2500) with `{"cell1": 2000, "afe": "nack"}` makes sensors and
-  parts fail, `null` ends a fault; the answer lists the faults in force
+  parts fail, `null` ends a fault, from the next slice (0.02 s or less) on; the answer
+  lists the faults that are then in force, `GET /status` those that are now
 
 When an MCU halts (a crash with no watchdog running), the command ends with a
 message and exit code 1.

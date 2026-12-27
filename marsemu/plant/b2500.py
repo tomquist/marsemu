@@ -319,6 +319,13 @@ class OutputStage:
         self.enabled = False
         self.powered_s = 0.0
 
+    @property
+    def demand(self) -> float:
+        """The most it would take from the battery bus now, W."""
+        if not self.enabled or not self.inv.takes_power:
+            return 0.0
+        return min(self.i_lim * self.v_max, self.inv.max_w) / self.efficiency
+
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         self.i_lim = max(0.0, ((dac - zero) * 5.9 + 5) / 1000 + self.offset_a)
 
@@ -389,6 +396,12 @@ class SwitchedOutput:
     def enabled(self) -> bool:
         """The firmware has connected the battery or the PV2 panel to it."""
         return self.battery_on or self.passthrough is not None
+
+    @property
+    def demand(self) -> float:
+        """The most it would take from the battery bus now, W."""
+        panel = self.passthrough is not None and self.passthrough.isc > 0
+        return self.inv.max_w if self.battery_on and not panel and self.inv.takes_power else 0.0
 
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         pass
@@ -542,8 +555,10 @@ class PackStore:
     def save(self) -> None:
         packs = [{"temp_c": p.temp_c, "charged_ah": p.charged_ah, "discharged_ah": p.discharged_ah,
                   "cells": [{"soc": c.soc, "over": c.over, "v_rc": c.v_rc} for c in p.cells]} for p in self.packs]
-        with open(self.path, "w") as f:
+        tmp = self.path + ".tmp"                    # a failed write leaves the state of the run before
+        with open(tmp, "w") as f:
             json.dump({"packs": packs}, f, indent=1)
+        os.replace(tmp, self.path)
 
 
 class B2500Plant:
@@ -738,7 +753,9 @@ class B2500Plant:
         # no pack to discharge: the outputs share what the PV leaves
         spare = math.inf if self._packs(charge=False) else max(0.0, solar - self.STANDBY_W)
         for k, o in enumerate(self.out):
-            dc_max = spare / (len(self.out) - k)
+            # an even share, and what the outputs after it cannot use
+            rest = self.out[k + 1:]
+            dc_max = max(spare / (1 + len(rest)), spare - sum(x.demand for x in rest))
             o.step(dt, vb, dc_max) if self.v1 else o.step(dt, dc_max)
             spare += o.dc_power
         if through:
@@ -804,7 +821,7 @@ class B2500Plant:
                         else (-50, 150, "degC, open or short") if name.startswith("ntc") else (-250, 250, "A"))
         try:
             v = math.nan if value is True else float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             v = math.nan
         if not lo <= v <= hi:
             raise ValueError(f"{name}: expected {lo} to {hi} {unit}, not {value!r}")

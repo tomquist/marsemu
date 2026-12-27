@@ -761,3 +761,69 @@ def test_over_temperature_fault_ends_with_the_run(b2500_file, tmp_path):
     s = B2500Session(b2500_file, state_dir=str(tmp_path), ambient_c=22.0)
     s.stop()
     assert s.pack.temp_c == pytest.approx(22.0, abs=0.5)
+
+
+def test_a_lone_output_gets_all_the_pv_leaves(b2500_bench):
+    """Without a pack to discharge, for either output alone, and an even share for both."""
+    def power(pins, ma=8000):
+        b = b2500_bench(pv=[300, 0])
+        b.output_ma(ma)
+        b.plant._packs = lambda charge: []
+        b.pins(6, *pins)
+        b.run(60)
+        return [o.power for o in b.plant.out]
+    first, second = power([14]), power([15])
+    assert first[0] == pytest.approx(second[1], rel=0.02) and first[0] > 250
+    both = power([14, 15])
+    assert both[0] == pytest.approx(both[1], rel=0.05) and sum(both) == pytest.approx(first[0], rel=0.05)
+
+
+def test_a_huge_fault_value_is_refused(b2500_bench):
+    with pytest.raises(ValueError, match="cell1"):
+        b2500_bench().plant.override("cell1", 10 ** 400)
+
+
+def test_a_failed_save_keeps_the_last_state_and_the_flash(b2500_file, tmp_path, monkeypatch):
+    from marsemu.plant import b2500 as mod
+    from marsemu.plant.b2500 import B2500
+    kw = {"control_kwargs": {"profile": "b2500-v3", "state_dir": str(tmp_path)}}
+    d = B2500(b2500_file, pack=pack(0.3), **kw)
+    d.close()
+    before = (tmp_path / "packs.json").read_text()
+    (tmp_path / "flash.bin").unlink()
+
+    def full(obj, f, **k):
+        f.write("{")
+        raise OSError("disk full")
+    monkeypatch.setattr(mod, "json", type("J", (), {"dump": staticmethod(full), "load": staticmethod(mod.json.load)}))
+    d = B2500(b2500_file, **kw)
+    with pytest.raises(OSError, match="disk full"):
+        d.close()
+    assert (tmp_path / "packs.json").read_text() == before and (tmp_path / "flash.bin").exists()
+
+
+def test_a_start_waits_for_the_run_before_to_be_saved(monkeypatch, tmp_path):
+    import threading
+    import time
+    from marsemu.ui import server
+    log = []
+
+    class Fake:
+        def __init__(self, path, **kw):
+            log.append("load")
+        start = lambda self: None
+
+        def stop(self):
+            log.append("saving")
+            time.sleep(0.2)
+            log.append("saved")
+    monkeypatch.setitem(server.SESSION_TYPES, "b2500-v3", Fake)
+    app = server.UiApp(str(tmp_path))
+    monkeypatch.setattr(app, "images", lambda: [{"name": "x.bin", "supported": True, "profile": "b2500-v3"}])
+    app.start({"image": "x.bin"})
+    t = threading.Thread(target=app.stop)
+    t.start()
+    time.sleep(0.05)
+    app.start({"image": "x.bin"})
+    t.join()
+    assert log == ["load", "saving", "saved", "load"]

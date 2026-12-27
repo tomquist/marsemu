@@ -6,7 +6,7 @@ import pytest
 from marsemu.core.machine import Machine
 from marsemu.periph import stm32
 from marsemu.periph.ka495xx import Ka495xx, crc8
-from marsemu.plant.battery import LfpPack
+from marsemu.plant.battery import OVERCHARGE_MAX, OVERDISCHARGE_MAX, LfpPack
 from marsemu.plant.canbus import CanBus, Frame, Node, frame_bits
 from marsemu.plant.cosim import CoSim
 from marsemu.plant.venus3 import VenusMicro
@@ -738,3 +738,12 @@ def test_pack_without_runaway_is_unchanged():
     p = LfpPack(cells_n=14, capacity_ah=50.0, soc=1.0)
     p.step(3600.0, 20.0)
     assert p.current_a == 20.0 and p.soc == 1.0 and p.can_charge and p.ocv == pytest.approx(14 * 3.6)
+
+
+def test_a_long_step_ends_at_the_runaway_limit():
+    for soc, amps, room in ((0.99, 20, 0.04), (0.01, -20, 0.01 + OVERDISCHARGE_MAX)):
+        p = LfpPack(cells_n=14, capacity_ah=50.0, soc=soc, runaway=True)
+        p.step(3600, amps)
+        moved = p.charged_ah if amps > 0 else p.discharged_ah
+        assert moved == pytest.approx(room * 50, abs=1e-6) and abs(p.current_a) == pytest.approx(moved)
+        assert abs(p.cells[0].over) == pytest.approx(OVERCHARGE_MAX if amps > 0 else OVERDISCHARGE_MAX)

@@ -114,6 +114,8 @@ class Sh367309(I2cDevice):
         #: charge/discharge state detection voltage across the sense resistor, V
         self.state_v = 200e-6
         self._dir = 0
+        #: across the sense resistor while charging, mV: CUR ends at 244 mV, the thresholds go higher
+        self._sense_mv = 0.0
         #: evaluate the protections in :meth:`cycle`
         self.protection = protection
         #: the protections in force (names of :data:`PROTECTIONS`)
@@ -142,6 +144,7 @@ class Sh367309(I2cDevice):
         self.set16(CUR, amps * 1000 * 26837 * rsense_ohm / 200)
         self.set16(CADCD, amps * 1000 * 21470 * rsense_ohm / 200)
         v = amps * rsense_ohm
+        self._sense_mv = v * 1000
         self._dir = 0x80 if v > self.state_v else 0x40 if v < -self.state_v else 0
         self._update_fets()
 
@@ -168,7 +171,7 @@ class Sh367309(I2cDevice):
         # temperatures as 512 * Rt / (Rt + Rref), falling with the temperature
         t = [get(TEMP1 + 2 * k) / 64 for k in range(3)]
         hot, cold = min(t), max(t) - 256
-        discharge = -get(CUR) * 200 / 26837           # mV across the sense resistor
+        discharge = -self._sense_mv
         auto, t_auto = bool(r[1] & 0x02), 8 << (r[0x10] >> 2 & 3)
 
         self._check("OV", dt, hi > ((r[2] & 3) << 8 | r[3]) * 5, VOLTAGE_T[r[2] >> 4],

@@ -165,6 +165,11 @@ class LfpPack:
         nor in ``discharged_ah``)."""
         if current_a > 0 and not self.can_charge or current_a < 0 and not self.can_discharge:
             current_a = 0.0
+        if self.runaway and current_a and dt > 0:   # a long step ends at the first cell's limit
+            up = current_a > 0
+            room = min((1 + OVERCHARGE_MAX - c.soc - c.over if up else c.soc + c.over + OVERDISCHARGE_MAX)
+                       * c.capacity_ah for c in self.cells) * 3600.0 / dt
+            current_a = min(current_a, max(room, 0.0)) if up else max(current_a, min(-room, 0.0))
         self.current_a = current_a
         for c in self.cells:
             soc = c.soc + c.over + current_a * dt / 3600.0 / c.capacity_ah
