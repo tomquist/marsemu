@@ -14,7 +14,9 @@ device.  In strict mode (N32G45x boards, ``Emulator(strict=True)``, ``--strict``
   limits; the watchdog's settings, the RTC and the backup domain are write protected;
 * the serial ports send only with their transmitter on, garble what goes over a
   line whose other end has another baud rate, and lose bytes that nobody reads;
-* I2C and SPI need their set-up, and nobody answers for an I2C chip marsemu does not know.
+* I2C and SPI need their set-up, and nobody answers for an I2C chip marsemu does not know;
+* DMA channels, ADCs and the DAC do nothing without the mapping, the request bit,
+  the clock or the trigger they need.
 
 Each is an entry of :meth:`marsemu.core.machine.Machine.violations`; an access to
 a peripheral without its clock is only a note there, as shipped firmware makes

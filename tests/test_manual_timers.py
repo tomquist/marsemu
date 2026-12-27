@@ -135,16 +135,16 @@ def test_an_update_comes_every_repcnt_plus_1_overflows(dinten):
 
 
 def test_the_repetition_counter_holds_preloads_and_adc_triggers_back():
-    m, t = tim("TIM8", (AR, 99), (REPCNT, 3), (CTRL2, 2 << 4), (CCMOD1, 0x68), (EVTGEN, 1), (CC1, 50))
+    m, t = tim("TIM8", (AR, 9999), (REPCNT, 3), (CTRL2, 2 << 4), (CCMOD1, 0x68), (EVTGEN, 1), (CC1, 5000))
     adc, at = m.bus.get("ADC3"), []
     adc.provider = lambda name, ch: at.append(m.clock.cycles - start)
     adc.write32(0x08, 1 | 1 << 20 | 4 << 17)                # T8_TRGO
     t.write32(CTRL1, 1)
     start = m.clock.cycles
-    pass_time(m, 399)
+    pass_time(m, 39_999)
     assert t.pwm_duty(1) == 0
-    pass_time(m, 801)
-    assert t.pwm_duty(1) == 0.5 and at == [400, 800, 1200]
+    pass_time(m, 80_001)
+    assert t.pwm_duty(1) == 0.5 and at == [40_000, 80_000, 120_000]
 
 
 def test_no_trgo_without_update_events():
@@ -203,14 +203,14 @@ def test_centre_aligned_counting(camsel, cc4, cc0, cc8):
 
 
 def test_adc_triggers_follow_the_direction():
-    m, t = tim("TIM1", (AR, 100), (CC1, 30), (CTRL1, DIR), (EVTGEN, 1))
+    m, t = tim("TIM1", (AR, 10_000), (CC1, 3000), (CTRL1, DIR), (EVTGEN, 1))
     adc, at = m.bus.get("ADC1"), []
     adc.provider = lambda name, ch: at.append(m.clock.cycles - start)
     adc.write32(0x08, 1 | 1 << 20)                          # T1_CC1
     t.write32(CTRL1, DIR | 1)
     start = m.clock.cycles
-    pass_time(m, 202)
-    assert at == [70, 171]
+    pass_time(m, 20_002)
+    assert at == [7000, 17_001]
 
 
 # ------------------------------------------------------------------ compare flags, inputs
@@ -400,3 +400,13 @@ def test_a_dma_burst_through_daddr_and_a_mapped_channel():
     t.write32(EVTGEN, 1)
     assert [t.regs.get(CC1 + 4 * i) for i in range(3)] == [11, 12, 13]
     assert d.read32(0) >> 20 & 2
+
+
+def test_a_channel_is_off_after_the_last_item_a_timer_asked_for():
+    m, t = tim("TIM3", (AR, 99), (CCMOD1, 0x60), (DINTEN, 0x100))
+    d = dma_setup(m, 3, 0x400 | 0x100 | 0x80 | 0x10 | 1, 2, t.base + CC1, RAM)
+    t.write32(CTRL1, 1)
+    pass_time(m, 150)
+    assert d.read32(0x08 + 2 * 0x14) & 1 and not d.read32(0) & 0x200
+    pass_time(m, 100)
+    assert not d.read32(0x08 + 2 * 0x14) & 1 and d.read32(0) & 0x200

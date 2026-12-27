@@ -136,7 +136,7 @@ def test_dma_push_many_matches_single_pushes():
                 self.bytes[a + i] = b
 
     class Dma:
-        name = "DMA"
+        name, N32 = "DMA", True
 
         def __init__(self):
             self.regs, self.m, self.irq_checks = {}, Mem(), []

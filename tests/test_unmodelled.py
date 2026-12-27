@@ -38,7 +38,7 @@ def test_registers_a_board_model_reads_are_not_listed():
     dac = d.control.machine.bus.get("DAC")
     assert dac.base == 0x40007400
     d.run(0.02)
-    assert [e["address"] - dac.base for e in d.control.machine.bus.unmodelled()] == [4]
+    assert d.control.machine.bus.unmodelled() == []
 
 
 def test_stm32_blocks_and_gaps_between_blocks_are_covered():

@@ -77,7 +77,17 @@ How exact the DMA, the ADC and the serial blocks are:
   complete flags come after the bus time. The remaining count reads 0 from the
   start, in circular mode its value at the start of the current half. Peripherals that report
   no bus time complete at once; circular transfers to them are paced at an
-  assumed 10 µs per item.
+  assumed 10 µs per item. On the N32G45x the complete flag of a transfer to a serial
+  block comes two frames before its last one has left (not in circular mode, where
+  that is not modelled), as the last item then waits in the data register.
+* **DMA on the N32G45x**: registers are locked while the channel is on, the end of a
+  transfer switches it off, item sizes and increments count (PINC on a peripheral's
+  data register is only reported), memory-to-memory transfers take an assumed
+  4 cycles per item. A channel answers the requests of its line in the manual's
+  table, or what CHSELx selects; others are only logged outside strict mode.
+  A timer's update and compare requests move an item each, to or from any register. Transfers
+  paced by the DAC, SDIO or QSPI, and those with another register than the data register of an
+  ADC or a serial block, do not happen: they are logged in `unmodelled()`.
 * **I2C** (N32G45x; the rules are those of its reference manual): a master with 7-bit
   addresses. Each start, stop and byte takes its time at the speed that `CLKCTRL` and the
   APB clock give, and raises its flags when it ends; two received bytes are held (`BSF`),
@@ -95,14 +105,16 @@ How exact the DMA, the ADC and the serial blocks are:
 * **SPI**: a master with 8-bit frames, on the N32G45x also 16-bit ones (bit order: only the
   order of the two bytes). A receive DMA channel gets what the
   transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
-  gives; transmit DMA waits for its request bit. A frame the CPU writes to the
+  gives; transmit DMA waits for its request bit; BUSY (N32G45x) is set while it sends. A frame the CPU writes to the
   data register takes no time, unless the previous answer is unread: then (N32G45x) it
   ends after its time, and if the answer is still unread it is lost and sets `OVER`.
   An unread frame is also the first that a receive DMA channel fetches.
   Not modelled: hardware NSS, receive-only and one-wire modes, CRC, slave mode.
 * **UART transmit**: a byte takes its time on the line and arrives at the other end
   when its frame ends. TXE is set while the data register (the 8-byte FIFO of the newer
-  STM32 USARTs in FIFO mode) has room, TC once the line is quiet. With DMA the other
+  STM32 USARTs in FIFO mode) has room, TC once the line is quiet; on the N32G45x a write
+  clears TC only after a read of the status that showed it, and word length, parity and stop
+  bits count for the length of a frame (parity itself is not computed). With DMA the other
   end gets the block when its last byte has left; a stopped channel still sends the
   byte it is at. A loop outside interrupt handlers that does nothing but wait for the
   byte the CPU wrote to leave runs only a few times: the CPU sleeps until then or until
@@ -112,17 +124,28 @@ How exact the DMA, the ADC and the serial blocks are:
   previous byte unread waits (as with flow control) instead of being lost, and so do
   bytes that arrive while the receiver is off. `uart.rx_overruns` counts the
   bytes that found the previous one unread, where a real unit would have lost data.
-  `uart.strict_rx = True` loses them and sets ORE (ORE semantics from memory);
+  `uart.strict_rx = True` loses them and sets ORE; on the N32G45x that and IDLE are cleared by a read of
+  the status, then of the data;
   bytes for a switched-off receiver still wait. With the FIFO mode of the newer
   STM32 USARTs on, bytes always wait and aren't counted, as the 8-byte FIFO is
   not modelled.
-* **ADC**: a sequence converts at once, and a continuous one is refreshed every
-  millisecond. On the N32G45x the end-of-conversion, injected and analog
+* **DAC** (N32G45x): the output (DATOx) follows the holding registers, or with a trigger enabled
+  the software trigger; hardware triggers (taken as immediate), noise and triangle wave are not modelled.
+* **ADC**: on the STM32s a sequence converts at once, and a continuous one is refreshed every
+  millisecond. On the N32G45x a conversion takes the time that the sampling times, the
+  resolution and the ADC clock give; its samples are taken at the start of the sequence and
+  all results (with one ENDCA) come at its end. A continuous sequence shorter than 1 ms (strict
+  mode: 0.1 ms) is delivered several at a time to the DMA, so its interrupts come once
+  in that time; without DMA it keeps its pace as long as the results are read. Power-up
+  (10 µs) and calibration take their time too. The end-of-conversion, injected and analog
   watchdog interrupts work, and a group can be triggered by a timer's update
   (TRGO in mode "update") or compare match; the trigger numbers are those of the
   vendor's `n32g45x_adc.h`, that a compare trigger comes at the match is from
-  memory. EXTI and remapped triggers (logged) and the other TRGO modes are not
-  modelled. The STM32 ADCs raise no interrupts and have no watchdog; the G4's
+  memory. EXTI and remapped triggers (logged), the other TRGO modes, and
+  discontinuous, automatic injected and dual mode (in `unmodelled()`) are not
+  modelled. As the manual does not say: a start during a conversion is lost (assumed), and
+  without scan mode the first channel of the sequence converts (shipped firmware relies on it).
+  The STM32 ADCs raise no interrupts and have no watchdog; the G4's
   are triggered by a timer's TRGO or the HRTIM.
 
 Anything not modelled is a plain register file. Busy-wait loops on such
@@ -135,7 +158,7 @@ memory, each with the first `pc` and time; `--report-unmodelled` (or `-v`) print
 at exit. It covers blocks without a model only: a register that a *modelled* block
 ignores or implements in part does not show up, so an empty list does not prove
 that everything the firmware relies on is there. Registers of a plain block that a
-board model reads (`handled`, e.g. the B2500's DAC outputs) are left out, as are
+board model reads (`handled`) are left out, as are
 accesses by DMA and debuggers.
 
 ### Flash operations
@@ -183,10 +206,22 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   still has no clock, or seconds that are more than 3 % off.
 * *watchdog*: prescaler and reload value need the key 0x5555 and the last write to be done.
 * *power*: WFI or WFE with SLEEPDEEP set (it only sleeps here).
-* *serial ports*: sending needs the transmitter on; a baud rate that is 4 % or more off
-  the module's 115200 or the extension packs' 9600 gives garbage; bytes nobody reads
+* *serial ports*: sending needs the transmitter on, and until the last byte has left; a
+  baud rate that is 3.33 % (3.75 % with a whole divider) or more off the module's 115200 or the
+  extension packs' 9600, 9 data bits or parity towards them, and a divider below 1 give garbage;
+  a baud rate changed while the port is on is a note; bytes nobody reads
   in time are lost (`strict_rx`; only a note while a flash operation holds the CPU,
   as shipped firmware loses some then), and so are those that arrive while the receiver is off.
+* *dma*: a channel moves nothing for a request that does not reach it, or while the
+  UART's transmit requests are off; writes to a channel that is on are dropped (always on
+  the N32G45x, listed here). Notes: a channel enabled again without a disable after
+  its transfer, and flags cleared with the global bit alone, as the manual is brief or unclear there.
+* *adc*: a software start needs its trigger selected and enabled, the ADC clock must run and be at
+  most 80 MHz (above 72 MHz is a note), the timing clock 1 MHz (a note with the external
+  crystal, taken as 8 MHz), the internal channels their enable bits; a calibration during a continuous
+  conversion never ends. Notes: a start or calibration before the ADC is ready, a start during a
+  conversion, a sequence without scan mode, a scan ended by the watchdog's interrupt.
+* *dac*: a software trigger while another one is selected.
 * *I2C*: a disabled block (`EN`) ignores starts and data; there is no start with `CLKFREQ`
   outside 2 to 36 or too small a `CLKCTRL` (a `CLKFREQ` that is not the APB clock is a
   note); `CLKCTRL` and `TMRISE` can only be written while disabled; `STARTBF` needs its read
@@ -207,8 +242,9 @@ An empty list is no proof that a firmware works on a device. Not covered: the ti
 instructions take, alignment and
 division faults, DMA to a peripheral without a clock, the clocks and set-up of the external memory
 and the QSPI window, pin multiplexing, the low-power modes, the
-front end's EEPROM, and everything the plant models simplify. The
-4 % are from memory of similar chips' manuals. On
+front end's EEPROM, the format of what a UART receives (parity, framing and noise errors), a UART's
+transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
+everything the plant models simplify. On
 a whole device with several MCUs only the control board is strict.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)

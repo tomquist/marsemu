@@ -496,6 +496,16 @@ def test_i2c_dma_receives_a_byte_per_event_and_nacks_the_last(monkeypatch):
     assert b.slave.sent == 4 and b.slave.log == ["r", "stop"] and b.violations() == []
 
 
+@pytest.mark.parametrize("dmaen, listed", [(0, 1), (0x800, 0)])
+def test_i2c_transmit_dma_that_waits_is_listed_only_without_its_request_bit(monkeypatch, dmaen, listed):
+    b = Bus(monkeypatch, strict=True)
+    b.w(CTRL2, 36 | dmaen)
+    dma(b.m, 6, 0x80 | 0x10 | 1, 4, b.i2c.base + DAT)
+    b.m.clock.cycles += b.m.clock.hz // 5                   # no transfer comes, as after a NACK
+    b.m.clock.run_due()
+    assert len(b.violations()) == listed
+
+
 # ------------------------------------------------------------------ SPI
 MASTER = 0x344                                              # SSMEN, SSEL, SPIEN, MSEL
 

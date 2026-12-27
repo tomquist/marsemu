@@ -1148,7 +1148,7 @@ class Machine:
                     done = insns if not self._early else self.early_stop_cycles // cpi
                 done = min(done, insns)
                 clock.advance(max(1, done) * cpi)
-                if done >= insns or self._locked:
+                if self._locked or done >= insns and not self._early:     # early: a store may have to be stepped over
                     break
                 # stopped early: find out why
                 npc = self.rr(PC)
