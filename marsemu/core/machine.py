@@ -163,6 +163,7 @@ class Machine:
         self._stall_sp = 0
         self._stall_resume = False
         self._skip: Optional[tuple] = None
+        self._stall_ev = None
 
         # --- memory -------------------------------------------------------
         self.flash = ctypes.create_string_buffer(b"\xff" * flash_size, flash_size)
@@ -471,6 +472,10 @@ class Machine:
         self._sleeping = False
         self._stall_until = 0
         self._stalled = False
+        self._skip = None                   # a wait ends here, its counter is gone
+        if self._stall_ev:
+            self._stall_ev.cancel()
+            self._stall_ev = None
         for h in self.reset_hooks:
             h()
         log.info("reset #%d: SP=0x%08x PC=0x%08x", self.reset_count, sp, entry)
