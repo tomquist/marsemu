@@ -75,3 +75,19 @@ def test_pack_answer_is_accepted_framing():
     r = link_reply(req, 5000)
     assert r[3] == 0x36 and r[4] == 6 and r[6] == 0x83 and xor(r[:-1]) == r[-1]
     assert link_reply(bytes.fromhex("73000a3700020000004c"), -1)[4] == 7
+
+
+def test_temperatures_below_zero_survive_the_round_trip():
+    from marsemu.b2500bus import pack_reply
+    temps = [-10, 0, 60, -1, 25]
+    assert decode(pack_reply(1, [3300] * 14, 46200, 0, 0, temps, 40))["temps_c"] == temps
+
+
+def test_a_pack_below_the_detection_current_reports_idle():
+    """A pack's share of the standby power (-43 mA) is idle, as at the main unit's front end."""
+    from marsemu.b2500bus import link_reply, pack_reply
+    req = bytes.fromhex("73000a3600010111005e")
+    for ma, name, bits in ((-43, "idle", 0x03), (43, "idle", 0x03), (-300, "discharging", 0x43), (300, "charging", 0x83)):
+        f = pack_reply(1, [3300] * 14, 46200, ma, ma * 46.2 / 1000, [25] * 5, 40)
+        assert decode(f)["direction"] == name and f[84] == bits
+        assert link_reply(req, ma)[6] == bits

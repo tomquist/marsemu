@@ -1,0 +1,122 @@
+"""The B2500 plant as a whole, on a bare MCU and on a synthetic image (no firmware)."""
+import pytest
+
+from marsemu.periph.sh367309 import CELL1
+from marsemu.plant.b2500 import HMA_V232_LAYOUT, RSENSE_OHM, out_i_to_adc, pv_i_to_adc, v_to_adc
+from marsemu.plant.battery import LfpPack
+
+
+def pack(soc=0.5, **kw):
+    return LfpPack(cells_n=14, capacity_ah=50.0, soc=soc, **kw)
+
+
+def test_energy_balance_from_pv_and_outputs(b2500_bench):
+    b = b2500_bench(pv=[300, 200])
+    b.pins(6, 7)
+    b.run(5)
+    st = b.plant.status()
+    assert st["pv_w"] == [pytest.approx(300, abs=1), pytest.approx(200, abs=1)] and st["i_a"] > 9
+    assert b.pack_power() == pytest.approx(500 * 0.97 - 4, abs=2)
+    b.output_ma(5000)
+    b.pins(6, 7, 14, 15)
+    b.run(60)
+    p = b.plant
+    out = sum(o.power for o in p.out)
+    assert out > 400 and p.ac_power == pytest.approx(out * 0.955, abs=1)
+    assert b.pack_power() == pytest.approx(b.bus_power(), rel=0.02)
+    assert b.bus_power() == pytest.approx(500 * 0.97 - out / 0.97 - 4, abs=2)
+
+
+def test_references_reach_their_own_side(b2500_bench):
+    b = b2500_bench(pv=[300, 300])
+    p = b.plant
+    p.tim8.regs.update({0x3C: 4374 - 62 * 30, 0x40: 4224 - 2793})
+    p.tim2.regs.update({0x40: 4374 - 62 * 40, 0x3C: 4224 - 1396})
+    p.dac.regs.update({0x00: 0x10001, 0x08: 610 + 339, 0x14: 610 + 678})
+    b.pins(6, 14)
+    b.run(1)
+    assert [c.v_ref for c in p.pv] == [pytest.approx(30, abs=0.01), pytest.approx(40, abs=0.01)]
+    assert [c.i_lim for c in p.pv] == [pytest.approx(10, abs=0.01), pytest.approx(5, abs=0.01)]
+    assert [o.i_lim for o in p.out] == [pytest.approx(2.015, abs=0.01), pytest.approx(4.015, abs=0.01)]
+    assert [c.enabled for c in p.pv] == [True, False] and [o.enabled for o in p.out] == [True, False]
+    b.pins(7, 15)
+    b.run(0.1)
+    assert [c.enabled for c in p.pv] == [False, True] and [o.enabled for o in p.out] == [False, True]
+
+
+def test_adc_channels_carry_the_plant_signals(b2500_bench):
+    b = b2500_bench(pv=[300, 200])
+    b.plant.tim2.regs[0x40] = 4374 - 62 * 40          # PV2 off its MPP: two different voltages
+    b.output_ma(3000)
+    b.pins(6, 7, 14)
+    b.run(40)
+    p = b.plant
+    want = {"pv_v0": v_to_adc(p.pv[0].v), "pv_i0": pv_i_to_adc(p.pv[0].i), "pv_v1": v_to_adc(p.pv[1].v),
+            "pv_i1": pv_i_to_adc(p.pv[1].i), "out_v0": v_to_adc(p.out[0].v), "out_i0": out_i_to_adc(p.out[0].i),
+            "out_v1": v_to_adc(p.out[1].v), "out_i1": out_i_to_adc(p.out[1].i)}
+    assert len(set(want.values())) == 8, "every signal is different"
+    for sig, (adc, ch) in HMA_V232_LAYOUT.items():
+        assert p._sample(adc, ch) == want[sig], sig
+
+
+def test_front_end_measures_the_pack(b2500_bench):
+    b = b2500_bench(pack=pack(0.4, spread=0.1, temp_c=10.0), pv=[300, 0])
+    b.pins(6)
+    b.run(5)
+    raw = bytes(b.afe_read(CELL1, 28))
+    for k, v in enumerate(b.pack.cell_voltages):
+        assert int.from_bytes(raw[2 * k:2 * k + 2], "big") * 5 / 32 == pytest.approx(v * 1000, abs=0.2)
+    cadc = int.from_bytes(bytes(b.afe_read(0x6E, 2)), "big", signed=True)
+    assert 200 * cadc / 21470 / RSENSE_OHM / 1000 == pytest.approx(b.pack.current_a, abs=0.02)
+
+
+def test_extension_pack_shares_the_bus_power_by_capacity(b2500_bench):
+    ext = LfpPack(cells_n=14, capacity_ah=100.0, soc=0.5)
+    b = b2500_bench(pack=pack(), extension_packs=[ext], pv=[600, 0])
+    b.pins(6)
+    b.run(5)
+    assert ext.current_a == pytest.approx(2 * b.pack.current_a, rel=0.01)
+    assert b.pack_power() == pytest.approx(b.bus_power(), rel=0.01)
+    assert b.plant.status()["ext"][0]["i_a"] == pytest.approx(ext.current_a, abs=0.01)
+
+
+def test_v1_pass_through_leaves_the_battery_alone(b2500_bench):
+    b = b2500_bench("b2500-v1", pv=[0, 300])
+    b.pins(12)                                        # PV2 straight to output 2
+    b.run(60)
+    p = b.plant
+    assert p.out[1].power > 280 and p.out[0].power == 0
+    assert b.pack_power() == pytest.approx(-p.STANDBY_W, abs=0.1)
+
+
+def test_whole_device_runs_on_a_synthetic_image(b2500_image):
+    from marsemu.plant.b2500 import B2500
+    d = B2500(b2500_image, pv=[300, 0], pack=pack(0.37), extension_packs=1, control_kwargs={"profile": "b2500-v3"})
+    try:
+        d.run(2)
+        st = d.status()
+        assert st["soc"] == pytest.approx(37, abs=0.1) and st["ext"][0]["soc"] == pytest.approx(37, abs=0.1)
+        assert st["pv_w"] == [0, 0] and st["pv_v"][0] == pytest.approx(45, abs=0.1), "converters off"
+        assert st["i_a"] == pytest.approx(-4 / 2 / st["pack_v"], abs=0.01)
+        page = d.control.hma_record                   # the seeded settings record holds the pack's SOC, marked valid
+        assert d.control.machine.read(page + 0x12, 3) == bytes([1, 0, 37])
+    finally:
+        d.close()
+
+
+def test_v1_record_takes_the_soc_and_keeps_its_checksum():
+    import struct
+    from types import SimpleNamespace
+
+    from marsemu.core.machine import Machine
+    from marsemu.periph import n32g45x
+    from marsemu.profiles import HMB_RECORD_SIZE, set_b2500_soc
+    for complement in (False, True):
+        m = Machine()
+        n32g45x.build(m, uid=b"\0" * 12, flash_kb=256)
+        m.load_flash(bytes(HMB_RECORD_SIZE + 4), 0x3F000)
+        assert set_b2500_soc(SimpleNamespace(machine=m, v1_record=(0x0803F000, HMB_RECORD_SIZE, complement)), 60)
+        rec = m.read(0x0803F000, HMB_RECORD_SIZE + 4)
+        assert rec[0x12] == 1 and rec[0x14] == 60
+        total = sum(struct.unpack_from("<%dH" % (HMB_RECORD_SIZE // 2), rec))
+        assert struct.unpack_from("<I", rec, HMB_RECORD_SIZE)[0] == (~total if complement else total) & 0xFFFFFFFF

@@ -32,7 +32,7 @@ offset      type   meaning
 48          u32    pack voltage, mV
 52          u32    battery current, mA (magnitude; see direction)
 56          u32    battery power, W (magnitude)
-70..79      u16    temperatures, degC (5)
+70..79      s16    temperatures, degC (5; signed is an assumption, no capture below 0 degC)
 84          u8     state bits: 0x80 charging, 0x40 discharging, 0x03 (FETs?)
 88          u8     state of charge, %
 122         bytes  device id (12 or 13 bytes, see above)
@@ -102,12 +102,13 @@ def decode(frame: bytes) -> Dict:
     if cmd in (POLL1, POLL2) and len(frame) > 14 and frame[4] == 5 + cmd - 0x30:
         u16 = lambda o: struct.unpack_from("<H", frame, o)[0]
         u32 = lambda o: struct.unpack_from("<I", frame, o)[0]
-        direction = DIRECTION.get(frame[6], frame[6])
-        sign = -1 if direction == "discharging" else 1
-        out.update(type="pack", pack=cmd - 0x30, direction=direction,
+        s16 = lambda o: struct.unpack_from("<h", frame, o)[0]
+        way = DIRECTION.get(frame[6], frame[6])
+        sign = -1 if way == "discharging" else 1
+        out.update(type="pack", pack=cmd - 0x30, direction=way,
                    cells_mv=[u16(12 + 2 * k) for k in range(14)], pack_mv=u32(48),
                    current_ma=sign * u32(52), power_w=sign * u32(56),
-                   temps_c=[u16(70 + 2 * k) for k in range(5)], soc=frame[88])
+                   temps_c=[s16(70 + 2 * k) for k in range(5)], soc=frame[88])
         return out
     if cmd in (POLL1, POLL2):
         out.update(type="poll", pack=frame[5] if len(frame) > 5 else cmd - 0x30)
@@ -117,18 +118,19 @@ def decode(frame: bytes) -> Dict:
         return out
     u16 = lambda o: struct.unpack_from("<H", frame, o)[0]
     u32 = lambda o: struct.unpack_from("<I", frame, o)[0]
+    s16 = lambda o: struct.unpack_from("<h", frame, o)[0]
     cells = [u16(12 + 2 * k) for k in range(14)]
     id_len = len(frame) - 138
-    direction = DIRECTION.get(frame[6], frame[6])
-    sign = -1 if direction == "discharging" else 1
+    way = DIRECTION.get(frame[6], frame[6])
+    sign = -1 if way == "discharging" else 1
     out.update(
         type="status",
-        direction=direction,
+        direction=way,
         cells_mv=cells,
         pack_mv=u32(48),
         current_ma=sign * u32(52),
         power_w=sign * u32(56),
-        temps_c=[u16(70 + 2 * k) for k in range(5)],
+        temps_c=[s16(70 + 2 * k) for k in range(5)],
         state_bits=frame[84],
         soc=frame[88],
         kn_wh=u16(len(frame) - 3),
@@ -142,6 +144,10 @@ def decode(frame: bytes) -> Dict:
 REPLY_LEN = 0x85
 #: byte 5 of an answer; the main unit sends 0xe8 there, any non-zero value marks the pack present
 PRESENT = 0xE8
+#: below this a pack reports itself idle.  The main unit's front end does so below
+#: 200 uV across its sense resistor (258 mA); the same value for a real extension
+#: pack is an assumption
+IDLE_MA = 258.0
 
 
 def pack_reply(index: int, cells_mv, pack_mv: int, current_ma: int, power_w: int,
@@ -151,7 +157,7 @@ def pack_reply(index: int, cells_mv, pack_mv: int, current_ma: int, power_w: int
     stay 0."""
     f = bytearray(5 + REPLY_LEN)                  # laid out like the status frame
     f[5] = PRESENT
-    f[6] = 1 if current_ma > 0 else 2 if current_ma < 0 else 0
+    f[6] = direction(current_ma)
     for k, mv in enumerate(list(cells_mv)[:14]):
         struct.pack_into("<H", f, 12 + 2 * k, int(round(mv)))
     struct.pack_into("<III", f, 48, int(round(pack_mv)), abs(int(round(current_ma))), abs(int(round(power_w))))
@@ -163,9 +169,14 @@ def pack_reply(index: int, cells_mv, pack_mv: int, current_ma: int, power_w: int
     return body + bytes([xor(body)])
 
 
+def direction(current_ma: float) -> int:
+    """Direction byte of a pack (see :data:`DIRECTION`), idle within :data:`IDLE_MA`."""
+    return 0 if abs(current_ma) < IDLE_MA else 1 if current_ma > 0 else 2
+
+
 def state_bits(current_ma: float) -> int:
     """State byte of a pack: 0x03 (FETs on?) plus 0x80 charging / 0x40 discharging."""
-    return 0x03 | (0x80 if current_ma > 0 else 0x40 if current_ma < 0 else 0)
+    return 0x03 | (0, 0x80, 0x40)[direction(current_ma)]
 
 
 def link_reply(request: bytes, current_ma: float) -> bytes:
