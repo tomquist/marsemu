@@ -79,6 +79,8 @@ class FlashF0(n32.FlashCtl):
 class RccF0(n32.Rcc):
     """STM32F0: like F1 plus CR2 (HSI14/HSI48)."""
 
+    CFG_RESET = 0
+
     def write32(self, off, v):
         if off == 0x34:
             v = (v & ~((1 << 1) | (1 << 17))) | ((v & 1) << 1) | ((v & (1 << 16)) << 1)
@@ -162,6 +164,7 @@ class GpioV2(n32.Gpio):
     """MODER/OTYPER/OSPEEDR/PUPDR/IDR/ODR/BSRR/LCKR/AFR/BRR."""
 
     pure_reads = (0x10,)
+    IDR = 0x10
 
     def reset(self):
         Base.reset(self)
@@ -215,7 +218,7 @@ class GpioV2(n32.Gpio):
     def write32(self, off, v):
         old = self.regs.get(0x14, 0)
         if off == 0x18:  # BSRR
-            self.regs[0x14] = (old | (v & 0xFFFF)) & ~(v >> 16)
+            self.regs[0x14] = old & ~(v >> 16) | v & 0xFFFF     # set wins (from memory)
         elif off == 0x28:  # BRR
             self.regs[0x14] = old & ~(v & 0xFFFF)
         else:
@@ -1007,16 +1010,22 @@ class Fdcan(Base):
         return out
 
 
+class WwdgStm32(n32.Wwdg):
+    MODELLED = False
+
+
 # --------------------------------------------------------------------------- SoC builders
 G4_CLASSES = {
     "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "TAMP": TampG4, "CRC": CrcV2,
-    "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": n32.Wwdg, "DMA1": n32.Dma, "DMA2": n32.Dma,
+    "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": WwdgStm32, "DMA1": n32.Dma, "DMA2": n32.Dma,
     "FDCAN1": Fdcan, "FDCAN2": Fdcan, "FDCAN3": Fdcan, "CORDIC": Cordic,
 }
 
 
 class ExtiG4(n32.Exti):
     SELECTOR = "SYSCFG"
+    LEVEL = False
+    LINE_IRQ = {line: irq for line, irq in n32.Exti.LINE_IRQ.items() if line != 20}
 
 
 def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
@@ -1093,7 +1102,7 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
         ("TIM2", 0x40000000, n32.Timer, ["TIM2"]), ("TIM3", 0x40000400, n32.Timer, ["TIM3"]),
         ("TIM6", 0x40001000, n32.Timer, ["TIM6"]), ("TIM7", 0x40001400, n32.Timer, ["TIM7"]),
         ("TIM14", 0x40002000, n32.Timer, ["TIM14"]), ("RTC", 0x40002800, n32.Rtc, ["RTC"]),
-        ("WWDG", 0x40002C00, n32.Wwdg, []), ("IWDG", 0x40003000, n32.Iwdg, []),
+        ("WWDG", 0x40002C00, WwdgStm32, []), ("IWDG", 0x40003000, n32.Iwdg, []),
         ("SPI2", 0x40003800, n32.Spi, ["SPI2"]), ("USART2", 0x40004400, UsartV2, ["USART2"]),
         ("USART3", 0x40004800, UsartV2, ["USART3"]), ("USART4", 0x40004C00, UsartV2, []),
         ("I2C1", 0x40005400, I2cV2, ["I2C1"]), ("I2C2", 0x40005800, I2cV2, ["I2C2"]),

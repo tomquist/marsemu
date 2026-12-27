@@ -64,7 +64,7 @@ class Network:
         if self.fake_cloud:
             from .cloud import hamedata_rules
             rtc = module.m.bus.get("RTC")
-            self.http_rules.extend(hamedata_rules(rtc.now))
+            self.http_rules.extend(hamedata_rules(getattr(rtc, "world_time", rtc.now)))
 
     # ------------------------------------------------------------------ helpers
     def _later(self, ms: float, fn: Callable[[], None]) -> None:

@@ -113,6 +113,8 @@ class Machine:
         self._vectors: dict = {}
         self.sram_base, self.sram_size = sram_base, sram_size
         self.idcode = 0x10036414
+        #: frequency of the low-speed oscillator that the independent watchdog runs from
+        self.lsi_hz = 40_000
         self.consoles: List[Callable[[str, str], None]] = []
         self.reset_hooks: List[Callable[[], None]] = []
         #: what caused the last system reset ("SYSRESETREQ", "IWDG", ...), None before one
@@ -139,6 +141,8 @@ class Machine:
         self._fetch_error: Optional[int] = None     # and of an instruction fetch
         #: RAM besides the SRAM: (base, size), or None
         self.ext_ram: Optional[tuple] = None
+        #: second address of the SRAM's start: (base, size), or None
+        self.sram_alias: Optional[tuple] = None
         #: strict mode: called with the address of a store to system memory; True lets it through
         self.option_store: Callable[[int], bool] = lambda addr: False
         #: resets, faults, lock-ups, halts and first accesses to unmapped memory,
@@ -173,7 +177,8 @@ class Machine:
         self.uc.mem_map_ptr(flash_base, flash_size, UC_PROT_ALL, ctypes.addressof(self.flash))
         # boot alias at 0x00000000 (BOOT0=0 maps main flash there)
         self.uc.mem_map_ptr(0, flash_size, UC_PROT_ALL, ctypes.addressof(self.flash))
-        self.uc.mem_map(sram_base, sram_size)
+        self.sram = ctypes.create_string_buffer(sram_size)
+        self.uc.mem_map_ptr(sram_base, sram_size, UC_PROT_ALL, ctypes.addressof(self.sram))
         #: pages of unmapped memory the firmware touched -> entry of Bus.unmodelled()
         self.auto_pages: Dict[int, dict] = {}
 
@@ -200,7 +205,7 @@ class Machine:
     def is_ram(self, addr: int, size: int) -> bool:
         """Whether ``size`` bytes from ``addr`` are RAM that the board has."""
         return any(b <= addr and addr + size <= b + n
-                   for b, n in ((self.sram_base, self.sram_size), self.ext_ram or (0, 0)))
+                   for b, n in ((self.sram_base, self.sram_size), self.ext_ram or (0, 0), self.sram_alias or (0, 0)))
 
     def violations(self) -> List[dict]:
         """What strict mode found (see :mod:`marsemu.core.strict`), oldest first: dicts with
@@ -209,6 +214,10 @@ class Machine:
 
     def map_ram(self, base: int, size: int) -> None:
         self.uc.mem_map(base, size)
+
+    def map_sram_alias(self, base: int, size: int) -> None:
+        self.uc.mem_map_ptr(base, size, UC_PROT_ALL, ctypes.addressof(self.sram))
+        self.sram_alias = base, size
 
     def load_flash(self, image: bytes, offset: int = 0) -> None:
         self._vectors.clear()
@@ -431,8 +440,8 @@ class Machine:
             h(ev)
 
     def _watchdog_running(self) -> bool:
-        w = self.bus.peripherals.get("IWDG")
-        return w is not None and w.started and w.enabled
+        return any(w is not None and w.started and w.enabled
+                   for w in map(self.bus.peripherals.get, ("IWDG", "WWDG")))
 
     def _lockup(self, reason: str) -> None:
         """The CPU cannot even enter its fault handler.  From memory (ARMv7-M):
@@ -1164,8 +1173,12 @@ class Machine:
                         prev = struct.unpack("<H", self.read(npc - 2, 2))[0]
                     except UcError:
                         prev = 0
-                    if prev in (0xBF30, 0xBF20) and not self.nvic.pend_set:
-                        self._sleeping = True
+                    if prev in (0xBF30, 0xBF20):
+                        if self.strict and self.nvic.scr & 4:
+                            self.violation("power", "deep sleep", "WFI or WFE with SLEEPDEEP set: marsemu knows no STOP "
+                                           "or STANDBY mode and only sleeps")
+                        if not self.nvic.pend_set:
+                            self._sleeping = True
                 break
         if is_halt(self.stop_reason):
             self._event("halt", self.stop_reason)

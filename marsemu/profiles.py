@@ -26,6 +26,8 @@ class Profile:
     #: SoC model: "n32g45x", "stm32g4" or "stm32f0"
     soc: str = "n32g45x"
     hz: int = 144_000_000
+    #: the board's crystal (N32G45x; the images set their PLL up for 8 MHz)
+    hse_hz: int = 8_000_000
     flash_kb: int = 512
     sram_kb: int = 144
     #: UART the FC41D sits on (e.g. "USART1"); None = first UART that sends "AT"
