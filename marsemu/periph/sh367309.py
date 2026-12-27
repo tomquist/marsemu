@@ -50,7 +50,7 @@ class Sh367309(I2cDevice):
         self.regs[:len(eeprom)] = eeprom
         self.regs[CONF] = 0x70
         self.regs[BFLAG2] = 0x80                     # RST_FLG
-        #: called before measurement registers are read: fn(chip)
+        #: called before status or measurement registers are read: fn(chip)
         self.measure: Optional[Callable[["Sh367309"], None]] = None
         #: called after a RAM/EEPROM register write: fn(reg, value)
         self.write_hook: Optional[Callable[[int, int], None]] = None
@@ -126,7 +126,7 @@ class Sh367309(I2cDevice):
 
     def _prepare_read(self, reg: int, n: int) -> None:
         self.reads[reg] = self.reads.get(reg, 0) + 1
-        if self.measure and reg + n > TEMP1:
+        if self.measure and reg + n > BSTATUS1:      # the status too: BSTATUS3 has the current's direction
             self.measure(self)
         data = [self.regs[r] if (r <= 0x19 or 0x40 <= r <= 0x72) else 0xFF for r in range(reg, reg + n)]
         if reg <= BFLAG2 < reg + n:

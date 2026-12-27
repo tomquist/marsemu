@@ -229,3 +229,15 @@ def test_an_empty_extension_pack_leaves_the_load_to_the_main_pack(b2500_bench):
     b.run(500)
     assert b.plant.ext_packs[0].current_a == 0
     assert b.pack_power() == pytest.approx(b.bus_power(), rel=0.02)
+
+
+def test_a_status_only_read_sees_the_current_direction(b2500_bench):
+    b = b2500_bench(pv=[300, 0])
+    b.afe_read(0x43, 0x10)                            # a measurement read while idle
+    b.pins(6)
+    b.run(2)
+    assert b.pack.current_a > 5
+    assert b.afe_read(0x45, 1)[0] & 0xC0 == 0x80, "CHGING without reading a measurement"
+    b.plant.set_pv([0, 0])
+    b.run(2)
+    assert b.afe_read(0x43, 3)[2] & 0xC0 == 0
