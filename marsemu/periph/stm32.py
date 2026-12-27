@@ -32,6 +32,10 @@ def _db(name: str) -> dict:
 
 # --------------------------------------------------------------------------- RCC
 class RccG4(Base):
+    CSR, BDCR, RESET_FLAGS = 0x94, 0x90, n32.Rcc.RESET_FLAGS
+    note_reset, system_reset = n32.Rcc.note_reset, n32.Rcc.system_reset
+    reset_backup_domain = n32.Rcc.reset_backup_domain
+
     def reset(self):
         super().reset()
         self.regs.update({0x00: 0x00000500, 0x04: 0x40000000, 0x08: 0x5, 0x0C: 0x1000, 0x94: 0x0C000000,
@@ -50,6 +54,9 @@ class RccG4(Base):
             v = (v & ~0xC) | ((v & 3) << 2)
         elif off == 0x90:  # BDCR: LSERDY
             v = (v & ~2) | (2 if v & 1 else 0)
+            if v & (1 << 16):  # BDRST
+                v = 1 << 16    # until the firmware clears it
+                self.reset_backup_domain()
         elif off == 0x94:  # CSR: LSIRDY, RMVF clears reset flags
             keep = self.regs.get(0x94, 0) & 0xFE000000
             if v & (1 << 23):
@@ -60,11 +67,6 @@ class RccG4(Base):
         elif off == 0x1C:  # CICR
             return
         self.regs[off] = v
-
-    def note_reset(self, why: str) -> None:
-        flag = {"IWDG": 29, "WWDG": 30, "SYSRESETREQ": 28}.get(why)
-        if flag:
-            self.regs[0x94] = self.regs.get(0x94, 0) | (1 << flag)
 
 
 class RccF0(n32.Rcc):
@@ -79,6 +81,8 @@ class RccF0(n32.Rcc):
 
 
 class PwrG4(Base):
+    pure_reads = (0x14,)
+
     def read32(self, off):
         if off == 0x14:  # SR2: VOSF=0, REGLPF=0
             return 0
@@ -86,8 +90,10 @@ class PwrG4(Base):
 
 
 # --------------------------------------------------------------------------- FLASH
-class FlashG4(Base):
+class FlashG4(n32.FlashChecks):
     """G4 flash: unlock via KEYR, page erase via PER/PNB/BKER/STRT."""
+
+    CR, PG = 0x14, 1 | 1 << 18              # PG, FSTPG
 
     def __init__(self, machine, name, base, page=0x800, bank_size=0x40000):
         self.page = page
@@ -105,6 +111,7 @@ class FlashG4(Base):
                 self.stage = 1
             elif v == 0xCDEF89AB and self.stage == 1:
                 self.regs[0x14] = self.regs.get(0x14, 0) & ~(1 << 31)
+                self.locked = False
             return
         if off == 0x10:  # SR: w1c
             self.regs[0x10] = self.regs.get(0x10, 0) & ~v
@@ -120,12 +127,14 @@ class FlashG4(Base):
                 v &= ~(1 << 16)
                 self.regs[0x10] = self.regs.get(0x10, 0) | 1  # EOP
             self.regs[0x14] = v
+            self.locked = self.locked or bool(v & (1 << 31))
             return
         self.regs[off] = v
 
     def _erase(self, addr, size):
         off = addr - self.m.flash_base
         if 0 <= off < self.m.flash_size:
+            self._check_erase(off)
             ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, min(size, self.m.flash_size - off))
             self.m.uc.ctl_remove_cache(addr, addr + size)
 
@@ -133,6 +142,8 @@ class FlashG4(Base):
 # --------------------------------------------------------------------------- GPIO
 class GpioV2(n32.Gpio):
     """MODER/OTYPER/OSPEEDR/PUPDR/IDR/ODR/BSRR/LCKR/AFR/BRR."""
+
+    pure_reads = (0x10,)
 
     def reset(self):
         Base.reset(self)
@@ -201,6 +212,8 @@ class GpioV2(n32.Gpio):
 
 # --------------------------------------------------------------------------- USART
 class UsartV2(n32.Usart):
+    pure_reads = (0x1C,)
+
     O_CR1, O_CR3, O_BRR, O_STS, O_RDR, O_TDR = 0x00, 0x08, 0x0C, 0x1C, 0x24, 0x28
     CR1_UE, CR1_RE = 1 << 0, 1 << 2
     STS_RESET = 0xC0 | (1 << 21) | (1 << 22)  # TXE TC TEACK REACK
@@ -232,6 +245,9 @@ class UsartV2(n32.Usart):
         return self.m.clock.hz
 
     RXFT, TXFT = 1 << 26, 1 << 27
+
+    def rx_fifo(self) -> bool:
+        return bool(self.regs.get(self.O_CR1, 0) & (1 << 29))
 
     def _fifo_flags(self, v):
         # FIFO mode: our receive "FIFO" holds one byte, so the RX threshold
@@ -414,17 +430,10 @@ class TimerG4(n32.Timer):
     def _listened(self) -> bool:
         return self._trgo() or super()._listened()
 
-    def write32(self, off, v):
-        was = self._listened()
-        super().write32(off, v)
-        if off == 0x04 and was != self._listened():
-            self._restart()
-
     def arm_adc(self, adc, on: bool) -> None:
-        was = self._listened()
+        self._catch_up()
         (self.trgo_adcs.add if on else self.trgo_adcs.discard)(adc)
-        if was != self._listened():
-            self._restart()
+        self._schedule()
 
     def _update(self) -> None:
         super()._update()
@@ -577,14 +586,15 @@ class AdcV2(Base):
 class RtcG4(n32.Rtc):
     """G4 RTC: TR/DR/SSR/ICSR/PRER/WUTR/CR/.../SR/SCR."""
 
-    def reset(self):
-        Base.reset(self)
-        self.regs.update({0x0C: 0x07 | 0x20 | 0x10, 0x10: 0x007F00FF, 0x14: 0xFFFF})
+    ALARMS = ((0x40, 1), (0x48, 2))
+    FLAGS, CTRL = 0x50, 0x18
+
+    pure_reads = (0x00, 0x04, 0x08, 0x0C, 0x54)
 
     def level(self):
         sr = self.regs.get(0x50, 0)
         cr = self.regs.get(0x18, 0)
-        return {"RTC_WKUP": bool(sr & 4 and cr & 0x4000), "RTC_ALARM": bool(sr & 3 and cr & 0x3000)}
+        return {"RTC_WKUP": bool(sr & 4 and cr & 0x4000), "RTC_ALARM": bool(sr & 1 and cr & 0x1000 or sr & 2 and cr & 0x2000)}
 
     def read32(self, off):
         if off in (0x00, 0x04):
@@ -593,10 +603,13 @@ class RtcG4(n32.Rtc):
             return 0xFF - int((self.m.clock.seconds % 1) * 256)
         if off == 0x0C:
             return self.regs.get(0x0C, 0) | 0x20 | 0x04 | 0x10
+        if off == 0x54:  # MISR: the flags whose interrupt is on (ALRAIE, ALRBIE, WUTIE)
+            return self.regs.get(0x50, 0) & self.regs.get(0x18, 0) >> 12 & 7
         return self.regs.get(off, 0)
 
     def write32(self, off, v):
         if off == 0x0C:
+            self._init_mode(bool(v & 0x80))
             self.regs[0x0C] = (v & 0x80) | (0x40 if v & 0x80 else 0) | 0x37
             return
         if off == 0x5C:  # SCR
@@ -606,9 +619,14 @@ class RtcG4(n32.Rtc):
         if off in (0x00, 0x04):
             super().write32(off, v)
             return
+        turned_on = v & ~self.regs.get(off, 0)
         self.regs[off] = v
         if off in (0x18, 0x14):
             self._wkup_g4()
+        if off in (0x18, 0x40, 0x48):
+            self._arm_alarms()
+        if off == 0x18 and turned_on & 0x7000:
+            self.update_irq()
 
     def _wkup_g4(self):
         if self.wkup_ev:
@@ -628,11 +646,24 @@ class RtcG4(n32.Rtc):
             self.wkup_ev = self.m.clock.after(int(secs * self.m.clock.hz), fire, "rtc-wkup")
 
 
+class TampG4(Base):
+    """Tamper block: holds the backup registers, so a system reset leaves it alone."""
+
+    def system_reset(self, why):
+        pass
+
+    def backup_reset(self) -> None:
+        self.reset()
+
+
 # --------------------------------------------------------------------------- CORDIC (G4)
 class Cordic(Base):
     """G4 CORDIC coprocessor: cos, sin, phase, modulus, arctan, sqrt (and the
     hyperbolic functions) on q1.31 or packed q1.15 arguments, computed in
     floating point.  CSR 0x00, WDATA 0x04, RDATA 0x08."""
+
+    pure_reads = (0x00,)
+    raw_reads = (0x08,)
 
     def reset(self):
         super().reset()
@@ -724,6 +755,8 @@ class Cordic(Base):
 
 # --------------------------------------------------------------------------- CRC (v2)
 class CrcV2(Base):
+    pure_reads = (0x00,)
+
     def reset(self):
         super().reset()
         self.regs.update({0x10: 0xFFFFFFFF, 0x14: 0x04C11DB7})
@@ -791,6 +824,8 @@ class Fdcan(Base):
     """STM32G4 FDCAN: classic-CAN frames, TX FIFO, RX FIFO 0/1 with the filter
     lists and global filter, interrupt lines 0/1.  Frames leave through
     ``tx_listeners`` and arrive through :meth:`inject`."""
+
+    pure_reads = (0x90, 0x98)
 
     def __init__(self, machine, name, base, ram_base=0x4000A400, ram_index=0):
         self.ram = ram_base + ram_index * 0x350
@@ -952,7 +987,7 @@ class Fdcan(Base):
 
 # --------------------------------------------------------------------------- SoC builders
 G4_CLASSES = {
-    "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "CRC": CrcV2,
+    "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "TAMP": TampG4, "CRC": CrcV2,
     "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": n32.Wwdg, "DMA1": n32.Dma, "DMA2": n32.Dma,
     "FDCAN1": Fdcan, "FDCAN2": Fdcan, "FDCAN3": Fdcan, "CORDIC": Cordic,
 }
@@ -1001,6 +1036,8 @@ def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
         if name == "FDCAN":  # message RAM
             p.size = 0xA00
         machine.bus.attach(p)
+    machine.bus.get("SYSCFG").handled = ExtiG4.EXTICR
+    machine.bus.get("FDCAN").handled = True     # message RAM, used by Fdcan
     machine.bus.get("FLASH").bank_size = flash_kb * 1024 // 2
     machine.hrtim = Hrtim(machine)
     adcs = [machine.bus.get(n) for n in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5")]
@@ -1061,6 +1098,7 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
         machine.bus.attach(p)
     for i, port in enumerate("ABCDF"):
         machine.bus.attach(GpioV2(machine, "GPIO" + port, 0x48000000 + 0x400 * i, port))
+    machine.bus.get("SYSCFG").handled = ExtiG4.EXTICR
     machine.bus.map_window(0x40000000, 0x24000)
     machine.bus.map_window(0x48000000, 0x1800)
     machine.map_ram(0x1FFF0000, 0x10000)

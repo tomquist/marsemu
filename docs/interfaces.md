@@ -208,6 +208,7 @@ adc ADC1 3 1800             change a sensor reading
 meter 500,-200,1000         CT002/CT003: grid power the meter measures (+ import)
 meter-plug off              CT003: unplug the utility meter's P1 cable (on: plug it back)
 at                          last AT transcript lines
+regs TIM8 GPIOB             registers of peripherals, by name (PPB: the core's)
 status
 ```
 
@@ -221,9 +222,33 @@ gdb-multiarch -ex 'set architecture armv7e-m' -ex 'target remote :3333'
 ```
 
 The CPU halts at reset. Breakpoints, watchpoints, stepping, register and memory
-access and Ctrl‑C work; `monitor time`, `monitor at` and `monitor reset` are
-available. Peripheral registers read through the models. Ghidra and IDA can
+access and Ctrl‑C work; `monitor time`, `monitor at`, `monitor reset` and
+`monitor regs TIM8` are available. Reading peripheral memory goes through the
+models, so it can clear flags as on the chip; `monitor regs` changes nothing. Ghidra and IDA can
 attach as GDB clients too.
+
+The whole-device commands except `hmi` take `--gdb` as well, along with
+`--trace-mmio`, `--trace-irq`, `--coverage`, `--watch`, `--inject`, `--no-watchdog`, `--uid`,
+`--device-type` and `--report-unmodelled`:
+
+```bash
+marsemu b2500 FIRMWARE.bin --pv 300,300 --gdb 3333 --no-watchdog
+```
+
+*continue* then runs the whole device: battery, PV, meter and the other boards
+advance with the CPU up to the breakpoint, to within one slice (20 ms on a
+B2500, 1 ms on a Venus). They all apply to the control MCU only, also with
+`--serial`; BMS, inverter and MPPT boards cannot be debugged this way. `-i`,
+`--gpio` and `--adc` exist only on `run`: in a whole device the plant drives the
+pins and the ADC.
+
+## Event log
+
+`--json-log FILE` appends one JSON object per line: `{"t": …, "kind": …, "text": …}`
+for each device event (`MQTT>` published, `MQTT<` injected, `MQTT-SUB`, `BLE>`,
+`HTTP`, `SOCK>`, `WATCH`, text on the UARTs, `AT` with `--at`). The whole-device commands
+also write their status lines there, the keys of `/status` with
+`"kind": "status"`.
 
 ## HTTP house
 
@@ -234,7 +259,58 @@ The whole-device commands serve the house on `--http-port` (8090):
 * `POST /load` with `{"A": 1500}` changes the load (negative = solar export)
 * `POST /pv` with `{"pv": [W, …]}` changes the available PV power
 * `GET /status` → the device's state (AC/DC power, SOC, pack, BMS limits,
-  MOSFETs, CT polls)
+  MOSFETs, CT polls), and the MCUs' health: `halted` (`null`, or which MCU
+  stopped for good, why and when), and the control MCU's `resets`,
+  `last_reset` and `last_fault`. A reset loop driven by the watchdog shows as a
+  rising `resets`. Resets of the other MCUs (BMS, inverter) are not counted here
+* `GET /events` → the control MCU's last 200 resets, faults, lock-ups and first
+  accesses to unmapped memory, with time, `pc`, `lr`, `sp` and, for a fault,
+  `cfsr` and `r0`-`r3`
+* `POST /fault` (B2500) with `{"cell1": 2000, "afe": "nack"}` makes sensors and
+  parts fail, `null` ends a fault, from the next slice (0.02 s or less) on; the answer
+  lists the faults that are then in force, `GET /status` those that are now
+
+When an MCU halts (a crash with no watchdog running), the command ends with a
+message and exit code 1.
+
+`--json-log FILE` writes the same state as one JSON line every `--status-every`
+virtual seconds, which is the way to keep a time series (the dashboard's charts
+hold the last 5 minutes and have no export).
+
+A B2500 lists both sides of everything as pairs: `pv_w`, `pv_v`, `pv_a`,
+`pv_on`, `out_w`, `out_v`, `out_a`, `out_on`, `heatsink_c`. `pv_on` and `out_on` are the
+firmware's switches, so an output that is off can be told from one that delivers
+nothing. `cells_mv` are the cells of the pack model; `afe` (`bstatus` = BSTATUS1–3,
+`balance` = bit mask of the cells being discharged, `bad_crc` = writes with a wrong
+checksum) and `adc` (counts by signal) are what the firmware can read, and
+`adc_layout` says on which channel. Until the firmware has started its ADC DMA,
+`adc_layout` shows HMA V232's.
+
+### Faults (B2500)
+
+The same names work in `POST /fault`, as `--fault T:NAME=VALUE` (from T virtual
+seconds on; `NAME=clear` ends it), as `plant.override(name, value)` from Python
+and as `{"op": "fault", "name": …, "value": …}` in the dashboard's API:
+
+| Name | Value |
+|---|---|
+| `cell1` … `cell14` | cell voltage at the front end, mV |
+| `ntc1` … `ntc3` | battery temperature, °C, or `open`, `short` |
+| `current` | battery current at the front end, A (+ = charge) |
+| `afe` | `nack`: the front end does not answer; `bad_crc`: its answers have a wrong checksum |
+| `pv_v0`, `pv_i0`, `pv_v1`, `pv_i1`, `out_v0`, `out_i0`, `out_v1`, `out_i1` | ADC counts, 0–4095 (no `out_v…` on v1) |
+| `heatsink0`, `heatsink1` | ADC counts; a broken NTC reads 4095, a shorted one 0 |
+| `ext1`, `ext2` | `off`: the extension pack is unplugged |
+| `inverter1`, `inverter2` | `off`: nothing connected to the output |
+
+```bash
+marsemu b2500 FIRMWARE.bin --pv 300,300 --fault 60:cell3=2000 --fault 90:cell3=clear
+```
+
+A sensor fault changes what the firmware and the front end's own protections
+read, not the battery: `status()` keeps showing the real pack, and `faults` what
+is in force. For a cell that really is weak or empty change the model instead
+(`plant.pack.cells[2].soc`, `.r_ohm`, `plant.pack.temp_c`, `plant.heatsink_c`).
 
 ## Modbus (Home Assistant and other clients)
 

@@ -64,6 +64,10 @@ def run_one(path: str, seconds: float) -> dict:
         e.on("ble_name", lambda n: note("ble", n))
         e.on("http", lambda m, u, b: note("http"))
         reason = e.run(seconds)
+        if hasattr(e.machine.bus, "unmodelled"):            # not tracked on a C28x
+            res["unmodelled"] = sorted({f"{u['peripheral']}.{u['register']}" + (" (poll)" if u["kind"] == "poll" else "")
+                                        if u["kind"] != "memory" else f"0x{u['address']:08x}"
+                                        for u in e.machine.bus.unmodelled()})
         res.update(reason=reason, virtual=round(e.time, 1), wall=round(time.time() - t0, 1),
                    resets=e.machine.reset_count - 1, fault=e.machine.fault,
                    fc41d=e.fc41d.uart.name if e.fc41d.uart else None, first=first, counts=counts)

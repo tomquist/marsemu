@@ -1,6 +1,8 @@
 """B2500 plant: SH367309 front end, hardware I2C reads, PV and output stages."""
 import math
 
+import pytest
+
 from marsemu.core.machine import Machine
 from marsemu.periph import n32g45x
 from marsemu.periph.sh36735 import crc8_07
@@ -150,6 +152,64 @@ def test_inverter_caps_its_power():
         stage.step(0.01)
     assert stage.power <= 210
     assert not math.isnan(stage.power)
+
+
+def _panel_limit(v, voc=40.0, vmp=35.2, imp=12.0):
+    """A synthetic panel of 422 W, as the firmware sets the current limit."""
+    if v >= voc:
+        return 0.0
+    return imp * min(1.0, (voc - v) / (voc - vmp))
+
+
+@pytest.mark.parametrize("max_w", [0, 5, 60, 100, 200, 400])
+@pytest.mark.parametrize("reference", [lambda v: 8.0, _panel_limit], ids=["stiff", "panel"])
+def test_inverter_never_takes_more_than_its_limit(max_w, reference):
+    inv = MicroInverterInput(max_w=max_w)
+    stage = OutputStage(inv)
+    stage.enabled = True
+    powers = []
+    for _ in range(int(150 / 0.01)):                 # start-up delay, sweep and steady state
+        stage.i_lim = reference(stage.v)
+        stage.step(0.01)
+        powers.append(stage.power)
+    assert max(powers) <= max_w + 1e-6
+    if max_w == 0:
+        assert stage.v == stage.v_max and stage.i == 0 and inv.ac_power == 0
+    else:
+        assert min(powers[-3000:]) > 0.85 * max_w, "and stays at it, without restarting"
+
+
+def test_an_unplugged_inverter_leaves_the_output_at_open_circuit():
+    inv = MicroInverterInput(max_w=400)
+    stage = OutputStage(inv)
+    stage.enabled = True
+    stage.i_lim = 6.0
+    for _ in range(int(60 / 0.01)):
+        stage.step(0.01)
+    assert stage.power > 300
+    inv.connected = False
+    stage.step(0.01)
+    assert stage.i == 0 and stage.v == stage.v_max and inv.ac_power == 0
+    inv.connected = True
+    for _ in range(int(5 / 0.01)):
+        stage.step(0.01)
+    assert stage.power == 0, "starts over with its delay"
+    for _ in range(int(60 / 0.01)):
+        stage.step(0.01)
+    assert stage.power > 300
+
+
+@pytest.mark.parametrize("max_w", [0, 100])
+def test_v1_pass_through_respects_the_inverter_limit(max_w):
+    from marsemu.plant.b2500 import SwitchedOutput
+    out = SwitchedOutput(MicroInverterInput(max_w=max_w))
+    out.passthrough = arr = PvArray(300.0)
+    powers = []
+    for _ in range(int(120 / 0.01)):
+        out.step(0.01, 48.0)
+        powers.append(out.power)
+    assert max(powers) <= max_w + 1e-6 and powers[-1] == pytest.approx(max_w, rel=0.1)
+    assert out.i == pytest.approx(arr.current(out.v) if max_w else 0) and out.v > arr.vmp
 
 
 def test_v1_switched_output_from_battery_ramps_to_the_inverter_limit():

@@ -59,6 +59,8 @@ class UiApp:
         self.module, self.module_ports = dict(module or {}), list(module_ports)
         self.session: Optional[DeviceSession] = None
         self.lock = threading.Lock()
+        #: one start or stop at a time: a start may resume what the stop before it saves
+        self._switching = threading.RLock()
         self.message: Optional[str] = None
         os.makedirs(firmware_dir, exist_ok=True)
         self._info: Dict[str, dict] = {}
@@ -98,6 +100,10 @@ class UiApp:
 
     # ---------------------------------------------------------------- device
     def start(self, opts: dict) -> dict:
+        with self._switching:
+            return self._start(opts)
+
+    def _start(self, opts: dict) -> dict:
         images = self.images()
         name = os.path.basename(str(opts.get("image", "")))
         info = next((i for i in images if i["name"] == name), None)
@@ -106,7 +112,8 @@ class UiApp:
         if not info["supported"]:
             raise ValueError(f"{name}: {info['profile']} is not in the dashboard yet")
         o = {**self.defaults, **{k: v for k, v in opts.items() if k not in ("image", "bms", "mppt", "fc41d") and v is not None}}
-        common = dict(load=float(o.get("load", 400.0)), soc=float(o.get("soc", 50.0)),
+        # a default SOC is for a device's first start; one asked for now replaces what it had
+        common = dict(load=float(o.get("load", 400.0)), soc=float(o.get("soc", 50.0)), resume=opts.get("soc") is None,
                       ambient_c=float(o.get("ambient", 22.0)), network=self.network() if self.network else None,
                       meter=self.meter, speed=float(o.get("speed", 1.0)), device_type=o.get("device_type") or None,
                       setup=bool(o.get("setup", True)), module=self.module,
@@ -158,10 +165,11 @@ class UiApp:
         return {"started": name}
 
     def stop(self) -> None:
-        with self.lock:
-            sess, self.session = self.session, None
-        if sess:
-            sess.stop()
+        with self._switching:
+            with self.lock:
+                sess, self.session = self.session, None
+            if sess:
+                sess.stop()
 
     def state(self) -> dict:
         s = self.session

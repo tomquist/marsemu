@@ -851,6 +851,7 @@ class VenusMini:
             "limits": [round(inv.feed_in_limit()), -round(inv.charge_limit())], "connected": inv.connected,
             "mode": inv.mode, "mode_w": inv.mode_power, "grid_import_w": inv.grid_import, "meter_ok": inv.meter_ok,
             "dcdc_on": self.dcdc.on, "temp_c": round(self.pack.temp_c, 1), **extra,
+            **self.sim.health(),
         }
 
 

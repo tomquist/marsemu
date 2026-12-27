@@ -29,14 +29,23 @@ Read from the firmware (HMA V232):
   or makes it follow a synthetic PV curve (MPP at 35.2 V), so that the
   microinverter's own MPP tracker settles at the wanted power; the inverter is
   modelled with a perturb-and-observe tracker for that reason.
+
+The SH367309's FETs gate the main pack by the sign of its current: with the
+charge FET open it can still discharge and the other way round, through the
+body diode of the open FET (assumed: the usual back-to-back pair).  With no
+pack to take or supply the power, the PV converters back off to what the
+outputs use, and the outputs get what the PV leaves.  The MCU stays powered
+whatever the FETs do; how the real board feeds it then is not known.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
-from typing import List, Optional, Sequence
+import os
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
-from ..periph.sh367309 import Sh367309
+from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, BSTATUS1, BSTATUS3, Sh367309
 from .battery import LfpPack
 
 log = logging.getLogger(__name__)
@@ -59,6 +68,13 @@ HMB_LAYOUT = {
     "pv_v0": ("ADC1", 3), "pv_i0": ("ADC2", 4), "pv_v1": ("ADC2", 5), "pv_i1": ("ADC2", 12),
     "out_i0": ("ADC1", 1), "out_i1": ("ADC1", 2),
 }
+
+
+#: the heatsink NTCs, on the same channels in every build
+HEATSINK_LAYOUT = {"heatsink0": ("ADC2", 8), "heatsink1": ("ADC2", 9)}
+
+#: what a broken or shorted battery NTC looks like to the front end, kOhm
+NTC_FAULT_KOHM = {"open": 1e6, "short": 0.0}
 
 
 def v_to_adc(volts: float) -> int:
@@ -105,6 +121,17 @@ class PvArray:
     def current(self, v: float) -> float:
         return self.isc * self._shape(v) if v < self.voc else 0.0
 
+    def backed_off(self, v: float, p_max: float) -> Tuple[float, float]:
+        """The operating point above ``v`` and the MPP where the array gives ``p_max``."""
+        lo, hi = max(v, self.vmp), self.voc
+        for _ in range(30):
+            mid = (lo + hi) / 2
+            if mid * self.current(mid) > p_max:
+                lo = mid
+            else:
+                hi = mid
+        return hi, self.current(hi)
+
     def voltage_for(self, i: float) -> float:
         """Voltage where the curve delivers ``i`` (bisection)."""
         lo, hi = 0.0, self.voc
@@ -147,18 +174,16 @@ class PvConverter:
             # backs off towards open circuit
             p_max = self.i_lim * v_batt / self.efficiency
             if tv * ti > p_max:
-                lo, hi = max(tv, arr.vmp), arr.voc
-                for _ in range(30):
-                    mid = (lo + hi) / 2
-                    if mid * arr.current(mid) > p_max:
-                        lo = mid
-                    else:
-                        hi = mid
-                tv = hi
-                ti = arr.current(tv)
+                tv, ti = arr.backed_off(tv, p_max)
         k = 1 - math.exp(-dt / self.tau)
         self.v += (tv - self.v) * k
         self.i += (ti - self.i) * k
+
+
+    def curtail(self, dc_w: float) -> None:
+        """The bus takes no more than ``dc_w`` from this converter."""
+        if self.dc_power > dc_w:
+            self.v, self.i = self.array.backed_off(self.v, dc_w / self.efficiency)
 
     @property
     def power(self) -> float:
@@ -173,13 +198,16 @@ class PvConverter:
 class MicroInverterInput:
     """One DC input of a microinverter: an MPP tracker on its input voltage
     (a sweep of the whole range at start-up, and every ``rescan_s`` if set,
-    then perturb-and-observe on the power averaged over each step), an AC
-    power cap, and a dropout below ``drop_w``."""
+    then perturb-and-observe on the power averaged over each step), a cap on
+    its DC power, and a dropout below ``drop_w``.  With a cap of 0, or
+    :attr:`connected` False, nothing hangs on the output."""
 
     def __init__(self, max_w: float = 400.0, v_min: float = 16.0, v_max: float = 58.0,
                  step_v: float = 0.5, period_s: float = 0.5, scan_step_v: float = 1.0,
                  rescan_s: Optional[float] = None, efficiency: float = 0.955):
         self.max_w = max_w
+        #: False: the input is unplugged (or the inverter has lost its grid)
+        self.connected = True
         self.v_min = v_min
         self.v_max = v_max
         self.step_v = step_v
@@ -200,13 +228,20 @@ class MicroInverterInput:
         self.p_dc = 0.0
         self._t = 0.0
         self._e = 0.0
+        self._offered = 0.0
         self._since_scan = 0.0
         self.scanning = False
         self._best = (0.0, v_max)
 
+    @property
+    def takes_power(self) -> bool:
+        return self.connected and self.max_w > 0
+
     def starved(self, dt: float, p_dc: float) -> bool:
-        """True once the input power has been below ``drop_w`` for ``drop_s``."""
-        self._low_s = self._low_s + dt if p_dc < self.drop_w and not self.scanning else 0.0
+        """True once the input power has been below ``drop_w`` for ``drop_s``
+        (an inverter whose own cap is that low lives with less)."""
+        low = p_dc < min(self.drop_w, 0.5 * self.max_w)
+        self._low_s = self._low_s + dt if low and not self.scanning else 0.0
         if self._low_s >= self.drop_s:
             self._low_s = 0.0
             return True
@@ -218,17 +253,20 @@ class MicroInverterInput:
         self.v_set = min(self.v_max, v_open)
         self.scanning = True
         self._best = (0.0, self.v_set)
-        self._t = self._e = self._since_scan = 0.0
+        self._t = self._e = self._offered = self._since_scan = 0.0
 
-    def track(self, dt: float, p_dc: float) -> None:
+    def track(self, dt: float, p_dc: float, offered: Optional[float] = None) -> None:
+        """``p_dc``: what the inverter takes, W; ``offered``: what the source would
+        give at this voltage, if that is more."""
         self.p_dc = p_dc
         self._t += dt
         self._e += p_dc * dt
+        self._offered += (p_dc if offered is None else offered) * dt
         self._since_scan += dt
         if self._t < self.period:
             return
-        p = self._e / self._t
-        self._t = self._e = 0.0
+        p, offered = self._e / self._t, self._offered / self._t
+        self._t = self._e = self._offered = 0.0
         if self.scanning:
             if p > self._best[0]:
                 self._best = (p, self.v_set)
@@ -243,7 +281,7 @@ class MicroInverterInput:
         if self.rescan_s and self._since_scan >= self.rescan_s:
             self.start(self.v_max)
             return
-        if p > self.max_w:
+        if offered > self.max_w:
             self.v_set -= self.step_v                # limit: move off the MPP
             self.dir = -1.0
         else:
@@ -281,15 +319,28 @@ class OutputStage:
         self.enabled = False
         self.powered_s = 0.0
 
+    @property
+    def demand(self) -> float:
+        """The most it would take from the battery bus now, W."""
+        if not self.enabled or not self.inv.takes_power:
+            return 0.0
+        return min(self.i_lim * self.v_max, self.inv.max_w) / self.efficiency
+
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         self.i_lim = max(0.0, ((dac - zero) * 5.9 + 5) / 1000 + self.offset_a)
 
-    def step(self, dt: float) -> None:
+    def step(self, dt: float, dc_max: float = math.inf) -> None:
+        """``dc_max``: what the battery bus can supply, W."""
         inv = self.inv
-        if not self.enabled:
+        if not self.enabled or dc_max <= 0:
             self.powered_s = 0.0
             self.i = 0.0
             self.v *= math.exp(-dt / 0.5)             # input capacitors discharge
+            inv.track(dt, 0.0)
+            return
+        if not inv.takes_power:
+            self.powered_s = 0.0
+            self.v, self.i = self.v_max, 0.0
             inv.track(dt, 0.0)
             return
         if self.powered_s < inv.start_s <= self.powered_s + dt:
@@ -298,15 +349,18 @@ class OutputStage:
         self.powered_s += dt
         if self.powered_s < inv.start_s:
             # the inverter waits before it starts drawing power
-            want, v = 0.0, self.v_max
+            source, v = 0.0, self.v_max
         else:
             # CC/CV source: up to the current limit below v_max, tailing off above
             v = min(inv.v_set, self.v_max)
-            want = self.i_lim * max(0.0, min(1.0, 1.0 - (inv.v_set - self.v_max) / 2))
+            source = self.i_lim * max(0.0, min(1.0, 1.0 - (inv.v_set - self.v_max) / 2))
         d = self.slew * dt
-        self.i += max(-d, min(d, want - self.i))
+        self.i += max(-d, min(d, source - self.i))
         self.v = v
-        inv.track(dt, self.v * self.i)
+        if v > 0:
+            # the inverter takes no more than its limit, whatever the source could give
+            self.i = min(self.i, dc_max * self.efficiency / v, inv.max_w / v)
+        inv.track(dt, self.v * self.i, min(v * source, dc_max * self.efficiency))
         if self.powered_s >= inv.start_s and inv.starved(dt, self.v * self.i):
             self.powered_s = 0.0                      # disconnected: restart sequence
 
@@ -330,7 +384,7 @@ class SwitchedOutput:
         self.ramp = ramp_w_per_s
         self.battery_on = False
         self.passthrough: Optional[PvArray] = None
-        self.enabled = False                   # compatibility with OutputStage users
+
         self.i_lim = 0.0
         self.v = 0.0
         self.i = 0.0
@@ -338,13 +392,25 @@ class SwitchedOutput:
         self.powered_s = 0.0
         self._source = None
 
+    @property
+    def enabled(self) -> bool:
+        """The firmware has connected the battery or the PV2 panel to it."""
+        return self.battery_on or self.passthrough is not None
+
+    @property
+    def demand(self) -> float:
+        """The most it would take from the battery bus now, W."""
+        panel = self.passthrough is not None and self.passthrough.isc > 0
+        return self.inv.max_w if self.battery_on and not panel and self.inv.takes_power else 0.0
+
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         pass
 
-    def step(self, dt: float, v_batt: float = 0.0) -> None:
+    def step(self, dt: float, v_batt: float = 0.0, dc_max: float = math.inf) -> None:
+        """``dc_max``: what the battery bus can supply, W (pass-through does not use it)."""
         inv = self.inv
         arr = self.passthrough if self.passthrough is not None and self.passthrough.isc > 0 else None
-        source = "pv" if arr is not None else ("battery" if self.battery_on else None)
+        source = "pv" if arr is not None else ("battery" if self.battery_on and dc_max > 0 else None)
         if source != self._source:
             self._source = source
             self.powered_s = 0.0
@@ -354,24 +420,35 @@ class SwitchedOutput:
             self.v *= math.exp(-dt / 0.5)
             inv.track(dt, 0.0)
             return
+        if not inv.takes_power:
+            self.powered_s = 0.0
+            self.v = arr.voc if arr is not None else v_batt
+            self.i = self.p = 0.0
+            inv.track(dt, 0.0)
+            return
         if self.powered_s < inv.start_s <= self.powered_s + dt:
             inv.start(arr.voc if arr is not None else inv.v_max)
         self.powered_s += dt
+        limited = False
         if source == "pv":
             if self.powered_s < inv.start_s:
                 self.v, self.i = arr.voc, 0.0
             else:
                 self.v = min(inv.v_set, arr.voc)
                 self.i = arr.current(self.v)
+                limited = self.v * self.i > inv.max_w
+                if limited:                           # takes less than the panel has: its voltage rises
+                    self.v, self.i = arr.backed_off(self.v, inv.max_w)
             self.p = self.v * self.i
         else:
             # a battery is a stiff source: the inverter simply ramps to its limit
             self.v = v_batt
             target = inv.max_w if self.powered_s >= inv.start_s else 0.0
             self.p += max(-self.ramp * dt * 4, min(self.ramp * dt, target - self.p))
+            self.p = min(self.p, dc_max)
             self.i = self.p / v_batt if v_batt else 0.0
         inv.p_dc = self.p
-        if source == "pv":
+        if source == "pv" and (inv.scanning or not limited):   # at its limit it has nothing to look for
             inv.track(dt, self.p)
 
     @property
@@ -387,9 +464,16 @@ class SwitchedOutput:
 class ExtensionPack:
     """An extension battery pack on the B2500's UART5 bus: it answers the main
     unit's poll for its index (1 or 2) from its own pack model.  The power it
-    carries is shared out by :class:`B2500Plant` (packs in parallel on the bus)."""
+    carries is shared out by :class:`B2500Plant` (packs in parallel on the bus).
+
+    Its own protection stops the discharge at ``CUT_LOW_V`` and the charge at
+    ``CUT_HIGH_V`` of any cell, until the cell is back at the release voltage.  The
+    limits of a real extension pack are not known: these are close to where HMJ-2
+    116 stops the main pack."""
 
     REPLY_MS = 20.0
+    CUT_LOW_V, RELEASE_LOW_V = 2.60, 3.00
+    CUT_HIGH_V, RELEASE_HIGH_V = 3.65, 3.45
 
     def __init__(self, emu, index: int, pack: LfpPack, uart: str = "UART5"):
         from ..b2500bus import FrameParser
@@ -397,7 +481,23 @@ class ExtensionPack:
         self.uart = emu.machine.bus.get(uart)
         self.parser = FrameParser()
         self.answered = 0
+        #: False: unplugged; it neither answers nor carries current
+        self.connected = True
+        #: what the pack allows: bit 0 discharge, bit 1 charge
+        self.fets = 3
+        self.protect()
         self.uart.tx_listeners.append(self._on_tx)
+
+    def protect(self) -> None:
+        lo, hi = self.pack.min_cell_v(), self.pack.max_cell_v()
+        if lo < self.CUT_LOW_V:
+            self.fets &= ~1
+        elif lo > self.RELEASE_LOW_V:
+            self.fets |= 1
+        if hi > self.CUT_HIGH_V:
+            self.fets &= ~2
+        elif hi < self.RELEASE_HIGH_V:
+            self.fets |= 2
 
     def _on_tx(self, data: bytes) -> None:
         for f in self.parser.feed(data):
@@ -408,36 +508,96 @@ class ExtensionPack:
 
     def _link(self, request: bytes) -> None:
         from ..b2500bus import link_reply
-        self.uart.inject(link_reply(request, self.pack.current_a * 1000))
+        if not self.connected:
+            return
+        self.uart.inject(link_reply(request, self.pack.current_a * 1000, self.fets))
 
     def _reply(self) -> None:
         from ..b2500bus import pack_reply
+        if not self.connected:
+            return
         p = self.pack
         v = p.voltage
         self.uart.inject(pack_reply(self.index, [c * 1000 for c in p.cell_voltages], v * 1000, p.current_a * 1000,
-                                    v * p.current_a, [p.temp_c] * 5, p.soc * 100))
+                                    v * p.current_a, [p.temp_c] * 5, p.soc * 100, self.fets))
         self.answered += 1
 
 
+class PackStore:
+    """Keeps the packs (charge and polarisation per cell, temperature, counters)
+    in the state directory, next to the flash the firmware's settings are in."""
+
+    def __init__(self, path: str, packs: Sequence[LfpPack]):
+        self.path, self.packs = path, packs
+
+    def load(self) -> bool:
+        """Put the saved state into the packs; False if there is none for the main pack."""
+        try:
+            with open(self.path) as f:
+                saved = json.load(f)["packs"]
+            fits = [len(s["cells"]) == len(p.cells) for p, s in zip(self.packs, saved)]
+            if not fits or not all(fits):
+                raise ValueError("saved with other packs")
+            values = [([[float(c[k]) for k in ("soc", "over", "v_rc")] for c in s["cells"]],
+                       [float(s[k]) for k in ("temp_c", "charged_ah", "discharged_ah")]) for s in saved]
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.warning("ignoring %s: %s", self.path, e)
+            return False
+        for p, (cells, totals) in zip(self.packs, values):
+            for c, state in zip(p.cells, cells):
+                c.soc, c.over, c.v_rc = state
+            p.temp_c, p.charged_ah, p.discharged_ah = totals
+            p.soc = p.mean_soc
+        return True
+
+    def save(self) -> None:
+        packs = [{"temp_c": p.temp_c, "charged_ah": p.charged_ah, "discharged_ah": p.discharged_ah,
+                  "cells": [{"soc": c.soc, "over": c.over, "v_rc": c.v_rc} for c in p.cells]} for p in self.packs]
+        tmp = self.path + ".tmp"                    # a failed write leaves the state of the run before
+        with open(tmp, "w") as f:
+            json.dump({"packs": packs}, f, indent=1)
+        os.replace(tmp, self.path)
+
+
 class B2500Plant:
-    """Everything around the MCU: battery + AFE, two PV inputs, two outputs."""
+    """Everything around the MCU: battery + AFE, two PV inputs, two outputs.
+
+    With a state directory the packs are saved with the flash; ``resume`` starts
+    from the saved ones instead of the state ``pack`` and ``extension_packs`` have."""
 
     STANDBY_W = 4.0
 
     def __init__(self, emu, pack: Optional[LfpPack] = None, pv: Sequence[float] = (0.0, 0.0),
-                 inverter_w: Sequence[float] = (400.0, 400.0), heatsink_c: float = 25.0,
-                 extension_packs: Sequence[LfpPack] = ()):
+                 inverter_w: Sequence[float] = (400.0, 400.0), heatsink_c: Union[float, Sequence[float], None] = None,
+                 extension_packs: Sequence[LfpPack] = (), afe_protection: bool = True, resume: bool = False):
         self.emu = emu
         m = emu.machine
         self.m = m
         self.pack = pack or LfpPack(cells_n=14, capacity_ah=50.0, soc=0.5)
-        # the firmware keeps its SOC in the settings record the profile seeded
-        from ..profiles import set_b2500_soc
-        set_b2500_soc(emu, self.pack.soc * 100)
         #: extension packs on UART5, in parallel with the main pack on the battery bus
         self.ext_packs = list(extension_packs)[:2]
+        for q in [self.pack] + self.ext_packs:
+            if q.runaway is None:
+                q.runaway = True
+        if getattr(emu, "state_dir", None):
+            store = PackStore(os.path.join(emu.state_dir, "packs.json"), [self.pack] + self.ext_packs)
+            if resume and store.load():
+                log.info("packs resumed from %s at %.1f %%", store.path, self.pack.soc * 100)
+            emu.persist.append(store)
+        # the firmware keeps its SOC in its settings record.  A restored one is set too: HMJ-2 116
+        # does not store the SOC while it runs (seen over 400 s and 4 %), so the record lags the pack
+        from ..profiles import set_b2500_soc
+        if not set_b2500_soc(emu, self.pack.soc * 100):
+            log.warning("no settings record to put the pack's SOC in: the firmware starts from its own idea of it, "
+                        "not from %.0f %%", self.pack.soc * 100)
         self.ext = [ExtensionPack(emu, k + 1, p) for k, p in enumerate(self.ext_packs)]
-        self.afe = Sh367309()
+        self.afe = Sh367309(protection=afe_protection)
+        self._afe_t = 0.0
+        #: balancing resistance, Ohm: the chip's internal one; whether the board adds
+        #: external resistors (and more current) is not known
+        self.bleed_ohm = BALANCE_OHM
         self.afe.measure = self._measure
         m.bus.get("I2C2").devices[self.afe.address] = self.afe
         self.arrays = [PvArray(p) for p in pv]
@@ -449,7 +609,12 @@ class B2500Plant:
             self.out = [SwitchedOutput(inv) for inv in self.inverters]
         else:
             self.out = [OutputStage(inv) for inv in self.inverters]
+        #: heatsink temperature, degC: one for both sides, (side 1, side 2), or None =
+        #: the pack's ambient temperature.  It does not follow the load: the board's
+        #: thermal resistance is not known
         self.heatsink_c = heatsink_c
+        #: the faults in force, name -> value (see :meth:`override`)
+        self.overrides: Dict[str, Union[float, str]] = {}
         self.adc = {}
         #: signal -> (ADC, channel); resolved from the image once the ADC DMA runs
         self.layout: Optional[dict] = HMB_LAYOUT if self.v1 else None
@@ -462,6 +627,7 @@ class B2500Plant:
         self.tim8 = m.bus.get("TIM8")
         self.tim2 = m.bus.get("TIM2")
         self.dac = m.bus.get("DAC")
+        self.dac.handled = (0x00, 0x08, 0x14)       # CTRL and the two outputs, see _read_refs
         self.gpiob = m.bus.get("GPIOB")
         self.dt = 0.01
         self._schedule()
@@ -470,11 +636,17 @@ class B2500Plant:
     def _sample(self, adc: str, ch: int) -> Optional[int]:
         return self.adc.get((adc, ch))
 
+    @property
+    def heatsinks(self) -> Tuple[float, float]:
+        """Temperature of each side's heatsink, degC."""
+        t = self.pack.ambient_c if self.heatsink_c is None else self.heatsink_c
+        return tuple(t) if isinstance(t, (tuple, list)) else (t, t)
+
     def _refresh_adc(self) -> None:
         if self.layout is None and self._layout_pending:
             self._resolve_layout()
         pv, out = self.pv, self.out
-        hs = heatsink_adc(self.heatsink_c)
+
         values = {
             "pv_v0": v_to_adc(pv[0].v), "pv_i0": pv_i_to_adc(pv[0].i, self.pv_i_ma[0]),
             "pv_v1": v_to_adc(pv[1].v), "pv_i1": pv_i_to_adc(pv[1].i, self.pv_i_ma[1]),
@@ -484,10 +656,14 @@ class B2500Plant:
         else:
             values.update(out_v0=v_to_adc(out[0].v), out_i0=out_i_to_adc(out[0].i),
                           out_v1=v_to_adc(out[1].v), out_i1=out_i_to_adc(out[1].i))
-        layout = self.layout or HMA_V232_LAYOUT
-        adc = {pin: values[sig] for sig, pin in layout.items()}
-        adc[("ADC2", 8)] = adc[("ADC2", 9)] = hs
-        self.adc = adc
+        values.update(zip(HEATSINK_LAYOUT, (heatsink_adc(t) for t in self.heatsinks)))
+        values.update({sig: v for sig, v in self.overrides.items() if sig in values})
+        self.adc = {pin: values[sig] for sig, pin in self.adc_layout.items()}
+
+    @property
+    def adc_layout(self) -> Dict[str, Tuple[str, int]]:
+        """Signal -> (ADC, channel), as far as it is known by now."""
+        return {**(self.layout or HMA_V232_LAYOUT), **HEATSINK_LAYOUT}
 
     def _resolve_layout(self) -> None:
         """Which ADC channel carries which signal in this build (see
@@ -547,12 +723,16 @@ class B2500Plant:
                 self.out[k].enabled = bool(gb.pin_out(14 + k))     # PB14/PB15: outputs
 
     def _measure(self, afe: Sh367309) -> None:
-        afe.set_cells_mv([v * 1000 for v in self.pack.cell_voltages])
-        r = afe_ntc_kohm(self.pack.temp_c)
-        for k in range(3):
-            afe.set_ntc_kohm(k, r)
-        afe.set_current(self.pack.current_a, RSENSE_OHM)
+        self._sense(afe)
         afe.tick()
+
+    def _sense(self, afe: Sh367309) -> None:
+        ov = self.overrides
+        afe.set_cells_mv([ov.get(f"cell{k}", v * 1000) for k, v in enumerate(self.pack.cell_voltages, 1)])
+        for k in range(3):
+            t = ov.get(f"ntc{k + 1}", self.pack.temp_c)
+            afe.set_ntc_kohm(k, NTC_FAULT_KOHM[t] if t in NTC_FAULT_KOHM else afe_ntc_kohm(t))
+        afe.set_current(ov.get("current", self.pack.current_a), RSENSE_OHM)
 
     # -- physics
     def _schedule(self) -> None:
@@ -563,17 +743,118 @@ class B2500Plant:
         dt = self.dt
         self._read_refs()
         vb = self.pack.voltage
+        through = self.passthrough_on
         for c in self.pv:
-            c.step(dt, vb)
-        for o in self.out:
-            o.step(dt, vb) if self.v1 else o.step(dt)
-        # the battery FETs gate everything (BSTATUS3 bit 0 discharge, bit 1 charge)
-        p = sum(c.dc_power for c in self.pv) + sum(o.dc_power for o in self.out) - self.STANDBY_W
-        # packs in parallel share the bus power by capacity (the main pack's share is what its front end sees)
-        packs = [self.pack] + self.ext_packs
-        total_ah = sum(q.capacity_ah for q in packs)
-        for q in packs:
-            q.step(dt, q.current_for_power(p * q.capacity_ah / total_ah))
+            if not (through and c is self.pv[1]):
+                c.step(dt, vb)
+        if through:
+            self.pv[1].i = 0.0                        # the panel hangs on output 2, not on its converter
+        solar = sum(c.dc_power for c in self.pv)
+        # no pack to discharge: the outputs share what the PV leaves
+        spare = math.inf if self._packs(charge=False) else max(0.0, solar - self.STANDBY_W)
+        alive = 1e-6 if spare > 0 else 0.0
+        for k, o in enumerate(self.out):
+            # an even share, and what the outputs after it cannot use; one that takes
+            # nothing keeps its voltage as long as there is any PV
+            rest = self.out[k + 1:]
+            dc_max = max(spare / (1 + len(rest)), spare - sum(x.demand for x in rest), alive)
+            o.step(dt, vb, dc_max) if self.v1 else o.step(dt, dc_max)
+            spare += o.dc_power
+        if through:
+            self.pv[1].v = self.out[1].v              # one panel, one voltage
+        used = self.STANDBY_W - sum(o.dc_power for o in self.out)
+        if solar > used and not self._packs(charge=True):
+            for c in self.pv:                         # no pack to charge: the converters back off to what is used
+                c.curtail(c.dc_power * used / solar)
+            solar = used
+        p = solar - used
+        # the packs that take part share the bus power by capacity (the main pack's share is what
+        # its front end sees); currents between packs of different voltage are not modelled
+        live = self._packs(charge=p > 0)
+        total_ah = sum(q.capacity_ah for q in live)
+        for q in [self.pack] + self.ext_packs:
+            i = q.current_for_power(p * q.capacity_ah / total_ah) if any(q is x for x in live) else 0.0
+            q.step(dt, i, self._bleed() if q is self.pack else None)
+        for x in self.ext:
+            x.protect()
+        self._afe_t += dt
+        if self._afe_t > self.afe.CYCLE_S - dt / 2:
+            self._sense(self.afe)
+            self.afe.cycle(self._afe_t)
+            self._afe_t = 0.0
+        self._refresh_adc()
+
+    def _bleed(self) -> Optional[List[float]]:
+        """The front end's balancing current out of each cell, A."""
+        mask = self.afe.balancing()
+        if not mask:
+            return None
+        return [v / self.bleed_ohm * BALANCE_DUTY if mask >> k & 1 else 0.0
+                for k, v in enumerate(self.pack.cell_voltages)]
+
+    def _packs(self, charge: bool) -> List[LfpPack]:
+        """The packs current can flow into (``charge``) or out of: the main pack
+        by its front end's FETs (BSTATUS3 bit 0 discharge, bit 1 charge), the
+        extension packs by their own cell limits.  A completely empty or full
+        pack drops out too."""
+        bit = 2 if charge else 1
+        gates = [(self.pack, self.afe.fets())] + [(x.pack, x.fets) for x in self.ext if x.connected]
+        return [q for q, fets in gates if fets & bit and (q.can_charge if charge else q.can_discharge)]
+
+    # -- faults
+    def check_override(self, name: str, value) -> Tuple[str, Union[float, str, None]]:
+        """The name and value :meth:`override` would use; ValueError if there is no such fault."""
+        signals = [*self.adc_layout, *(f"cell{k + 1}" for k in range(len(self.pack.cells))), "ntc1", "ntc2", "ntc3",
+                   "current"]
+        words = {"afe": ("nack", "bad_crc"), "inverter1": ("off",), "inverter2": ("off",),
+                 **{f"ext{x.index}": ("off",) for x in self.ext}}
+        if name not in signals and name not in words:
+            raise ValueError(f"unknown fault {name!r}; there are {', '.join([*signals, *words])}")
+        if value is None or value is False or value in ("clear", ""):
+            return name, None
+        if name in words:
+            value = words[name][0] if value is True else value
+            if value not in words[name]:
+                raise ValueError(f"{name}: expected {' or '.join(words[name])}, not {value!r}")
+            return name, value
+        if name.startswith("ntc") and isinstance(value, str) and value in NTC_FAULT_KOHM:
+            return name, value
+        lo, hi, unit = ((0, 4095, "ADC counts") if name in self.adc_layout else (0, 5000, "mV") if name.startswith("cell")
+                        else (-50, 150, "degC, open or short") if name.startswith("ntc") else (-250, 250, "A"))
+        try:
+            v = math.nan if value is True else float(value)
+        except (TypeError, ValueError, OverflowError):
+            v = math.nan
+        if not lo <= v <= hi:
+            raise ValueError(f"{name}: expected {lo} to {hi} {unit}, not {value!r}")
+        return name, int(v) if name in self.adc_layout else v
+
+    def override(self, name: str, value=None) -> None:
+        """Make a sensor or a part fail; ``value`` None makes it work again.
+        Only what the firmware sees (or can reach) changes, not the pack behind it:
+        to change that, set ``pack.cells[n].soc``, ``pack.temp_c`` or ``heatsink_c``.
+
+        ===============================  =================================================
+        ``pv_v0`` .. ``out_i1``,         ADC counts, 0-4095 (names of :attr:`adc_layout`;
+        ``heatsink0``, ``heatsink1``     a broken heatsink NTC reads 4095, a shorted one 0)
+        ``cell1`` ..                     cell voltage at the front end, mV
+        ``ntc1`` .. ``ntc3``             battery temperature, degC, or ``"open"``, ``"short"``
+        ``current``                      battery current at the front end, A (+ = charge)
+        ``afe``                          ``"nack"``: silent, or ``"bad_crc"``
+        ``ext1``, ``ext2``               ``"off"``: extension pack unplugged
+        ``inverter1``, ``inverter2``     ``"off"``: nothing connected to the output
+        ===============================  ================================================="""
+        name, value = self.check_override(name, value)
+        if value is None:
+            self.overrides.pop(name, None)
+        else:
+            self.overrides[name] = value
+        if name == "afe":
+            self.afe.fail = value
+        elif name.startswith("ext"):
+            next(x for x in self.ext if x.index == int(name[3:])).connected = value is None
+        elif name.startswith("inverter"):
+            self.inverters[int(name[8:]) - 1].connected = value is None
         self._refresh_adc()
 
     # -- user side
@@ -582,26 +863,57 @@ class B2500Plant:
             a.set_peak(w)
 
     @property
+    def passthrough_on(self) -> bool:
+        """v1: the PV2 panel is feeding output 2 directly (PB12), past its converter."""
+        return self.v1 and self.out[1].passthrough is not None and self.arrays[1].isc > 0
+
+    @property
+    def pv_power(self) -> List[float]:
+        """What each panel gives, W, to its converter or straight to output 2."""
+        return [self.pv[0].power, self.out[1].power if self.passthrough_on else self.pv[1].power]
+
+    @property
     def ac_power(self) -> float:
         return sum(inv.ac_power for inv in self.inverters)
 
+    @property
+    def pv_current(self) -> List[float]:
+        """What each panel gives, A (see :attr:`pv_power`)."""
+        return [self.pv[0].i, self.out[1].i if self.passthrough_on else self.pv[1].i]
+
     def status(self) -> dict:
+        """The plant's truth, except ``adc`` and ``afe``: what the firmware can read.
+        ``pv_on`` and ``out_on`` are the firmware's switches (PB6/7, PB14/15; v1: also PB12)."""
+        layout = self.adc_layout
         return {
-            "pv_w": [round(c.power, 1) for c in self.pv],
+            "pv_w": [round(w, 1) for w in self.pv_power],
             "pv_v": [round(c.v, 2) for c in self.pv],
+            "pv_a": [round(i, 3) for i in self.pv_current],
+            "pv_on": [bool(c.enabled) for c in self.pv],
             "pv_ref_v": [round(c.v_ref, 2) for c in self.pv],
             "pv_ilim_a": [round(c.i_lim, 2) for c in self.pv],
             "out_w": [round(o.power, 1) for o in self.out],
             "out_v": [round(o.v, 2) for o in self.out],
+            "out_a": [round(o.i, 3) for o in self.out],
+            "out_on": [bool(o.enabled) for o in self.out],
             "out_i_lim": [round(o.i_lim, 2) for o in self.out],
             "inv_v": [round(i.v_set, 1) for i in self.inverters],
             "ac_w": round(self.ac_power, 1),
             "soc": round(self.pack.soc * 100, 2),
             "pack_v": round(self.pack.voltage, 2),
             "i_a": round(self.pack.current_a, 2),
+            "cells_mv": [round(v * 1000, 1) for v in self.pack.cell_voltages],
+            "heatsink_c": [round(t, 1) for t in self.heatsinks],
             "fets": self.afe.fets(),
-            **({"ext": [{"soc": round(q.soc * 100, 2), "pack_v": round(q.voltage, 2), "i_a": round(q.current_a, 2)}
-                        for q in self.ext_packs]} if self.ext_packs else {}),
+            "afe_trips": sorted(self.afe.trips),
+            "afe": {"bstatus": list(self.afe.regs[BSTATUS1:BSTATUS3 + 1]), "balance": self.afe.balancing(),
+                    "bad_crc": self.afe.bad_crc},
+            "adc": {sig: self.adc[pin] for sig, pin in layout.items()},
+            "adc_layout": {sig: f"{adc}:{ch}" for sig, (adc, ch) in layout.items()},
+            **({"passthrough": self.passthrough_on} if self.v1 else {}),
+            **({"faults": dict(self.overrides)} if self.overrides else {}),
+            **({"ext": [{"soc": round(x.pack.soc * 100, 2), "pack_v": round(x.pack.voltage, 2),
+                         "i_a": round(x.pack.current_a, 2), "fets": x.fets} for x in self.ext]} if self.ext else {}),
         }
 
 
@@ -620,8 +932,15 @@ class B2500:
 
     def __init__(self, firmware, *, pack: Optional[LfpPack] = None, pv: Sequence[float] = (0.0, 0.0),
                  inverter_w: Sequence[float] = (400.0, 400.0), control_kwargs: Optional[dict] = None,
-                 slice_s: float = 0.02, realtime: bool = False, extension_packs: Sequence = (), **_):
-        """``extension_packs``: up to two :class:`LfpPack`, or a number (packs like the main one, same SOC)."""
+                 slice_s: float = 0.02, realtime: bool = False, extension_packs: Sequence = (),
+                 afe_protection: bool = True, heatsink_c: Union[float, Sequence[float], None] = None,
+                 resume: Optional[bool] = None, stage=None, parallel: bool = True):
+        """``extension_packs``: up to two :class:`LfpPack`, or a number (packs like the main one, same SOC).
+        ``afe_protection``: the front end trips on its own thresholds (see :mod:`marsemu.periph.sh367309`).
+        ``heatsink_c``: heatsink temperature, one or (side 1, side 2); default: the pack's ``ambient_c``.
+        ``resume``: with a ``state_dir``, take the packs' charge and temperature from the run before
+        (default: only if no ``pack`` is given).
+        ``stage`` and ``parallel`` belong to the Venus boards and do nothing here."""
         from ..emulator import Emulator
         from .cosim import CoSim
 
@@ -629,11 +948,12 @@ class B2500:
         self.control = Emulator(firmware, **(control_kwargs or {}))
         self.sim.add_emulator(self.control)
         if isinstance(extension_packs, int):
-            soc = pack.soc if pack is not None else 0.5
-            extension_packs = [LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH, soc=soc)
+            like = {"soc": 0.5} if pack is None else {"soc": pack.soc, "temp_c": pack.temp_c, "ambient_c": pack.ambient_c}
+            extension_packs = [LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH, **like)
                                for _ in range(extension_packs)]
         self.plant = B2500Plant(self.control, pack, list(pv) + [0.0] * (2 - len(pv)), inverter_w,
-                                extension_packs=extension_packs)
+                                heatsink_c=heatsink_c, extension_packs=extension_packs, afe_protection=afe_protection,
+                                resume=pack is None if resume is None else resume)
         self.pack = self.plant.pack
         from ..b2500bus import BusMonitor
         #: the battery status the firmware broadcasts on its extension-pack bus (UART5)
@@ -662,7 +982,8 @@ class B2500:
         return self.pack.soc
 
     def status(self) -> dict:
-        st = {"t": round(self.sim.now, 3), **self.plant.status(), "temp_c": round(self.pack.temp_c, 1)}
+        st = {"t": round(self.sim.now, 3), **self.plant.status(), "temp_c": round(self.pack.temp_c, 1),
+              **self.sim.health()}
         if self.bus.status:
             st["bus"] = {k: v for k, v in self.bus.status.items() if k not in ("raw", "cmd", "len", "type")}
         return st

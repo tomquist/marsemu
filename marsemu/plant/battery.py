@@ -10,7 +10,7 @@ from __future__ import annotations
 import bisect
 import math
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 
 # Typical LFP (graphite/LiFePO4) OCV curve at 25 degC, SOC -> V.
 LFP_OCV = [
@@ -28,6 +28,12 @@ LFP_OCV_RESTING = [(x, v) for x, v in LFP_OCV if x < 0.98] + [
     (0.98, 3.370), (0.99, 3.400), (0.995, 3.420), (1.00, 3.450)]
 #: the rise from the resting voltage of a full cell to 3.6 V while it charges
 LFP_CHARGE_KNEE_V = 0.15
+
+#: beyond 0..100 % (packs with ``runaway``): V per unit of SOC.  A full cell reaches
+#: 4.2 V at 102 %, an empty one 1.5 V at -2 %; the shape is an estimate
+OVERCHARGE_V, OVERDISCHARGE_V = 30.0, 50.0
+#: how far a cell goes before the pack takes, or gives, no more (4.5 V and 1.5 V)
+OVERCHARGE_MAX, OVERDISCHARGE_MAX = 0.03, 0.02
 
 
 def _interp(table, x):
@@ -58,10 +64,14 @@ class Cell:
     #: current, so a BMS that tapers the current on the voltage settles.
     charge_knee_v: float = 0.0
     charge_knee_soc: float = 0.97
+    #: charge beyond the 0..1 of ``soc``, as a fraction of the capacity (< 0: below
+    #: empty); stays 0 unless the pack has ``runaway``
+    over: float = 0.0
 
     def ocv(self) -> float:
         soc = min(1.0, max(0.0, self.soc))
-        return self.ocv_curve(soc) if self.ocv_curve is not None else _interp(LFP_OCV, soc)
+        v = self.ocv_curve(soc) if self.ocv_curve is not None else _interp(LFP_OCV, soc)
+        return v + self.over * (OVERCHARGE_V if self.over > 0 else OVERDISCHARGE_V) if self.over else v
 
     def voltage(self, current_a: float) -> float:
         v = self.ocv() + current_a * self.r_ohm + self.v_rc
@@ -90,6 +100,11 @@ class LfpPack:
     current_a: float = 0.0
     charged_ah: float = 0.0
     discharged_ah: float = 0.0
+    #: a full cell's voltage runs away upwards and an empty one's downwards, and
+    #: past that the pack takes or gives nothing, so no charge is made or lost.
+    #: Off (or None, where the device has not turned it on), the SOC stops at 0
+    #: and 1 with the voltage at the ends of the OCV curve while current still flows
+    runaway: Optional[bool] = None
 
     def __post_init__(self):
         if not self.cells:
@@ -123,9 +138,19 @@ class LfpPack:
     def min_cell_v(self) -> float:
         return min(self.cell_voltages)
 
+    @property
+    def can_charge(self) -> bool:
+        return not self.runaway or max(c.over for c in self.cells) < OVERCHARGE_MAX
+
+    @property
+    def can_discharge(self) -> bool:
+        return not self.runaway or min(c.over for c in self.cells) > -OVERDISCHARGE_MAX
+
     # -- dynamics
     def current_for_power(self, power_w: float) -> float:
         """Current (A, + = charge) that moves ``power_w`` (+ = into the pack)."""
+        if power_w > 0 and not self.can_charge or power_w < 0 and not self.can_discharge:
+            return 0.0
         # P = I * (OCV + Vrc + I*R)  ->  solve the quadratic for I
         r = sum(c.r_ohm for c in self.cells)
         e = self.ocv + sum(c.v_rc for c in self.cells)
@@ -134,13 +159,28 @@ class LfpPack:
             return -e / (2 * r)
         return (-e + math.sqrt(disc)) / (2 * r)
 
-    def step(self, dt: float, current_a: float) -> None:
-        """Advance by ``dt`` seconds with ``current_a`` flowing (+ = charge)."""
+    def step(self, dt: float, current_a: float, bleed_a: Optional[Sequence[float]] = None) -> None:
+        """Advance by ``dt`` seconds with ``current_a`` flowing (+ = charge).
+        ``bleed_a``: what a balancer takes out of each cell, A (not in ``current_a``
+        nor in ``discharged_ah``)."""
+        if current_a > 0 and not self.can_charge or current_a < 0 and not self.can_discharge:
+            current_a = 0.0
+        if self.runaway and current_a and dt > 0:   # a long step ends at the first cell's limit
+            up = current_a > 0
+            room = min((1 + OVERCHARGE_MAX - c.soc - c.over if up else c.soc + c.over + OVERDISCHARGE_MAX)
+                       * c.capacity_ah for c in self.cells) * 3600.0 / dt
+            current_a = min(current_a, max(room, 0.0)) if up else max(current_a, min(-room, 0.0))
         self.current_a = current_a
         for c in self.cells:
-            c.soc = min(1.0, max(0.0, c.soc + current_a * dt / 3600.0 / c.capacity_ah))
+            soc = c.soc + c.over + current_a * dt / 3600.0 / c.capacity_ah
+            c.soc = min(1.0, max(0.0, soc))
+            c.over = soc - c.soc if self.runaway else 0.0
             a = math.exp(-dt / c.rc_tau)
             c.v_rc = c.v_rc * a + current_a * c.rc_r * (1 - a)
+        for c, i in zip(self.cells, bleed_a or ()):
+            soc = c.soc + c.over - i * dt / 3600.0 / c.capacity_ah
+            c.soc = min(1.0, max(0.0, soc))
+            c.over = soc - c.soc if self.runaway else 0.0
         if current_a > 0:
             self.charged_ah += current_a * dt / 3600.0
         else:

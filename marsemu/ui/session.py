@@ -52,7 +52,10 @@ class DeviceSession:
     ``network``: a :class:`~marsemu.fc41d.net.Network` (default: offline).
     ``meter``: ``"local"`` (built-in CT002) or ``"HOST:PORT"`` (forward the
     polls, e.g. to AstraMeter).  ``speed``: emulated seconds per wall-clock
-    second at most; 0 runs as fast as the host allows."""
+    second at most; 0 runs as fast as the host allows.  ``soc``: the pack's
+    charge at the start, % (default 50).  ``resume``: a B2500 with a
+    ``state_dir`` goes on with the packs of its last run and ``soc`` only
+    counts if there are none (default: if no ``soc`` is given)."""
 
     MODEL = "?"
     #: console channels this device has, in display order
@@ -65,8 +68,8 @@ class DeviceSession:
     HIST_LEN = 600
     EVENTS_LEN = 600
 
-    def __init__(self, firmware: str, *, load: float = 400.0, soc: float = 50.0, ambient_c: float = 22.0,
-                 state_dir: Optional[str] = None, network=None, meter: str = "local", ct_mac: Optional[str] = None,
+    def __init__(self, firmware: str, *, load: float = 400.0, soc: Optional[float] = None, ambient_c: float = 22.0,
+                 resume: Optional[bool] = None, state_dir: Optional[str] = None, network=None, meter: str = "local", ct_mac: Optional[str] = None,
                  setup: bool = True, speed: float = 1.0, device_type: Optional[str] = None,
                  uid: Optional[bytes] = None, poll_s: float = 30.0, fc41d_firmware: Optional[str] = None, module: Optional[dict] = None, module_ports=(),
                  **device_opts):
@@ -94,6 +97,8 @@ class DeviceSession:
         self._thread: Optional[threading.Thread] = None
         self._wall_rate = 0.0
         self.ambient_c = float(ambient_c)
+        self.resume = soc is None if resume is None else resume
+        soc = 50.0 if soc is None else soc
 
         kwargs = {"network": network or Network()}
         if state_dir:
@@ -122,6 +127,7 @@ class DeviceSession:
             self.house = House({"A": float(load)})
             self.meter = connect_house(self.dev, self.house, meter, self.ct_mac) if self.HAS_HOUSE else None
             self._hook_module()
+            self._hook_mcu()
             self._hook_device()
             if setup and self.HAS_HOUSE:
                 configure_self_consumption(self.dev, self.ct_mac, say=lambda text: self._log("FW", "", text))
@@ -172,6 +178,13 @@ class DeviceSession:
         with self.lock:
             self._seq += 1
             self.events.append(Event(seq=self._seq, t=round(self.dev.time, 2), ch=ch, dir=direction, text=text))
+
+    def _hook_mcu(self) -> None:
+        """Resets, faults and lock-ups of the control MCU, on the ALARM channel."""
+        hooks = getattr(self.emu.machine, "event_hooks", None)      # not on the HMI's C28x
+        if hooks is not None:
+            hooks.append(lambda ev: ev["kind"] in ("reset", "fault", "lockup") and self._log(
+                "ALARM", "", f"control MCU {ev['kind']}: {ev['reason']}"))
 
     def _hook_module(self) -> None:
         from ..cli import redact_wifi
@@ -392,6 +405,8 @@ class DeviceSession:
             self._thread.join(timeout=10)
         if hasattr(self.emu.fc41d, "close_forwards"):
             self.emu.fc41d.close_forwards()
+        if self.faults["heat"] and self.pack is not None:       # the fault ends with the run: don't save it
+            self.pack.temp_c = self.ambient_c
         try:
             self.dev.close()
         except Exception:                                        # noqa: BLE001 - closing is best effort
@@ -438,6 +453,12 @@ class DeviceSession:
                 w0 = time.monotonic()
                 self.dev.run(dt)
                 w1 = time.monotonic()
+                h = self.dev.sim.halted
+                if h:
+                    self.error = f"{h['name']} MCU halted at t={h['t']:.2f} s: {h['reason']}"
+                    self._log("ALARM", "", self.error)
+                    self._take_snapshot()
+                    return
                 if self.paused:
                     self._step_s -= dt
                 # the pace you see (emulated per wall second, waits included), over the last second
@@ -488,7 +509,8 @@ class DeviceSession:
                 "w": round(self._battery_w(), 1), "temp": round(p.temp_c, 1),
                 "cells": [round(v * 1000, 1) for v in p.cell_voltages],
                 "capacity_ah": p.capacity_ah, "ah_in": round(p.charged_ah, 3), "ah_out": round(p.discharged_ah, 3)},
-            "mcu": {"pc": pc, "cycles": m.clock.cycles, "hz": m.clock.hz, "irqs": self._irqs()},
+            "mcu": {"pc": pc, "cycles": m.clock.cycles, "hz": m.clock.hz, "irqs": self._irqs(),
+                    **d.sim.health()},
             "fc41d": {"wifi": bool(mod.wifi_up), "ble": mod.ble_name, "version": mod.cfg.version, "uart": self.fc41d_uart,
                       "real": self.emu._fc41d_firmware is not None,
                       "mqtt": [{"host": s.host, "port": s.port, "connected": s.connected, "client_id": s.client_id,
@@ -533,8 +555,9 @@ class B2500Session(DeviceSession):
         pack = LfpPack(cells_n=B2500.CELLS, capacity_ah=B2500.CAPACITY_AH, soc=soc / 100.0,
                        temp_c=self.ambient_c, ambient_c=self.ambient_c, spread=0.015)
         dev = B2500(self.firmware, pack=pack, pv=list(self.sun), control_kwargs=control_kwargs,
-                    extension_packs=extension_packs)
+                    extension_packs=extension_packs, resume=self.resume)
         self.plant = dev.plant
+        self._set_ambient(self.ambient_c)
         return dev
 
     def _hook_device(self) -> None:
@@ -559,16 +582,26 @@ class B2500Session(DeviceSession):
 
     def _sample(self) -> dict:
         afe = self.plant.afe
-        return {"pv": round(sum(c.power for c in self.plant.pv), 1), "bal": bool(afe.regs[0x41] | afe.regs[0x42])}
+        return {"pv": round(sum(self.plant.pv_power), 1), "bal": bool(afe.balancing())}
 
     def _set_ambient(self, c: float) -> None:
         self.plant.heatsink_c = c + 3.0
+        for q in self.plant.ext_packs:
+            q.ambient_c = c
 
     def _apply_device(self, c: dict) -> bool:
         op = c.get("op")
         if op == "pv":
             self.sun = [max(0.0, float(x)) for x in c["w"]][:2]
             self.dev.set_pv(self.sun)
+            return True
+        if op == "fault" and c["name"] not in self.faults:
+            # the plant's own (see B2500Plant.override): "value", or just "on"
+            name, value = self.plant.check_override(c["name"], c.get("value", True) if c.get("on", True) else None)
+            self.plant.override(name, value)
+            self._log("EVT" if value is None else "ALARM", "",
+                      f"{name} works again" if value is None else f"fault {name} = {value} injected")
+            self._mark = name + (" cleared" if value is None else " fault")
             return True
         if op == "scenario" and c.get("name") == "cloud":
             sun = list(self.sun)
@@ -604,19 +637,19 @@ class B2500Session(DeviceSession):
 
     def _device_snapshot(self) -> dict:
         st, afe, d = self.plant, self.plant.afe, self.dev
+        s = st.status()                               # one source with /status and --json-log
         return {
-            "heatsink": round(st.heatsink_c, 1),
-            "pv": [{"avail": round(a, 1), "w": round(c.power, 1), "v": round(c.v, 2), "a": round(c.i, 3),
-                    "v_ref": round(c.v_ref, 2), "i_lim": round(c.i_lim, 2), "on": bool(c.enabled)}
-                   for a, c in zip(self.sun, st.pv)],
-            "out": [{"w": round(o.power, 1), "v": round(o.v, 2), "a": round(o.i, 3),
-                     "i_lim": round(o.i_lim, 3), "on": bool(o.enabled)} for o in st.out],
+            "overrides": dict(st.overrides),
+            "heatsink": max(s["heatsink_c"]),
+            "pv": [{"avail": round(a, 1), "w": w, "v": v, "a": i, "v_ref": ref, "i_lim": lim, "on": on}
+                   for a, w, v, i, ref, lim, on in zip(self.sun, s["pv_w"], s["pv_v"], s["pv_a"], s["pv_ref_v"],
+                                                       s["pv_ilim_a"], s["pv_on"])],
+            "out": [{"w": w, "v": v, "a": i, "i_lim": round(o.i_lim, 3), "on": on}
+                    for o, w, v, i, on in zip(st.out, s["out_w"], s["out_v"], s["out_a"], s["out_on"])],
             "inv": [{"v_set": round(i.v_set, 2)} for i in st.inverters],
-            "afe": {"fets": afe.fets(), "bal": (afe.regs[0x41] << 8) | afe.regs[0x42],
-                    "bstatus": [afe.regs[0x43], afe.regs[0x44], afe.regs[0x45]],
+            "afe": {"fets": s["fets"], "bal": s["afe"]["balance"], "bstatus": s["afe"]["bstatus"],
                     "reads": sum(afe.reads.values()) if isinstance(afe.reads, dict) else 0},
-            "ext": [{"soc": round(q.soc * 100, 2), "v": round(q.voltage, 2), "a": round(q.current_a, 2)}
-                    for q in st.ext_packs],
+            "ext": [{"soc": x["soc"], "v": x["pack_v"], "a": x["i_a"]} for x in s.get("ext", [])],
             "bus": {k: v for k, v in (d.bus.status or {}).items() if k not in ("raw", "cmd", "len", "type")},
             "mcu": {"regs": self._registers(),
                     "adc": {f"{a} ch{c}": v for (a, c), v in sorted(st.adc.items())}},

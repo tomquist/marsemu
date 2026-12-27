@@ -131,6 +131,9 @@ class Nvic(Peripheral):
             self.st_event = self.m.clock.after(self._st_period(), self._st_fire, "systick")
 
     def _st_fire(self) -> None:
+        ev = self.st_event
+        if ev is None or ev.when > self.m.clock.cycles or not self.st_ctrl & 1 or not self.st_load:
+            return      # scheduled before a reset or a restart: not the running counter's event
         self.st_countflag = True
         if self.st_ctrl & 2:
             self.set_pending(SYSTICK)
@@ -232,6 +235,8 @@ class Nvic(Peripheral):
         elif 0xE000E200 <= a < 0xE000E280:
             self._setbits(self.pending, (a - 0xE000E200) // 4, v, True)
             self.m.wake()
+            if self.m.running and self.pend_set:
+                self.m.preempt_check(None)
         elif 0xE000E280 <= a < 0xE000E300:
             self._setbits(self.pending, (a - 0xE000E280) // 4, v, False)
         elif 0xE000E400 <= a < 0xE000E500:
@@ -302,6 +307,24 @@ class Nvic(Peripheral):
             self._itm(value & 0xFF)
             return
         super().write(off, size, value)
+
+    def peek(self, off: int) -> int:
+        if self.base + off == 0xE000E010:           # reading SYST_CSR clears COUNTFLAG
+            return self.st_ctrl | (0x10000 if self.st_countflag else 0)
+        return self.read32(off)
+
+    def snapshot(self) -> dict:
+        """The core registers firmware uses, and the exceptions by name."""
+        regs = {"SYST_CSR": self.st_ctrl | (0x10000 if self.st_countflag else 0), "SYST_RVR": self.st_load,
+                "SYST_CVR": self._st_val(), "ICSR": self._icsr(), "VTOR": self.vtor,
+                "AIRCR": 0xFA050000 | (self.prigroup << 8), "SCR": self.scr, "CCR": self.ccr,
+                "SHCSR": self.peek(0xE000ED24 - self.base),
+                "CFSR": self.cfsr, "HFSR": self.hfsr, "CPACR": self.cpacr, "DEMCR": self.demcr}
+        return {"base": self.base, "regs": regs, "raw": [],
+                "enabled": [self.name_of(e) for e in range(NUM_EXC) if self.enabled[e]],
+                "pending": [self.name_of(e) for e in sorted(self.pending.s)],
+                "active": [self.name_of(e) for e in self.active],
+                "counts": {self.name_of(e): n for e, n in enumerate(self.irq_count) if n}}
 
     def _itm(self, ch: int) -> None:
         if ch == 10:

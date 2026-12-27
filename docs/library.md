@@ -87,9 +87,62 @@ emu.run(seconds=2)
 print(emu.fc41d.dump_transcript(20))
 ```
 
+`emu.machine.add_mem_hook(addr, fn, size=4, on="w")` calls `fn` for every access
+to a variable or register (`on`: `"w"`, `"r"` or `"rw"`) with its `pc`, `addr`,
+`size`, `old` and `new` value and time `t`, and returns a handle whose `remove()`
+takes it away again:
+
+```python
+hook = emu.machine.add_mem_hook(0x20001234, lambda a: print(f"{a.t:.3f} {a.pc:08x}: {a.old} -> {a.new}"))
+```
+
+It sees what instructions do, not DMA: buffers the UARTs and the ADC fill (most of
+the B2500's inputs) change without a call, as do exception frames and writes
+from Python. DMA accesses to peripherals do not show in `--trace-mmio` either.
+
 Useful objects: `emu.machine` (CPU, memory, `clock`, `nvic`, `bus` with every
 peripheral by name), `emu.fc41d` (module state, `transcript`, `certs`, `mqtt`
 sessions), `emu.consoles` (text printed on each UART).
+
+A UART keeps received bytes the firmware is too slow for.
+`emu.machine.bus.get("USART2").rx_overruns` counts them, and `strict_rx = True` on
+the same object loses them with an overrun error, as the chip does.
+
+## Registers by name
+
+`emu.machine.bus.snapshot(["TIM8", "DAC"])` returns
+`{"TIM8": {"base": …, "regs": {"CTRL1": …}, "raw": […]}, …}`, JSON-ready, and changes
+nothing: unlike reading through the bus it clears no flags. Without names it
+covers every peripheral, handy to compare two moments or two versions:
+
+```python
+before = emu.machine.bus.snapshot()
+emu.run(5)
+after = emu.machine.bus.snapshot()
+print({(p, r): v for p, s in after.items() for r, v in s["regs"].items() if v != before[p]["regs"].get(r, 0)})
+```
+
+Counters, pin levels and clocks are computed for the moment. Registers listed
+under `raw` show what is stored where the CPU could read something else. State
+a model keeps outside its registers (UART queues, DMA progress, the watchdog's
+time left) is not included, except for `PPB`, the core's own block, which also names
+the enabled, pending and active exceptions. Take snapshots between `run()`
+calls or in a hook, not from another thread. Cortex-M machines only, not the
+C2000 devices.
+
+## Crashes and resets
+
+`emu.machine.events` keeps the last 200 resets, faults, lock-ups, halts and first
+accesses to unmapped memory, oldest first; `emu.machine.event_hooks` are called
+with each new one (Cortex-M machines only). An immediate repeat only raises the
+`count` of the entry.
+
+A whole device's `run()` ends early when one of its MCUs stops for good;
+`status()["halted"]` (or `device.sim.halted`) then says which and why, and
+running on raises `marsemu.plant.cosim.DeviceHalted`, unless a reset
+(`emu.machine.request_reset("pin")`) or a new event gets the MCU going again. Set
+`device.sim.raise_on_halt = True` to have the first `run()` raise as well.
+A deliberate `machine.stop("why")` also ends the run; the next one resumes there.
 
 ## Extending: board models
 
@@ -107,6 +160,10 @@ emu.machine.bus.get("I2C1").devices[0x50] = RegI2cDevice(0x50, size=8192)   # EE
 emu.machine.bus.get("ADC1").values[3] = 2900                                   # a voltage
 emu.machine.bus.get("GPIOB").set_input(14, 0)                                  # a button
 ```
+
+In a whole B2500 the plant sets the ADC channels and the front end's
+measurements itself, so values written like this are lost there: use
+`b.plant.override("pv_v0", 2900)` ([names](interfaces.md#faults-b2500)).
 
 `Emulator(..., fc41d_firmware="….rbl")` (or `control_kwargs={"fc41d_firmware": …}`
 of a whole device) runs the Wi-Fi module's own firmware. `emu.fc41d` then is a

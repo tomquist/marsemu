@@ -53,12 +53,15 @@ class Base(Peripheral):
             if pr is None:
                 from ..core.bus import PollResolver
                 pr = self._poll = PollResolver()
+            self.m.bus.note(self, off, "read", self.regs.get(off, 0))
             return pr.read(self, off, self.regs.get(off, 0))
         return self.regs.get(off, 0)
 
     def write32(self, off, value):
-        if type(self) is Base and "_poll" in self.__dict__:
-            self._poll.note_write()
+        if type(self) is Base:
+            self.m.bus.note(self, off, "write", value)
+            if "_poll" in self.__dict__:
+                self._poll.note_write()
         self.regs[off] = value
 
     def update_irq(self) -> None:
@@ -102,8 +105,9 @@ class Rcc(Base):
             v &= 0x1F00
         elif off == 0x20:  # BDCTRL: LSE ready
             v = (v & ~2) | (2 if v & 1 else 0)
-            if v & (1 << 16):
+            if v & (1 << 16):  # BDSFTRST
                 v = 0
+                self.reset_backup_domain()
         elif off == 0x24:  # CTRLSTS: LSI ready, RMRSTF clears reset flags
             keep = self.regs.get(0x24, 0) & 0xFFF80000
             if v & (1 << 24):
@@ -111,17 +115,76 @@ class Rcc(Base):
             v = (v & 0x1) | (2 if v & 1 else 0) | keep
         self.regs[off] = v
 
+    #: control/status register with the reset-cause flags.  Their positions, that they
+    #: stay until the firmware removes them, and that a reset from inside the chip also
+    #: pulls the reset pin (PINRSTF), are from memory of the STM32 manuals.
+    CSR = 0x24
+    #: backup domain control register: LSE and RTC clock, kept over a system reset
+    BDCR = 0x20
+    RESET_FLAGS = {"SYSRESETREQ": 1 << 28, "IWDG": 1 << 29, "WWDG": 1 << 30}
+
     def note_reset(self, why: str) -> None:
-        flag = {"IWDG": 29, "WWDG": 30, "SYSRESETREQ": 28}.get(why)
-        if flag:
-            self.regs[0x24] = self.regs.get(0x24, 0) | (1 << flag)
+        self.regs[self.CSR] = self.regs.get(self.CSR, 0) | self.RESET_FLAGS.get(why, 0)
+
+    def system_reset(self, why):
+        before = self.regs.get(self.CSR, 0) & 0xFE000000
+        bdcr = self.regs.get(self.BDCR, 0)
+        self.reset()
+        self.regs[self.BDCR] = bdcr
+        self.regs[self.CSR] = (self.regs[self.CSR] & 0x01FFFFFF) | before | 1 << 26
+        self.note_reset(why)
+
+    def reset_backup_domain(self) -> None:
+        for name in ("RTC", "BKP", "TAMP"):
+            p = self.m.bus.peripherals.get(name)
+            if p is not None:
+                p.backup_reset()
 
     def sysclk(self) -> int:
         return self.m.clock.hz
 
 
 # --------------------------------------------------------------------------- FLASH controller
-class FlashCtl(Base):
+class FlashChecks(Base):
+    """Warns, once each, about flash operations that the chip refuses (from
+    memory of the STM32 manuals) but the models carry out: a store or an erase
+    while locked, a store without the program bit, a store that sets bits
+    without an erase."""
+
+    #: control register and its program bit(s)
+    CR, PG = 0x10, 1
+
+    def __init__(self, machine, name, base, **kw):
+        #: cleared only by the key sequence, whatever is written to the control register
+        self.locked = True
+        self._warned: set = set()
+        super().__init__(machine, name, base, **kw)
+        machine.watch_flash_writes(self._check_store)
+
+    def reset(self):
+        super().reset()
+        self.locked = True
+
+    def _refused(self, what: str, off: int) -> None:
+        if what not in self._warned:
+            self._warned.add(what)
+            log.warning("flash 0x%08x %s at pc=0x%08x: the chip would refuse this (logged once)",
+                        self.m.flash_base + off, what, self.m.pc)
+
+    def _check_store(self, off: int, size: int, value: int) -> None:
+        if self.locked:
+            self._refused("written while locked", off)
+        elif not self.regs.get(self.CR, 0) & self.PG:
+            self._refused("written without the program bit", off)
+        if value & ~int.from_bytes(self.m.flash[off:off + size], "little"):
+            self._refused("written without an erase", off)
+
+    def _check_erase(self, off: int) -> None:
+        if self.locked:
+            self._refused("erased while locked", off)
+
+
+class FlashCtl(FlashChecks):
     PAGE = 0x800
 
     def reset(self):
@@ -139,6 +202,7 @@ class FlashCtl(Base):
                 self.key_stage = 1
             elif v == 0xCDEF89AB and self.key_stage == 1:
                 self.regs[0x10] = self.regs.get(0x10, 0) & ~0x80
+                self.locked = False
                 self.key_stage = 0
             return
         if off == 0x0C:  # STS: write-1-to-clear
@@ -157,6 +221,7 @@ class FlashCtl(Base):
                 v &= ~0x40
                 self.regs[0x0C] = (self.regs.get(0x0C, 0) | 0x20) & ~1  # EOP
             self.regs[0x10] = v
+            self.locked = self.locked or bool(v & 0x80)
             return
         self.regs[off] = v
 
@@ -166,6 +231,7 @@ class FlashCtl(Base):
             log.warning("flash erase outside flash: 0x%08x", addr)
             return
         size = min(size, self.m.flash_size - off)
+        self._check_erase(off)
         ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, size)
         try:
             self.m.uc.ctl_remove_cache(addr, addr + size)
@@ -178,6 +244,8 @@ class FlashCtl(Base):
 
 # --------------------------------------------------------------------------- GPIO
 class Gpio(Base):
+    pure_reads = (0x08,)
+
     def __init__(self, machine, name, base, port: str):
         self.port = port
         self.inputs: Dict[int, int] = {}  # pin -> forced input level
@@ -293,6 +361,7 @@ class Exti(Base):
                 self.m.nvic.set_pending(16 + irq)
 
     SELECTOR = "AFIO"  # STM32: SYSCFG (EXTICR at the same offsets)
+    EXTICR = range(0x08, 0x18, 4)
 
     def gpio_edge(self, port: str, pin: int, level: int) -> None:
         afio = self.m.bus.peripherals.get(self.SELECTOR)
@@ -333,10 +402,17 @@ class Usart(Base):
         self.rx: deque = deque()
         self.rx_event = None
         self.idle_event = None
+        self.tx_events: List = []           # "transfer complete" of running DMA transfers
         self.tx_listeners: List[Callable[[bytes], None]] = []
         self.dma_rx = None
         self.tx_total = 0
         self.rx_total = 0
+        #: lose a byte that arrives while the previous one is unread and set ORE, as
+        #: the hardware does; off, such bytes wait on the line
+        self.strict_rx = False
+        #: bytes that found the previous one unread (held, or lost with strict_rx)
+        self.rx_overruns = 0
+        self._held = False
         #: fallback peripheral-clock divider when the RCC is not the N32 model (see pclk)
         self.pclk_div = 1 if name in self.APB2_UARTS else 2
         super().__init__(machine, name, base)
@@ -345,6 +421,11 @@ class Usart(Base):
     def reset(self):
         super().reset()
         self.regs[self.O_STS] = self.STS_RESET
+        for ev in (self.rx_event, self.idle_event, *self.tx_events):
+            if ev:
+                ev.cancel()
+        self.rx_event = self.idle_event = None
+        self.tx_events = []
         self.rx.clear()
         self.dma_rx = None
 
@@ -422,12 +503,18 @@ class Usart(Base):
     # -- receive side ----------------------------------------------------
     def inject(self, data: bytes) -> None:
         """Queue bytes to be received by the MCU at line speed."""
+        if not self.rx:
+            self._held = False
         self.rx.extend(data)
         self._schedule_rx()
 
     def rx_enabled(self) -> bool:
         c1 = self.regs.get(self.O_CR1, 0)
         return bool(c1 & self.CR1_UE) and bool(c1 & self.CR1_RE)
+
+    def rx_fifo(self) -> bool:
+        """Whether a receive FIFO takes bytes beyond the first (only on newer STM32 USARTs)."""
+        return False
 
     def _schedule_rx(self) -> None:
         if self.rx and self.rx_event is None and self.rx_enabled():
@@ -443,14 +530,22 @@ class Usart(Base):
             dma.push(b)
             self.rx_total += 1
         else:
-            if self.regs.get(self.O_STS, 0) & self.RXNE:
+            unread = self.regs.get(self.O_STS, 0) & self.RXNE and not self.rx_fifo()
+            if unread and not self._held:
+                self.rx_overruns += 1
+            if self.regs.get(self.O_STS, 0) & self.RXNE and not (unread and self.strict_rx):
                 # previous byte not consumed: hold the line (flow control)
+                self._held = True
                 self.rx_event = self.m.clock.after(self.byte_cycles(), self._rx_byte, self.name + "-rx")
                 return
+            self._held = False
             b = self.rx.popleft()
-            self.rx_total += 1
-            self.regs[self.O_RDR] = b
-            self._set(self.RXNE)
+            if unread:
+                self._set(self.ORE)
+            else:
+                self.rx_total += 1
+                self.regs[self.O_RDR] = b
+                self._set(self.RXNE)
         if self.rx:
             self.rx_event = self.m.clock.after(self.byte_cycles(), self._rx_byte, self.name + "-rx")
         else:
@@ -469,11 +564,16 @@ class Usart(Base):
         self._clr(self.TC)
         self._tx(data)
 
+        gen = ch.gen
+
         def done():
-            self._set(self.TXE | self.TC)
+            # a circular channel goes on without a gap: no TC between its passes
+            self._set(self.TXE if ch.gen == gen and ch.cfg() & 0x21 == 0x21 else self.TXE | self.TC)
             self.update_irq()
         delay = self.byte_cycles() * len(data)
-        self.m.clock.after(delay, done, self.name + "-txc")
+        now = self.m.clock.cycles
+        self.tx_events = [ev for ev in self.tx_events if ev.when >= now]
+        self.tx_events.append(self.m.clock.after(delay, done, self.name + "-txc"))
         return delay
 
     def dma_to_memory(self, ch) -> None:
@@ -495,6 +595,11 @@ class DmaChannel:
         #: raise the half-transfer flag (a board model may switch it off when the
         #: firmware does nothing on it, to save an interrupt per transfer)
         self.half_transfer = True
+        #: counts the starts and stops: an event of an earlier transfer finds it changed
+        self.gen = 0
+        self._sink = None
+        self._waiting = False
+        self._first = 0             # item a waiting transfer goes on from
 
     def cfg(self) -> int:
         return self.dma.regs.get(self.off, 0)
@@ -595,6 +700,8 @@ class DmaChannel:
                     self.pos = 0
 
     def start(self) -> None:
+        self.gen += 1
+        self._waiting = False
         self.pos = 0
         self.total = self.ndtx
         cfg = self.cfg()
@@ -611,31 +718,71 @@ class DmaChannel:
         if owner is None:
             return
         if cfg & 0x10:  # memory -> peripheral
-            sink = getattr(owner, "dma_from_memory", None)
-            if sink is None:
-                return
-            n = self.ndtx
-            size = self.msize()
-            step = size if cfg & 0x80 else 0
-            if step == 1:
-                data = self.dma.m.read(self.maddr, n)
-            else:
-                data = bytes(self.dma.m.read(self.maddr + i * step, 1)[0] for i in range(n))
-            delay = sink(self, data)
-            self.dma.regs[self.off + 4] = 0
-
-            def done():
-                self.flag(0x2 | 0x4)
-                if self.cfg() & 0x20:
-                    self.dma.regs[self.off + 4] = self.total
-            if delay:
-                self.dma.m.clock.after(delay, done, f"{self.dma.name}-ch{self.idx}")
-            else:
-                done()
+            self._sink = getattr(owner, "dma_from_memory", None)
+            if self._sink is not None and self.total:
+                self._send()
         else:  # peripheral -> memory
             src = getattr(owner, "dma_to_memory", None)
             if src is not None:
                 src(self)
+
+    def stop(self) -> None:
+        """The channel was disabled: nothing of its transfer happens any more."""
+        self.gen += 1
+        self._waiting = False
+
+    def request(self) -> None:
+        """The peripheral turned its transmit requests on: go on with a transfer that waits for them."""
+        if self._waiting:
+            self._send(self._first)
+
+    #: bus time per item of a circular transfer to a peripheral model that reports none (assumed)
+    PACE_US = 10
+
+    def _send(self, first: int = 0) -> None:
+        """Hand the items from ``first`` on to the peripheral: all of them, or
+        half the buffer at a time in circular mode, so that firmware can refill
+        the other half.  The peripheral answers with the cycles they take, or
+        None while it makes no requests (it calls :meth:`request` later)."""
+        cfg, n, size, clock = self.cfg(), self.total, self.msize(), self.dma.m.clock
+        circular = cfg & 0x20
+        end = n - n // 2 if circular and first == 0 else n
+        step = size if cfg & 0x80 else 0
+        if step == 1:
+            data = self.dma.m.read(self.maddr + first, end - first)
+        else:
+            data = bytes(self.dma.m.read(self.maddr + i * step, 1)[0] for i in range(first, end))
+        delay = self._sink(self, data)
+        self._waiting, self._first = delay is None, first
+        if delay is None:
+            return
+        gen = self.gen
+        self.dma.regs[self.off + 4] = n - first if circular else 0
+
+        def half():
+            if gen == self.gen:
+                self.flag(0x4)
+
+        def done():
+            if gen != self.gen:
+                return
+            if circular and first == 0 and self.half_transfer:
+                self.flag(0x4)
+            if end == n:
+                self.flag(0x2)
+            if circular:
+                self._send(end % n)
+        if circular:
+            delay = delay or clock.us_to_cycles(self.PACE_US * (end - first))
+        elif self.half_transfer:
+            if delay > 1:
+                clock.after(delay // 2, half, f"{self.dma.name}-ch{self.idx}-half")
+            else:
+                half()
+        if delay:
+            clock.after(delay, done, f"{self.dma.name}-ch{self.idx}")
+        else:
+            done()
 
 
 class Dma(Base):
@@ -643,6 +790,11 @@ class Dma(Base):
         self.ch = [None] + [DmaChannel(self, i) for i in range(1, 9)]
         super().__init__(machine, name, base)
         self.register_levels()
+
+    def reset(self):
+        super().reset()
+        for ch in self.ch[1:]:
+            ch.stop()
 
     def ch_level(self, i: int) -> bool:
         f = (self.regs.get(0x00, 0) >> (4 * (i - 1))) & 0xF
@@ -680,7 +832,10 @@ class Dma(Base):
 
     def write32(self, off, v):
         if off == 0x04:  # INTCLR
-            self.regs[0x00] = self.regs.get(0x00, 0) & ~v
+            # a channel's global bit clears its other flags too, and the global flag
+            # follows them (from memory of the STM32 manuals, same INTCLR layout)
+            f = self.regs.get(0x00, 0) & ~(v | (v & 0x11111111) * 0xF) & 0xEEEEEEEE
+            self.regs[0x00] = f | (f >> 1 | f >> 2 | f >> 3) & 0x11111111
             return
         if off == 0x00:
             return
@@ -690,15 +845,38 @@ class Dma(Base):
             ch = self.ch[(off - 0x08) // 0x14 + 1]
             if v & 1 and not old & 1:
                 ch.start()
+            elif old & 1 and not v & 1:
+                ch.stop()
             self.update_irq()
 
 
 # --------------------------------------------------------------------------- Timers
 class Timer(Base):
+    """General-purpose timer, computed rather than stepped.
+
+    A running timer keeps the cycle its counter was 0 at (``t0``).  Flags are
+    raised when somebody looks; a clock event is only scheduled for an update
+    or compare match that an interrupt or DMA request listens to.  It counts up
+    in every mode: the direction, centre-aligned counting and the slave modes
+    are ignored.
+
+    From memory of the STM32 manuals: a channel in output mode raises its flag
+    when the counter reaches the compare value, whether the channel is enabled
+    or not.  The prescaler, and reload and compare values with their preload bit
+    set, take effect at the next update; while the timer is stopped they do at
+    once, which spares init code its UG."""
+
+    #: compare channels, where not 4
+    CHANNELS = {"TIM6": 0, "TIM7": 0, "TIM14": 1, "TIM15": 2, "TIM16": 1, "TIM17": 1}
+
+    CEN, UDIS, URS, OPM, ARPE = 1, 2, 4, 8, 0x80
+
     def __init__(self, machine, name, base):
         self.ev = None
         self.t0 = 0
         self.overflows = 0
+        #: values still in effect until the next update, where they differ from the register
+        self.held: Dict[int, int] = {}
         super().__init__(machine, name, base)
         self.register_levels()
 
@@ -708,6 +886,7 @@ class Timer(Base):
         if getattr(self, "ev", None):
             self.ev.cancel()
         self.ev = None
+        self.held = {}
 
     def _irqname(self, kind: str) -> str:
         if self.name in ("TIM1", "TIM8"):
@@ -749,97 +928,277 @@ class Timer(Base):
         apb_div = 1 if ppre < 4 else 2 << (ppre - 4)
         return 1 if apb_div == 1 else apb_div // 2
 
-    def period(self) -> int:
-        psc = self.regs.get(0x28, 0) & 0xFFFF
-        arr = self.regs.get(0x2C, 0xFFFF) & self.COUNT_MASK
-        return (psc + 1) * (arr + 1) * self.core_cycles_per_tick()
+    def _active(self, off: int, default: int = 0) -> int:
+        """The value of a register that is in effect."""
+        return self.held.get(off, self.regs.get(off, default))
 
-    def _restart(self) -> None:
+    def _tick(self) -> int:
+        """Core clocks per count."""
+        return ((self._active(0x28) & 0xFFFF) + 1) * self.core_cycles_per_tick()
+
+    def _top(self) -> int:
+        """The count the counter wraps after."""
+        return self._active(0x2C, 0xFFFF) & self.COUNT_MASK
+
+    def period(self) -> int:
+        return self._tick() * (self._top() + 1)
+
+    def _set_count(self, count: int) -> None:
+        """Continue from ``count`` (in a running timer)."""
+        self.t0 = self.m.clock.cycles - count * self._tick()
+        self._check_top(count)
+
+    def _check_top(self, count: int) -> None:
+        if count > self._top():             # past the reload value: on to the end of the counter
+            self.held[0x2C] = self.COUNT_MASK
+
+    def _advance(self) -> None:
+        """Bring the count and the flags up to now."""
+        if not self.regs.get(0x00, 0) & self.CEN:
+            return
+        elapsed = self.m.clock.cycles - self.t0
+        period = self.period()
+        if elapsed >= period:
+            self.overflows += 1
+            ctrl = self.regs[0x00]
+            flags = self._matches(self.regs.get(0x24, 0) + 1, self._top()) | (0 if ctrl & self.UDIS else 1)
+            self.held.clear()
+            if ctrl & self.OPM:
+                self.regs[0x00] = ctrl & ~self.CEN
+                self.regs[0x24] = 0
+                self.regs[0x10] = self.regs.get(0x10, 0) | flags | self._matches(0, 0)
+                return
+            self.t0 += period
+            elapsed -= period
+            period = self.period()
+            more = elapsed // period
+            self.overflows += more
+            self.t0 += more * period
+            count = elapsed % period // self._tick()
+            flags |= self._matches(0, self._top() if more else count)
+        else:
+            count = elapsed // self._tick()
+            flags = self._matches(self.regs.get(0x24, 0) + 1, count)
+        self.regs[0x24] = count
+        if flags:
+            self.regs[0x10] = self.regs.get(0x10, 0) | flags
+
+    def _catch_up(self) -> None:
+        """Before an access: an event that is due but has not run yet comes first."""
+        if self.ev and self.ev.when <= self.m.clock.cycles:
+            self.ev.cancel()
+            self._event()
+        else:
+            self._advance()
+
+    def _event(self) -> None:
+        self.ev = None
+        if self.m.clock.cycles - self.t0 >= self.period():
+            self._update()
+        else:
+            self._advance()
+            self._schedule()
+            self.update_irq()
+
+    def _schedule(self) -> None:
+        """(Re)schedule the clock event for whatever is listened to next; the count stays."""
+        when = None
+        # only schedule real events when someone listens (IRQ or DMA);
+        # otherwise the update flag is derived lazily from elapsed time
+        if self.regs.get(0x00, 0) & self.CEN:
+            wrap = self._top() + 1
+            on = self.regs.get(0x0C, 0)
+            on = (on | on >> 8) & 0x1E
+            # a held value may bring a compare channel into range at the next update
+            counts = [wrap] if self._listened() or on and self.held else []
+            if on:
+                now = self.regs.get(0x24, 0)
+                for flag, ccr in self._compares():
+                    if on & flag and ccr < wrap:
+                        # past it: next period, whose length is only known when nothing is held
+                        counts.append(ccr if ccr > now else wrap if self.held else wrap + ccr)
+            if counts:
+                when = self.t0 + min(counts) * self._tick()
         if self.ev:
+            if self.ev.when == when and not self.ev.cancelled:
+                return
             self.ev.cancel()
             self.ev = None
-        if self.regs.get(0x00, 0) & 1:
-            self.t0 = self.m.clock.cycles
-            # only schedule real events when someone listens (IRQ or DMA);
-            # otherwise the update flag is derived lazily from elapsed time
-            if self._listened():
-                self.ev = self.m.clock.after(self.period(), self._update, self.name)
+        if when is not None:
+            self.ev = self.m.clock.at(when, self._event, self.name)
 
     def _listened(self) -> bool:
         """Whether an update needs a clock event: an interrupt or DMA request is enabled."""
-        return bool(self.regs.get(0x0C, 0) & 0x1F1F)
+        return bool(self.regs.get(0x0C, 0) & 0x101)
 
     def _update(self) -> None:
-        self.overflows += 1
-        self.regs[0x10] = self.regs.get(0x10, 0) | 1 | (0x1E & self._cc_mask())
-        self.t0 = self.m.clock.cycles
+        """The counter overflows (at once, if that is not due yet)."""
         self.ev = None
-        if self.regs.get(0x00, 0) & 0x8:  # one-pulse mode
-            self.regs[0x00] &= ~1
-        elif self._listened():
-            self.ev = self.m.clock.after(self.period(), self._update, self.name)
+        self.t0 = min(self.t0, self.m.clock.cycles - self.period())
+        self._advance()
+        self._schedule()
         self.update_irq()
 
-    def _cc_mask(self) -> int:
-        # capture/compare channels whose interrupts are enabled fire once per period,
-        # except inputs a board model drives (see capture())
-        return self.regs.get(0x0C, 0) & 0x1E & ~self.__dict__.get("external_cc", 0)
+    def _compares(self) -> List[Tuple[int, int]]:
+        """(flag, compare value) of the channels in output mode, without those a
+        board model drives (see capture())."""
+        external = self.__dict__.get("external_cc", 0)
+        out = []
+        for i in range(self.CHANNELS.get(self.name, 4)):
+            flag = 2 << i
+            if not external & flag and not self.regs.get(0x18 + (i >> 1) * 4, 0) >> (i & 1) * 8 & 3:
+                out.append((flag, self._active(0x34 + 4 * i) & self.COUNT_MASK))
+        return out
+
+    def _matches(self, first: int, last: int) -> int:
+        """Flags of the compare values the counter passed from ``first`` to ``last``."""
+        flags = 0
+        if first <= last:
+            for flag, ccr in self._compares():
+                if first <= ccr <= last:
+                    flags |= flag
+        return flags
+
+    def _preloaded(self, off: int) -> bool:
+        """Whether a write to ``off`` waits for the next update."""
+        if off == 0x2C:
+            return bool(self.regs.get(0x00, 0) & self.ARPE)
+        if 0x34 <= off <= 0x40:  # CCxPE
+            i = (off - 0x34) >> 2
+            return bool(self.regs.get(0x18 + (i >> 1) * 4, 0) >> (i & 1) * 8 & 8)
+        return off == 0x28
 
     def capture(self, ch: int) -> None:
         """An edge on input capture channel ``ch`` (1-4): latch the counter into
         CCRch and raise the capture flag.  Marks the channel as driven by a
-        model, so it no longer fires once per period on its own."""
+        model, so it has no compare matches of its own."""
         self.external_cc = self.__dict__.get("external_cc", 0) | (1 << ch)
         self.regs[0x34 + 4 * (ch - 1)] = self.read32(0x24)
         self.regs[0x10] = self.regs.get(0x10, 0) | (1 << ch)
         self.update_irq()
 
+    def snapshot(self) -> dict:
+        return self._as_of_now(super().snapshot)
+
+    def peek(self, off):
+        return self._as_of_now(lambda: self.regs.get(off, 0))
+
+    def _as_of_now(self, fn):
+        """``fn()`` with the registers brought up to now; the timer itself is left as it was."""
+        saved = dict(self.regs), dict(self.held), self.t0, self.overflows
+        try:
+            self._advance()
+            return fn()
+        finally:
+            regs, held, self.t0, self.overflows = saved
+            for d, old in ((self.regs, regs), (self.held, held)):
+                d.clear()
+                d.update(old)
+
     def read32(self, off):
-        if off == 0x24:
-            if self.regs.get(0x00, 0) & 1:
-                psc = ((self.regs.get(0x28, 0) & 0xFFFF) + 1) * self.core_cycles_per_tick()
-                arr = (self.regs.get(0x2C, 0xFFFF) & self.COUNT_MASK) + 1
-                return ((self.m.clock.cycles - self.t0) // psc) % arr
-            return self.regs.get(0x24, 0)
-        if off == 0x10 and self.ev is None and self.regs.get(0x00, 0) & 1:
-            if self.m.clock.cycles - self.t0 >= self.period():
-                self.regs[0x10] = self.regs.get(0x10, 0) | 1
-                self.t0 += ((self.m.clock.cycles - self.t0) // self.period()) * self.period()
+        if off in (0x00, 0x10, 0x24):
+            self._catch_up()
         return self.regs.get(off, 0)
 
+    def write(self, off, size, value):
+        self._catch_up()                    # a part of CNT is merged into the live count
+        super().write(off, size, value)
+
     def write32(self, off, v):
+        self._catch_up()
         if off == 0x10:  # STS rc_w0
             self.regs[0x10] = self.regs.get(0x10, 0) & v
             return
-        if off == 0x14:  # EVTGEN
-            if v & 1:
-                self.regs[0x10] = self.regs.get(0x10, 0) | 1
-                self.t0 = self.m.clock.cycles
-                self.update_irq()
-            return
         old = self.regs.get(off, 0)
-        self.regs[off] = v
-        if off == 0x00 and (old ^ v) & 1:
-            self._restart()
-        elif off == 0x0C:
-            if (old ^ v) & 0x1F1F:
-                self._restart() if self.regs.get(0x00, 0) & 1 else None
+        running = self.regs.get(0x00, 0) & self.CEN
+        if off == 0x14:  # EVTGEN
+            if v & 1:  # UG: a new period, from 0
+                ctrl = self.regs.get(0x00, 0)
+                self.held.clear()
+                self.regs[0x24] = 0
+                self._set_count(0)
+                if not ctrl & (self.UDIS | self.URS):
+                    self.regs[0x10] = self.regs.get(0x10, 0) | 1
+        elif off == 0x24:  # CNT
+            self.regs[0x24] = v & self.COUNT_MASK
+            if running:
+                self.held.pop(0x2C, None)
+                self._set_count(self.regs[0x24])
+        elif running and self._preloaded(off):
+            self.held.setdefault(off, old)
+            self.regs[off] = v
+        else:
+            self.regs[off] = v
+            if off == 0x00 and (old ^ v) & self.CEN:
+                self.held.clear()
+                if v & self.CEN:
+                    self._set_count(self.regs.get(0x24, 0))
+            elif off == 0x2C and running:
+                self.held.pop(0x2C, None)
+                self._check_top(self.regs.get(0x24, 0))
+        self._schedule()
+        if off in (0x0C, 0x14):
             self.update_irq()
+
+
+class AdcTimer(Timer):
+    """A timer that tells the ADCs it triggers when its count or period changes."""
+
+    def __init__(self, machine, name, base):
+        self.adcs: List["Adc"] = []
+        super().__init__(machine, name, base)
+
+    def write32(self, off, v):
+        super().write32(off, v)
+        # CTRL1, CTRL2, EVTGEN, CCMODx, CNT, PSC, AR, CCDATx
+        if self.adcs and off not in (0x08, 0x0C, 0x10, 0x20):
+            for adc in list(self.adcs):
+                adc._arm()
 
 
 # --------------------------------------------------------------------------- ADC
 class Adc(Base):
+    """ADC with software and timer triggers, the analog watchdog and its
+    interrupts (shared by ADC1/2 and ADC3/4).  A sequence converts at once."""
+
+    #: external triggers by EXTRSEL (regular) and EXTJSEL (injected) as (timer, channel),
+    #: channel 0 for TRGO; from the vendor's n32g45x_adc.h.  6 is an EXTI line or, remapped,
+    #: a timer event (not modelled), 7 none
+    TRIGGERS = {
+        ("ADC1", "ADC2"): ((("TIM1", 1), ("TIM1", 2), ("TIM1", 3), ("TIM2", 2), ("TIM3", 0), ("TIM4", 4)),
+                           (("TIM1", 0), ("TIM1", 4), ("TIM2", 0), ("TIM2", 1), ("TIM3", 4), ("TIM4", 0))),
+        ("ADC3", "ADC4"): ((("TIM3", 1), ("TIM2", 3), ("TIM1", 3), ("TIM8", 1), ("TIM8", 0), ("TIM5", 1)),
+                           (("TIM1", 0), ("TIM1", 4), ("TIM4", 3), ("TIM8", 2), ("TIM8", 4), ("TIM5", 0))),
+    }
+
+    pure_reads = (0x58,)
+
     def __init__(self, machine, name, base):
         self.values: Dict[int, int] = {}
         self.dma = None
         self.default = 2048
         self.provider: Optional[Callable[[str, int], Optional[int]]] = None
         self.conv_event = None
-        super().__init__(machine, name, base, irqs={})
+        self._triggers = next(t for names, t in self.TRIGGERS.items() if name in names)
+        #: pending events of the regular and the injected group's timer trigger
+        self._trig_ev = [None, None]
+        super().__init__(machine, name, base)
+        self.register_levels()
 
     def reset(self):
         super().reset()
+        self.regs[0x24] = 0xFFF  # WDGHIGH
         self.regs[0x58] = 0x60  # CTRL3: RDY | PDRDY
+        for i, ev in enumerate(self._trig_ev):
+            if ev is not None:
+                ev.cancel()
+                self._trig_ev[i] = None
+
+    def level(self):
+        sts, c1, c3 = (self.regs.get(o, 0) for o in (0x00, 0x04, 0x58))
+        on = bool((sts & 2 and c1 & 0x20) or (sts & 1 and c1 & 0x40) or (sts & 4 and c1 & 0x80) or
+                  (sts & 0x20 and c3 & 0x100) or (sts & 0x40 and c3 & 0x200))
+        return {n: on for n in self.irqs}
 
     def sample(self, ch: int) -> int:
         if self.provider:
@@ -874,30 +1233,121 @@ class Adc(Base):
             return
         if off == 0x08:
             v &= ~(1 << 2) & ~(1 << 3)  # calibration completes instantly
-            if v & ((1 << 22) | (1 << 21)) and v & 1:
-                self.regs[0x08] = v & ~((1 << 22) | (1 << 21))
-                self._convert(injected=bool(v & (1 << 21)))
+            old = self.regs.get(0x08, 0)
+            start = v & ((1 << 22) | (1 << 21)) if v & 1 else 0
+            self.regs[0x08] = v & ~start
+            if (old | v) & 0x108000:
+                self._arm()
+            if start:
+                self._convert(injected=bool(start & (1 << 21)))
                 return
         self.regs[off] = v
         if off == 0x08 and v & 1 and v & 2 and v & (1 << 8):  # continuous + DMA
             self._convert()
+        elif off in (0x04, 0x58):
+            self.update_irq()
+
+    # -- external triggers
+    def _source(self, injected: int):
+        """What triggers this group: (timer, channel), None if software only,
+        or () for a trigger that is not modelled."""
+        c2 = self.regs.get(0x08, 0)
+        sel, on = ((c2 >> 12) & 7, c2 & (1 << 15)) if injected else ((c2 >> 17) & 7, c2 & (1 << 20))
+        if not on or sel == 7:
+            return None
+        return self._triggers[injected][sel] if sel < 6 else ()
+
+    def _arm(self) -> None:
+        """Schedule each group's next timer trigger, after a change here or in the timer."""
+        used = set()
+        for injected in (0, 1):
+            src = self._source(injected) if self.regs.get(0x08, 0) & 1 else None
+            if src:
+                used.add(src[0])
+            elif src == () and not self.__dict__.get("_warned"):
+                self._warned = True
+                log.warning("%s: EXTI/remapped trigger is not modelled", self.name)
+            self._schedule_trigger(injected, src)
+        for n in {t for group in self._triggers for t, _ in group}:
+            tim = self.m.bus.peripherals.get(n)
+            if tim is not None and (n in used) != (self in tim.adcs):
+                (tim.adcs.append if n in used else tim.adcs.remove)(self)
+
+    def _schedule_trigger(self, injected: int, src) -> None:
+        if self._trig_ev[injected] is not None:
+            self._trig_ev[injected].cancel()
+            self._trig_ev[injected] = None
+        delay = self._next_trigger(*src) if src else None
+        if delay is not None:
+            self._trig_ev[injected] = self.m.clock.after(delay, lambda: self._triggered(injected), self.name + "-trg")
+
+    def _next_trigger(self, timer: str, ch: int) -> Optional[int]:
+        """Cycles to the timer's next update (its TRGO in mode "update") or, for
+        a compare channel, the next match (from memory), or None."""
+        tim = self.m.bus.peripherals[timer]
+        tim._catch_up()
+        c1, top = tim.regs.get(0x00, 0), tim._top()
+        if not c1 & 1 or not top:
+            return None
+        now = self.m.clock.cycles - tim.t0
+        left = tim.period() - now
+        if not ch:
+            return left if (tim.regs.get(0x04, 0) >> 4) & 7 == 2 else None
+        if tim.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3:  # input capture
+            return None
+        at = tim._active(0x30 + 4 * ch) & 0xFFFF
+        if at <= top and at * tim._tick() > now:
+            return at * tim._tick() - now
+        # in the next period, by then with the values that wait for the update
+        at = tim.regs.get(0x30 + 4 * ch, 0) & 0xFFFF
+        if at > tim.regs.get(0x2C, 0xFFFF) & tim.COUNT_MASK or c1 & 8 and at:  # one-pulse mode: no next period
+            # a later update may still bring it into range, but only after a write, which arms again
+            return None
+        return left + at * ((tim.regs.get(0x28, 0) & 0xFFFF) + 1) * tim.core_cycles_per_tick()
+
+    def _triggered(self, injected: int) -> None:
+        self._trig_ev[injected] = None
+        src = self._source(injected)
+        # a stopped timer cancels this event, except a one-pulse one that stops itself with this update
+        if not self.regs.get(0x08, 0) & 1 or not src:
+            return
+        if injected or self.conv_event is None:     # else: continuous and already running
+            self._convert(injected=bool(injected))
+        self._schedule_trigger(injected, src)
+
+    def _watch(self, ch: int, val: int, enable: int) -> None:
+        """Analog watchdog: compare a converted value if ``enable`` (CTRL1) is on for its group."""
+        c1 = self.regs.get(0x04, 0)
+        if c1 & enable and not (c1 & 0x200 and c1 & 0x1F != ch) and \
+                not self.regs.get(0x28, 0) & 0xFFF <= val <= self.regs.get(0x24, 0) & 0xFFF:
+            self.regs[0x00] = self.regs.get(0x00, 0) | 1
 
     def _convert(self, injected: bool = False) -> None:
+        c1 = self.regs.get(0x04, 0)
         if injected:
             jl = ((self.regs.get(0x38, 0) >> 20) & 3) + 1
             for i in range(jl):
                 ch = (self.regs.get(0x38, 0) >> (5 * (4 - jl + i))) & 0x1F
-                self.regs[0x3C + 4 * i] = self.sample(ch)
-            self.regs[0x00] = self.regs.get(0x00, 0) | 0x4 | 0x8
+                self.regs[0x3C + 4 * i] = val = self.sample(ch)
+                self._watch(ch, val, 1 << 22)
+            self.regs[0x00] = self.regs.get(0x00, 0) | 0x4 | 0x8 | 0x40
+            self.update_irq()
             return
         seq = self.sequence()
         dma_on = self.regs.get(0x08, 0) & (1 << 8)
+        taken = False
         for ch in seq:
             val = self.sample(ch)
             self.regs[0x4C] = val
+            if c1 & (1 << 23):
+                self._watch(ch, val, 1 << 23)
             if dma_on and self.dma is not None:
+                taken = self.dma.active() and self.dma.ndtx > 0
                 self.dma.push(val)
-        self.regs[0x00] = self.regs.get(0x00, 0) | 0x2 | 0x10
+        # the DMA's read of DAT clears ENDC, like the CPU's
+        self.regs[0x00] = self.regs.get(0x00, 0) & ~2 | (0x30 if taken else 0x32)
+        if c1 & 0xE0 or self.regs.get(0x58, 0) & 0x300:
+            self.update_irq()
         if self.regs.get(0x08, 0) & 2 and self.conv_event is None:  # continuous: refresh every ms
             def again():
                 self.conv_event = None
@@ -907,7 +1357,7 @@ class Adc(Base):
 
     def dma_to_memory(self, ch) -> None:
         self.dma = ch
-        if self.regs.get(0x08, 0) & 1:
+        if self.regs.get(0x08, 0) & 1 and self._source(0) is None:
             self._convert()
 
 
@@ -1074,6 +1524,16 @@ class I2c(Base):
                 self.regs = {0x00: 0}
                 self.cur = None
                 return
+            if not v & 1:
+                # switched off (EN = 0): gives up the bus and drops its flags.  That
+                # BUSY falls too is assumed: HMJ-2 116 recovers from a silent
+                # front end this way and then waits for it
+                if self.cur:
+                    self.cur.stop()
+                self.cur = None
+                self.reading = False
+                self.txn_bytes = 0
+                self.regs[0x14] = self.regs[0x18] = 0
             if v & (1 << 8):  # START
                 v &= ~(1 << 8)
                 self.regs[0x14] = (self.regs.get(0x14, 0) | 1) & ~0x0400
@@ -1157,14 +1617,33 @@ class SpiDevice:
 
 
 class Spi(Base):
+    """SPI master with 8-bit frames.  With DMA the device sees a whole pass at
+    its start; the received bytes reach memory (or DAT) when it ends."""
+
+    #: SPIs on APB2 (the rest are on APB1)
+    APB2_SPIS = ("SPI1",)
+
+    pure_reads = (0x08,)
+
     def __init__(self, machine, name, base):
         self.device: Optional[SpiDevice] = None
+        self.dma_rx = self.dma_tx = None
         super().__init__(machine, name, base)
         self.register_levels()
 
     def reset(self):
         super().reset()
         self.regs[0x08] = 0x02
+        self.dma_rx = self.dma_tx = None
+
+    def frame_cycles(self) -> int:
+        """Core cycles per 8-bit frame, from CTRL1.BR and the N32's APB prescaler."""
+        rcc = self.m.bus.peripherals.get("RCC")
+        div = 2 << ((self.regs.get(0x00, 0) >> 3) & 7)
+        if type(rcc) is Rcc:            # the STM32 builds' APBs run undivided
+            ppre = (rcc.regs.get(0x04, 0) >> (11 if self.name in self.APB2_SPIS else 8)) & 7
+            div *= 1 if ppre < 4 else 2 << (ppre - 4)
+        return 8 * div
 
     def level(self):
         sts = self.regs.get(0x08, 0)
@@ -1181,28 +1660,46 @@ class Spi(Base):
 
     def write32(self, off, v):
         if off == 0x0C:
-            out = self.device.xfer(v & 0xFF) if self.device else 0xFF
-            self.regs[0x0C] = out
-            self.regs[0x08] = self.regs.get(0x08, 0) | 3
-            self.update_irq()
+            self._received(bytes((self.device.xfer(v & 0xFF) if self.device else 0xFF,)))
             return
+        old = self.regs.get(off, 0)
         self.regs[off] = v
+        if off == 0x04 and v & ~old & 2 and self.dma_tx is not None:
+            self.dma_tx.request()
 
-    def dma_from_memory(self, ch, data: bytes) -> int:
-        last = 0xFF
-        for b in data:
-            last = self.device.xfer(b) if self.device else 0xFF
-        self.regs[0x0C] = last
-        self.regs[0x08] = self.regs.get(0x08, 0) | 3
-        return 0
+    def _received(self, data: bytes) -> None:
+        """Bytes came in: to the receive DMA channel if one is on, else to DAT."""
+        ch = self.dma_rx if self.regs.get(0x04, 0) & 1 else None
+        self.regs[0x0C] = data[-1]
+        if ch is not None and ch.active() and ch.paddr == self.base + 0x0C:
+            self.regs[0x08] = self.regs.get(0x08, 0) | 2
+            ch.push_many(data)
+        else:
+            self.regs[0x08] = self.regs.get(0x08, 0) | 3
+        self.update_irq()
+
+    def dma_from_memory(self, ch, data: bytes) -> Optional[int]:
+        self.dma_tx = ch
+        if not self.regs.get(0x04, 0) & 2:      # TDMAEN off: no requests yet
+            return None
+        out = bytes(self.device.xfer(b) for b in data) if self.device else b"\xff" * len(data)
+        gen = ch.gen
+
+        def end():
+            if ch.gen == gen:
+                self._received(out)
+        delay = self.frame_cycles() * len(data)
+        self.m.clock.after(delay, end, self.name + "-dma")
+        return delay
 
     def dma_to_memory(self, ch) -> None:
-        # RX DMA is paired with a TX DMA; values are produced by xfer()
-        pass
+        self.dma_rx = ch        # filled by what the transmit side clocks in
 
 
 # --------------------------------------------------------------------------- IWDG
 class Iwdg(Base):
+    pure_reads = (0x0C,)
+
     def __init__(self, machine, name, base):
         self.ev = None
         self.enabled = True  # can be disabled from the CLI
@@ -1243,7 +1740,6 @@ class Iwdg(Base):
         self.fired += 1
         if self.enabled:
             log.warning("IWDG expired (pc=0x%08x) -> reset", self.m.pc)
-            self.m.bus.get("RCC").note_reset("IWDG")
             self.m.request_reset("IWDG")
         else:
             log.info("IWDG expired (ignored)")
@@ -1275,18 +1771,47 @@ def _unbcd(b: int) -> int:
 
 
 class Rtc(Base):
-    """Calendar RTC.  Runs on virtual time starting at a configurable epoch."""
+    """Calendar RTC.  Runs on virtual time starting at a configurable epoch.
+
+    TSH and DATE are held in the registers only in init mode; leaving it sets
+    the calendar if one of them was written.  From memory of the STM32 manuals,
+    whose register map this RTC shares: init mode, the alarm mask bits, alarms on
+    EXTI line 17.  Not modelled: 12-hour format, sub-second alarms, calibration."""
+
+    #: (alarm register, flag) of alarms A and B; flag register; their bits in CTRL
+    ALARMS = ((0x1C, 0x100), (0x20, 0x200))
+    FLAGS, CTRL = 0x0C, 0x08
+
+    pure_reads = (0x00, 0x04, 0x0C, 0x28)
 
     def __init__(self, machine, name, base):
         self.epoch = _dt.datetime.now().replace(microsecond=0)
         self.offset = 0.0
         self.wkup_ev = None
+        self.alarm_evs = [None, None]
+        self.cal_written = False
         super().__init__(machine, name, base)
         self.register_levels()
 
     def reset(self):
         super().reset()
         self.regs.update({0x0C: 0x07 | 0x20 | 0x10, 0x10: 0x007F00FF, 0x14: 0xFFFF})
+        for ev in (self.wkup_ev, *self.alarm_evs):
+            if ev:
+                ev.cancel()
+        self.wkup_ev = None
+        self.alarm_evs = [None, None]
+        self.cal_written = False
+
+    def system_reset(self, why):
+        """The RTC is in the backup domain (from memory of the STM32 manuals):
+        only init mode ends."""
+        self._init_mode(False)
+        self.regs[0x0C] = self.regs.get(0x0C, 0) & ~0xC0
+
+    def backup_reset(self) -> None:
+        # the calendar runs on: the emulated device's RTC is set from the start
+        self.reset()
 
     def now(self) -> _dt.datetime:
         return self.epoch + _dt.timedelta(seconds=self.m.clock.seconds + self.offset)
@@ -1294,14 +1819,21 @@ class Rtc(Base):
     def level(self):
         sts = self.regs.get(0x0C, 0)
         ctrl = self.regs.get(0x08, 0)
-        return {"RTC": bool(sts & 0x400 and ctrl & 0x4000), "RTCAlarm": bool(sts & 0x300 and ctrl & 0x3000)}
+        wkup = bool(sts & 0x400 and ctrl & 0x4000)
+        alarm = bool(sts & 0x100 and ctrl & 0x1000 or sts & 0x200 and ctrl & 0x2000)
+        if "RTCAlarm" not in self.irqs:             # STM32F0: one interrupt for all
+            return {"RTC": wkup or alarm}
+        return {"RTC": wkup, "RTCAlarm": alarm}
 
-    def read32(self, off):
+    def _calendar(self, off: int) -> int:
         t = self.now()
         if off == 0x00:
             return _bcd(t.second) | (_bcd(t.minute) << 8) | (_bcd(t.hour) << 16)
-        if off == 0x04:
-            return _bcd(t.day) | (_bcd(t.month) << 8) | ((t.isoweekday()) << 13) | (_bcd(t.year % 100) << 16)
+        return _bcd(t.day) | (_bcd(t.month) << 8) | ((t.isoweekday()) << 13) | (_bcd(t.year % 100) << 16)
+
+    def read32(self, off):
+        if off in (0x00, 0x04):
+            return self.regs.get(off, 0) if self.regs.get(0x0C, 0) & 0x80 else self._calendar(off)
         if off == 0x0C:
             return self.regs.get(0x0C, 0) | 0x20 | 0x04 | 0x10
         if off == 0x28:
@@ -1310,6 +1842,7 @@ class Rtc(Base):
 
     def write32(self, off, v):
         if off == 0x0C:
+            self._init_mode(bool(v & 0x80))
             cur = self.regs.get(0x0C, 0)
             if v & 0x80:
                 cur |= 0xC0
@@ -1319,19 +1852,93 @@ class Rtc(Base):
             self.regs[0x0C] = cur
             return
         if off in (0x00, 0x04):
-            self.regs[off] = v
-            tsh, date = self.regs.get(0x00, 0), self.regs.get(0x04, 0)
-            try:
-                newt = _dt.datetime(2000 + _unbcd((date >> 16) & 0xFF), max(1, _unbcd((date >> 8) & 0x1F)),
-                                    max(1, _unbcd(date & 0x3F)), _unbcd((tsh >> 16) & 0x3F),
-                                    _unbcd((tsh >> 8) & 0x7F), _unbcd(tsh & 0x7F))
-                self.offset += (newt - self.now()).total_seconds()
-            except ValueError:
-                pass
+            self._write_calendar(off, v)
             return
+        turned_on = v & ~self.regs.get(off, 0)
         self.regs[off] = v
         if off in (0x08, 0x14):
             self._wkup()
+        if off in (0x08, 0x1C, 0x20):
+            self._arm_alarms()
+        if off == 0x08 and turned_on & 0x7000:      # an interrupt turned on, maybe for a flag that is up
+            self.update_irq()
+
+    def _init_mode(self, on: bool) -> None:
+        """INIT is about to change to ``on``: take the calendar into the registers, or set it."""
+        if on and not self.regs.get(0x0C, 0) & 0x80:
+            self.regs[0x00], self.regs[0x04] = self._calendar(0x00), self._calendar(0x04)
+            self.cal_written = False
+        elif not on and self.cal_written:
+            self._set_calendar(self.regs[0x00], self.regs[0x04])
+
+    def _write_calendar(self, off: int, v: int) -> None:
+        self.regs[off] = v
+        if self.regs.get(0x0C, 0) & 0x80:
+            self.cal_written = True
+        else:                                       # outside init mode: the other half runs on
+            self._set_calendar(v if off == 0x00 else self._calendar(0x00), v if off == 0x04 else self._calendar(0x04))
+
+    def _set_calendar(self, tsh: int, date: int) -> None:
+        self.cal_written = False
+        try:
+            newt = _dt.datetime(2000 + _unbcd((date >> 16) & 0xFF), max(1, _unbcd((date >> 8) & 0x1F)),
+                                max(1, _unbcd(date & 0x3F)), _unbcd((tsh >> 16) & 0x3F),
+                                _unbcd((tsh >> 8) & 0x7F), _unbcd(tsh & 0x7F))
+        except ValueError:
+            return
+        self.offset += (newt - self.now()).total_seconds()
+        self._arm_alarms()
+
+    # -- alarms ------------------------------------------------------------
+    def _next_match(self, reg: int, after: _dt.datetime) -> Optional[_dt.datetime]:
+        """The first full second after ``after`` that matches an alarm register."""
+        start = after.replace(microsecond=0) + _dt.timedelta(seconds=1)
+
+        def field(masked, value, n):
+            return range(n) if reg & masked else ((value,) if value < n else ())
+        seconds = field(1 << 7, _unbcd(reg & 0x7F), 60)
+        minutes = field(1 << 15, _unbcd(reg >> 8 & 0x7F), 60)
+        hours = field(1 << 23, _unbcd(reg >> 16 & 0x3F), 24)
+        for days in range(63):                      # the 31st comes at least this often
+            day = start.date() + _dt.timedelta(days=days)
+            if not reg & 1 << 31 and (day.isoweekday() != (reg >> 24 & 0xF) if reg & 1 << 30
+                                      else day.day != _unbcd(reg >> 24 & 0x3F)):
+                continue
+            first = (start.hour, start.minute, start.second) if not days else (0, 0, 0)
+            for h in hours:
+                if h < first[0]:
+                    continue
+                for mi in minutes:
+                    if (h, mi) < first[:2]:
+                        continue
+                    for sec in seconds:
+                        if (h, mi, sec) >= first:
+                            return _dt.datetime(day.year, day.month, day.day, h, mi, sec)
+        return None
+
+    def _arm_alarms(self) -> None:
+        for i in (0, 1):
+            self._arm_alarm(i, self.now())
+
+    def _arm_alarm(self, i: int, after: _dt.datetime) -> None:
+        ev, self.alarm_evs[i] = self.alarm_evs[i], None
+        if ev:
+            ev.cancel()
+        off, flag = self.ALARMS[i]
+        if not self.regs.get(self.CTRL, 0) & 0x100 << i:
+            return
+        due = self._next_match(self.regs.get(off, 0), after)
+        if due is None:
+            return
+
+        def fire():
+            self.regs[self.FLAGS] = self.regs.get(self.FLAGS, 0) | flag
+            self.m.bus.get("EXTI").trigger(17)
+            self.update_irq()
+            self._arm_alarm(i, due)
+        # now() counts whole microseconds: one more, so that the calendar shows the alarm's second
+        us = (due - self.now()) // _dt.timedelta(microseconds=1) + 1
+        self.alarm_evs[i] = self.m.clock.after_us(us, fire, "rtc-alarm")
 
     def _wkup(self) -> None:
         if self.wkup_ev:
@@ -1354,6 +1961,8 @@ class Rtc(Base):
 
 # --------------------------------------------------------------------------- CRC
 class Crc(Base):
+    pure_reads = (0x00, 0x10)
+
     def reset(self):
         super().reset()
         self.crc = 0xFFFFFFFF
@@ -1495,6 +2104,7 @@ class Qspi(Base):
     the window :func:`attach_qspi_flash` maps."""
 
     CTRL0, CTRL1, EN, TXFN, RXFN, STS, DAT = 0x00, 0x04, 0x08, 0x20, 0x24, 0x28, 0x60
+    raw_reads = (RXFN, STS, DAT)
     #: opcodes SpiNorFlash implements (0xFF: mode bit reset, nothing to do)
     OPCODES = frozenset((0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0B, 0x20, 0x32, 0x35, 0x52, 0x60, 0x6B,
                          0x90, 0x9F, 0xAB, 0xB9, 0xC7, 0xD8, 0xFF))
@@ -1585,6 +2195,9 @@ class Bkp(Base):
         if not hasattr(self, "regs") or not self.regs:
             super().reset()
 
+    def backup_reset(self) -> None:
+        super().reset()
+
 
 class Wwdg(Base):
     def reset(self):
@@ -1600,7 +2213,7 @@ CLASSES = {
 for _n in ("USART1", "USART2", "USART3", "UART4", "UART5", "UART6", "UART7"):
     CLASSES[_n] = Usart
 for _n in ("TIM1", "TIM2", "TIM3", "TIM4", "TIM5", "TIM6", "TIM7", "TIM8"):
-    CLASSES[_n] = Timer
+    CLASSES[_n] = AdcTimer
 for _n in ("ADC1", "ADC2", "ADC3", "ADC4"):
     CLASSES[_n] = Adc
 for _n in ("I2C1", "I2C2", "I2C3", "I2C4"):
@@ -1620,6 +2233,7 @@ def build(machine, uid: bytes = bytes.fromhex("4d5354454d55303132333435"), flash
             cls = CLASSES.get(name, Base)
             p = cls(machine, name, base)
         machine.bus.attach(p)
+    machine.bus.get("AFIO").handled = Exti.EXTICR
     # peripheral windows (APB1/APB2/AHB) and the QSPI/XMC control block
     machine.bus.map_window(0x40000000, 0x30000)
     machine.bus.map_window(0xA0000000, 0x2000)
@@ -1671,22 +2285,25 @@ def _map_bitband(machine) -> None:
         b = (b | (1 << bit)) if value & 1 else (b & ~(1 << bit))
         machine.write(addr, bytes([b & 0xFF]))
 
+    # tracers see the word register behind the alias, as kind "rb" or "wb"
     def per_rd(uc_, off, size, _):
         addr = 0x40000000 + (off >> 5)
-        bit = (off >> 2) & 31
-        word = addr & ~3
-        bitpos = bit + 8 * (addr & 3)
-        return (machine.bus.read(word, 4) >> bitpos) & 1
+        bitpos = ((off >> 2) & 7) + 8 * (addr & 3)
+        p, reg = machine.bus.route(addr & ~3)
+        v = p.read32(reg)
+        for t in machine.bus.tracers:
+            t("rb", p, reg, 4, v)
+        return (v >> bitpos) & 1
 
     def per_wr(uc_, off, size, value, _):
         addr = 0x40000000 + (off >> 5)
-        bit = (off >> 2) & 7
-        word = addr & ~3
-        bitpos = bit + 8 * (addr & 3)
-        p = machine.bus.owner(word)
-        cur = p.regs.get(word - p.base, 0)
+        bitpos = ((off >> 2) & 7) + 8 * (addr & 3)
+        p, reg = machine.bus.route(addr & ~3)
+        cur = p.regs.get(reg, 0)
         new = (cur | (1 << bitpos)) if value & 1 else (cur & ~(1 << bitpos))
-        p.write32(word - p.base, new)
+        for t in machine.bus.tracers:
+            t("wb", p, reg, 4, new)
+        p.write32(reg, new)
 
     uc.mmio_map(0x22000000, 0x02000000, sram_rd, None, sram_wr, None)
     uc.mmio_map(0x42000000, 0x00600000, per_rd, None, per_wr, None)

@@ -329,7 +329,7 @@ class VenusCE:
         else:
             self.bms = Emulator(bms, **bms_kwargs)
             self.front = make_front(self.bms, self.pack)
-            self.sim.add_emulator(self.bms)
+            self.sim.add_emulator(self.bms, "bms")
             self.bms_can = self.bus.attach(EmulatorCanNode(self.bms, "CAN1", "bms"))
         self.stage = PowerStage(self.control, self.pack, spec, llc_irq_divider=llc_irq_divider)
         self.sim.tickers.append(lambda now, dt: self.stage.step_pack())
@@ -367,7 +367,7 @@ class VenusCE:
             "grid_relay": st["relay"], "inverter": st["bridge"], "llc": st["llc"],
             "soc": round(self.pack.soc * 100, 2), "pack_v": round(self.pack.voltage, 2),
             "i_a": round(self.pack.current_a, 2), "temp_c": round(self.pack.temp_c, 1), "mos": self.mos(),
-            "limits": [2500, -2500],
+            "limits": [2500, -2500], **self.sim.health(),
         }
 
 

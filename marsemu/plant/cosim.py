@@ -14,9 +14,18 @@ import logging
 import time as _time
 from typing import Callable, List, Optional, Tuple
 
+from ..core.machine import is_halt
 from .canbus import CanBus, Frame, Node
 
 log = logging.getLogger(__name__)
+
+
+class DeviceHalted(RuntimeError):
+    """An MCU of the device stopped for good (see :attr:`CoSim.halted`)."""
+
+    def __init__(self, halted: dict):
+        self.halted = halted
+        super().__init__(f"{halted['name']} MCU halted at t={halted['t']:.3f} s: {halted['reason']}")
 
 
 class CoSim:
@@ -35,10 +44,22 @@ class CoSim:
         self._seq = itertools.count()
         self.tickers: List[Callable[[float, float], None]] = []
         self._wall0: Optional[float] = None
+        #: the first MCU that stopped for good: {"name", "reason", "t"}, else None.
+        #: The run ends with the slice it happened in; running on tries that MCU
+        #: again and raises :class:`DeviceHalted` if it still cannot go on.
+        self.halted: Optional[dict] = None
+        #: raise :class:`DeviceHalted` at once instead of ending the run
+        self.raise_on_halt = False
+        self._names: dict = {}
+        #: why an MCU was stopped on purpose (a breakpoint, stop()), and the end
+        #: of the slice that interrupted: the next run completes it first
+        self._stopped: Optional[str] = None
+        self._open: Optional[float] = None
 
     # -- composition
-    def add_emulator(self, emu) -> None:
+    def add_emulator(self, emu, name: str = "control") -> None:
         self.emulators.append(emu)
+        self._names[id(emu)] = name
 
     def add_remote(self, node) -> None:
         self.remotes.append(node)
@@ -61,8 +82,20 @@ class CoSim:
         self.after(period, tick)
 
     # -- running
-    def run(self, seconds: float, until: Optional[Callable[[], bool]] = None) -> None:
-        run_lockstep([self], seconds, until)
+    def run(self, seconds: float, until: Optional[Callable[[], bool]] = None) -> str:
+        """Advance by ``seconds``; returns why it ended (see :func:`run_lockstep`)."""
+        return run_lockstep([self], seconds, until)
+
+    def health(self) -> dict:
+        """For status(): is an MCU halted, and the control MCU's resets and last fault."""
+        m = self.emulators[0].machine
+        return {"halted": self.halted, "resets": max(0, m.reset_count - 1),
+                "last_reset": getattr(m, "last_reset", None), "last_fault": m.fault}
+
+    def _halt(self, name: str, reason: str, t: float) -> None:
+        if self.halted is None:
+            self.halted = {"name": name, "reason": reason, "t": round(t, 6)}
+            log.error("%s MCU halted at t=%.3fs: %s", name, t, reason)
 
     # One slice, in three parts so that several co-simulations can share a
     # slice (see run_lockstep): the MCUs in child processes of every
@@ -79,12 +112,23 @@ class CoSim:
         for e in self.emulators:
             m = e.machine
             cyc = int(round(target * m.clock.hz)) - m.clock.cycles
-            if cyc > 0:
-                m.run(cycles=cyc)
+            if cyc <= 0:
+                continue
+            reason = m.run(cycles=cyc)
+            if reason in (None, "time", "condition"):
+                continue
+            if is_halt(reason) and not getattr(m, "debugger", False):
+                self._halt(self._names[id(e)], reason, m.clock.seconds)
+            else:
+                self._stopped = reason
+                return
 
     def _end(self, target: float) -> None:
         for r in self.remotes:
             r.finish()
+            halted = getattr(r, "halted", None)
+            if halted:
+                self._halt(getattr(r, "name", "remote"), *halted)
         dt = target - self.now
         self.now = target
         for tk in self.tickers:
@@ -92,7 +136,7 @@ class CoSim:
 
 
 def run_lockstep(sims, seconds: float, until: Optional[Callable[[], bool]] = None,
-                 slice_s: Optional[float] = None) -> None:
+                 slice_s: Optional[float] = None) -> str:
     """Advance several co-simulations (e.g. the ``sim`` of several devices in
     one house) by ``seconds`` on one shared timeline, slice by slice.
 
@@ -101,23 +145,43 @@ def run_lockstep(sims, seconds: float, until: Optional[Callable[[], bool]] = Non
     tickers, so nothing in one device can run ahead of another by more than a
     slice.  The slice is the shortest of the co-simulations' ``slice_s``
     unless given; the co-simulations must be at the same time when called.
-    ``--realtime`` pacing follows the first co-simulation's ``realtime``."""
+    ``--realtime`` pacing follows the first co-simulation's ``realtime``.
+
+    Ends early when an MCU halts (see :attr:`CoSim.halted`) or is stopped on
+    purpose in mid-slice.  Returns ``"time"``, ``"condition"`` or the reason
+    the MCU gave."""
     sims = list(sims)
     if not sims:
-        return
-    t0 = sims[0].now
-    if any(abs(s.now - t0) > 1e-9 for s in sims):
+        return "time"
+    lead = sims[0]
+    t0 = lead.now
+    if lead._open is None and any(abs(s.now - t0) > 1e-9 for s in sims):
         raise ValueError("co-simulations are at different times: "
                          + ", ".join(f"{s.now:.3f}" for s in sims))
+    if any(s._open != lead._open for s in sims):
+        raise ValueError("a co-simulation was stopped in mid-slice: finish it with the ones it ran with first")
     step = slice_s or min(s.slice_s for s in sims)
-    lead = sims[0]
     end = t0 + seconds
+    if not t0 < end - 1e-12:
+        return "time"               # nothing runs: what halted stays so
+    again = [s for s in sims if s.halted]
+    for s in sims:
+        s.halted = None
     while lead.now < end - 1e-12:
-        target = min(end, lead.now + step)
+        target = lead._open
+        if target is None:
+            target = min(end, lead.now + step)
+            for s in sims:
+                s._begin(target)
         for s in sims:
-            s._begin(target)
+            s._open = s._stopped = None
         for s in sims:
             s._run_local(target)
+        stopped = next((s._stopped for s in sims if s._stopped), None)
+        if stopped:
+            for s in sims:
+                s._open = target
+            return stopped
         for s in sims:
             s._end(target)
         if lead.realtime:
@@ -132,8 +196,15 @@ def run_lockstep(sims, seconds: float, until: Optional[Callable[[], bool]] = Non
                 # make anything outside (a real Wi-Fi module, a broker)
                 # look slow to the firmware and trip its timeouts.
                 lead._wall0 = _time.monotonic() - lead.now
-        if until is not None and until():
-            break
+        halted = [s for s in sims if s.halted]
+        if until is not None and until() and not any(s.raise_on_halt for s in halted):
+            return "condition"
+        if halted:
+            if any(s in again or s.raise_on_halt for s in halted):
+                raise DeviceHalted(halted[0].halted)
+            return halted[0].halted["reason"]
+        again = []
+    return "time"
 
 
 class EmulatorCanNode(Node):
@@ -163,4 +234,4 @@ class EmulatorCanNode(Node):
             self.dropped += 1
 
 
-__all__ = ["CoSim", "run_lockstep", "EmulatorCanNode", "CanBus", "Frame", "Node"]
+__all__ = ["CoSim", "DeviceHalted", "run_lockstep", "EmulatorCanNode", "CanBus", "Frame", "Node"]

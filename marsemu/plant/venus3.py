@@ -611,7 +611,7 @@ class VenusBoard:
             else:
                 emu = Emulator(bms, **kw)
                 self.fronts.append(self.make_bms_front(emu, p, k))
-                self.sim.add_emulator(emu)
+                self.sim.add_emulator(emu, name)
                 node = self.bus.attach(EmulatorCanNode(emu, "CAN1", name))
                 if not k:
                     self.bms = emu
@@ -793,6 +793,7 @@ class VenusBoard:
             "temp_c": round(self.pack.temp_c, 1),
             **({"packs": [{"soc": round(p.soc * 100, 2), "pack_v": round(p.voltage, 2), "i_a": round(p.current_a, 2),
                            "mos": m} for p, m in zip(self.packs, self.mos_all())]} if len(self.packs) > 1 else {}),
+            **self.sim.health(),
         }
 
 

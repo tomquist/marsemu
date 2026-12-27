@@ -31,7 +31,7 @@ configuration:
     description: Available power on PV input 2, in W.
   soc:
     name: State of charge
-    description: Charge of the pack when a device starts, in %.
+    description: Charge of the pack when a device starts, in %. A B2500 goes on from its last run instead.
   extension_packs:
     name: Extension packs
     description: Number of extension packs on the extension bus (0 to 2).

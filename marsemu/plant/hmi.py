@@ -335,7 +335,8 @@ class Hmi:
         return self.plant.ac_power()
 
     def status(self) -> dict:
-        return {"t": round(self.sim.now, 3), "ac_w": round(self.plant.ac_power(), 1), **self.plant.status()}
+        return {"t": round(self.sim.now, 3), "ac_w": round(self.plant.ac_power(), 1), **self.plant.status(),
+                **self.sim.health()}
 
 
 __all__ = ["Flyback", "Hmi", "HmiPlant"]

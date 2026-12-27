@@ -9,7 +9,8 @@ not model reads back what it wrote instead of crashing.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from collections import Counter
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional
 
 if TYPE_CHECKING:  # pragma: no cover
     from .machine import Machine
@@ -30,6 +31,14 @@ class Peripheral:
     size = PAGE
     #: register offset -> name, used for traces (filled from the SVD database)
     reg_names: Dict[int, str] = {}
+    #: for a plain register file: offsets something else gives meaning to (a
+    #: board model that reads them), or True for all; not reported as unmodelled
+    handled = ()
+    #: offsets :meth:`read32` computes without changing anything (a counter, pin
+    #: levels, a clock): :meth:`snapshot` asks it for these
+    pure_reads = ()
+    #: offsets it computes *with* side effects: a snapshot shows the stored value
+    raw_reads = ()
 
     def __init__(self, machine: "Machine", name: str, base: int, irqs: Optional[Dict[str, int]] = None):
         self.m = machine
@@ -42,6 +51,11 @@ class Peripheral:
     # -- helpers -------------------------------------------------------------
     def reset(self) -> None:
         self.regs = dict(self.reset_values)
+
+    def system_reset(self, why: str) -> None:
+        """A reset with the power on (``why``: see :meth:`Machine.request_reset`).
+        Overridden by blocks that keep something over it."""
+        self.reset()
 
     def r(self, off: int) -> int:
         return self.regs.get(off, 0)
@@ -85,6 +99,21 @@ class Peripheral:
         old = self.regs.get(aligned, 0)
         self.write32(aligned, ((old & ~mask) | ((value << shift) & mask)) & 0xFFFFFFFF)
 
+    def peek(self, off: int) -> int:
+        """A register's value without the side effects of reading it."""
+        return self.read32(off) if off in self.pure_reads else self.regs.get(off, 0)
+
+    def snapshot(self) -> dict:
+        """The registers by name, without the side effects of reading them:
+        ``{"base": address, "regs": {name: value}, "raw": [names]}``.  The
+        CPU could read another value from those in ``raw``."""
+        names = {o: self.reg_name(o) for o in sorted(set(self.reg_names) | set(self.regs))}
+        shared = [n for n, k in Counter(names.values()).items() if k > 1]     # e.g. the G4's OPAMP CSRs
+        names = {o: f"{n}+0x{o:03x}" if n in shared else n for o, n in names.items()}
+        return {"base": self.base,
+                "regs": {n: Peripheral.peek(self, o) for o, n in names.items()},
+                "raw": [n for o, n in names.items() if o in self.raw_reads]}
+
     def tick(self) -> None:  # optional per-slice hook
         pass
 
@@ -122,6 +151,7 @@ class PollResolver:
                     log.info("%s %s polled %d times without change: returning 0x%08x once "
                              "(unmodelled status bit?)", periph.name, periph.reg_name(off), self.threshold,
                              value ^ 0xFFFFFFFF)
+                periph.m.bus.note(periph, off, "poll", value ^ 0xFFFFFFFF)
                 return value ^ 0xFFFFFFFF
         else:
             self.last = off
@@ -130,30 +160,18 @@ class PollResolver:
 
 
 class UnknownPeripheral(Peripheral):
-    """Register file for hardware we don't model.  Logs the first accesses."""
+    """Register file for hardware we don't model (see :meth:`Bus.unmodelled`)."""
 
     def __init__(self, machine, name, base):
         super().__init__(machine, name, base)
-        self._seen: set = set()
         self.poll = PollResolver()
 
-    def _note(self, kind: str, off: int, value: Optional[int] = None) -> None:
-        key = (kind, off)
-        if key in self._seen:
-            return
-        self._seen.add(key)
-        pc = self.m.pc
-        if value is None:
-            log.debug("unmodelled %s read %s (pc=0x%08x)", self.name, self.reg_name(off), pc)
-        else:
-            log.debug("unmodelled %s write %s = 0x%08x (pc=0x%08x)", self.name, self.reg_name(off), value, pc)
-
     def read32(self, off):
-        self._note("r", off)
+        self.m.bus.note(self, off, "read", self.regs.get(off, 0))
         return self.poll.read(self, off, self.regs.get(off, 0))
 
     def write32(self, off, value):
-        self._note("w", off, value)
+        self.m.bus.note(self, off, "write", value)
         self.poll.note_write()
         self.regs[off] = value
 
@@ -175,6 +193,34 @@ class Bus:
         self._routes: Dict[int, tuple] = {}
         #: ctypes callbacks of the directly mapped windows (kept alive here)
         self._mmio_callbacks: List[tuple] = []
+        #: (peripheral, offset, access) -> entry of :meth:`unmodelled`
+        self._unmodelled: Dict[tuple, dict] = {}
+
+    def note(self, p: Peripheral, off: int, access: str, value: int) -> None:
+        """Record that the CPU used a register nothing models."""
+        h = p.handled
+        if access != "poll" and (h is True or off in h or not self.m.running):
+            return          # given meaning elsewhere, or not the CPU (DMA, a debugger)
+        rec = self._unmodelled.get((p.name, off, access))
+        if rec is not None:
+            rec["count"] += 1
+            return
+        pc = self.m.pc
+        self._unmodelled[p.name, off, access] = {
+            "kind": "poll" if access == "poll" else "register", "peripheral": p.name, "register": p.reg_name(off),
+            "address": p.base + off, "access": "read" if access == "poll" else access, "value": value,
+            "count": 1, "pc": pc, "t": round(self.m.clock.seconds, 6)}
+        log.debug("unmodelled %s %s %s = 0x%08x (pc=0x%08x)", p.name, access, p.reg_name(off), value, pc)
+
+    def unmodelled(self) -> List[dict]:
+        """What the firmware used that nothing here models, in the order it
+        first did: registers of blocks without a model (``kind`` "register"),
+        those whose value was made up to end a wait loop ("poll") and memory
+        that does not exist ("memory": a page of zeros was put there).  Each
+        with the ``pc``, time and value of the first access, and for
+        registers the number of accesses.  Registers a *modelled* block ignores are not listed."""
+        return sorted(list(self._unmodelled.values()) + list(getattr(self.m, "auto_pages", {}).values()),
+                      key=lambda e: e["t"])
 
     def attach(self, p: Peripheral) -> Peripheral:
         self._routes.clear()
@@ -193,6 +239,26 @@ class Bus:
 
     def get(self, name: str) -> Peripheral:
         return self.peripherals[name]
+
+    def snapshot(self, names: Optional[Iterable[str]] = None) -> Dict[str, dict]:
+        """:meth:`Peripheral.snapshot` of the named peripherals (default: all)."""
+        return {n: self.peripherals[n].snapshot() for n in (self.peripherals if names is None else names)}
+
+    def describe(self, names: str) -> str:
+        """The registers of the peripherals in ``names`` (separated by spaces)
+        as text, for the command line; the known names if there are none."""
+        known = {n.upper(): n for n in self.peripherals}
+        want = names.upper().split()
+        bad = [n for n in want if n not in known]
+        if bad or not want:
+            return (f"no peripheral {', '.join(bad)}; " if bad else "") + "peripherals: " + " ".join(sorted(known.values()))
+        out = []
+        for name, s in self.snapshot([known[n] for n in want]).items():
+            out.append(f"{name} at 0x{s['base']:08x}")
+            out += [f"  {r:<12} 0x{v:08x}" + ("  (stored value; the CPU may read another)" if r in s["raw"] else "")
+                    for r, v in s["regs"].items()]
+            out += [f"  {k}: {v}" for k, v in s.items() if k not in ("base", "regs", "raw")]
+        return "\n".join(out)
 
     def owner(self, addr: int) -> Peripheral:
         page = addr & ~(PAGE - 1)
@@ -334,10 +400,20 @@ class _Splitter(Peripheral):
     def read(self, off, size):
         p = self._find(off)
         if p is None:
+            self.m.bus.note(self, off & ~3, "read", 0)
             return 0
         return p.read(self.base + off - p.base, size)
 
     def write(self, off, size, value):
         p = self._find(off)
-        if p is not None:
+        if p is None:
+            self.m.bus.note(self, off & ~3, "write", value)
+        else:
             p.write(self.base + off - p.base, size, value)
+
+    # aligned words come here directly
+    def read32(self, off):
+        return self.read(off, 4)
+
+    def write32(self, off, value):
+        self.write(off, 4, value)

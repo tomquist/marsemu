@@ -20,9 +20,17 @@ import signal
 import traceback
 from typing import Any, Callable, List, Optional
 
+from ..core.machine import is_halt
 from .canbus import Frame, Node
 
 log = logging.getLogger(__name__)
+
+
+def _advance(machine, target: float) -> Optional[tuple]:
+    """Run ``machine`` up to ``target`` seconds; (reason, time) if it halted."""
+    cyc = int(round(target * machine.clock.hz)) - machine.clock.cycles
+    reason = machine.run(cycles=cyc) if cyc > 0 else None
+    return (reason, machine.clock.cycles / machine.clock.hz) if is_halt(reason) else None
 
 
 def _child(conn, build: Callable, args: tuple, can_periph: str, parent_end=None, keep_spacing: bool = False) -> None:
@@ -65,10 +73,8 @@ def _child(conn, build: Callable, args: tuple, can_periph: str, parent_end=None,
                     can.inject(ident, data, ext)
                 else:
                     m.clock.at(when, lambda i=ident, d=data, x=ext: can.inject(i, d, x), "can-rx")
-            cyc = int(round(target * m.clock.hz)) - m.clock.cycles
-            if cyc > 0:
-                m.run(cycles=cyc)
-            conn.send(("done", out[:], sync.report()))
+            halted = _advance(m, target)
+            conn.send(("done", out[:], sync.report(), halted))
             out.clear()
     except Exception:  # pragma: no cover - reported to the parent
         conn.send(("error", traceback.format_exc()))
@@ -91,6 +97,8 @@ class RemoteMcu(Node):
         self.name = name
         self.state = state
         self.report: Any = None
+        #: (reason, time) once the MCU stopped for good (see CoSim.halted)
+        self.halted: Optional[tuple] = None
         self._pending: List[tuple] = []
         ctx = mp.get_context("fork")
         self.conn, child = ctx.Pipe()
@@ -123,7 +131,7 @@ class RemoteMcu(Node):
         self._busy = False
         if msg[0] == "error":
             raise RuntimeError(f"{self.name} crashed:\n{msg[1]}")
-        _, frames, self.report = msg
+        _, frames, self.report, self.halted = msg
         for (t, ident, data, ext) in frames:
             self.bus.send(self, ident, data, ext, t=t)
 
@@ -165,11 +173,9 @@ class McuHost:
                 u.inject(data)
             else:
                 m.clock.at(when, lambda u=u, d=data: u.inject(d), "uart-rx")
-        cyc = int(round(target * m.clock.hz)) - m.clock.cycles
-        if cyc > 0:
-            m.run(cycles=cyc)
+        halted = _advance(m, target)
         out, self.out = self.out, []
-        return out, self.sync.report()
+        return out, self.sync.report(), halted
 
 
 def _uart_child(conn, parent_end, build, args, uarts) -> None:
@@ -204,6 +210,7 @@ class RemoteUartMcu:
                  state: Optional[Callable[[], Any]] = None, parallel: bool = True):
         self.name, self.links, self.state = name, links, state
         self.report: Any = None
+        self.halted: Optional[tuple] = None
         self._pending: List[tuple] = []
         self._busy = False
         self.host = self.proc = None
@@ -244,7 +251,8 @@ class RemoteUartMcu:
         self._busy = True
 
     def finish(self) -> None:
-        sent, self.report = self.host.run(*self._job) if self.host is not None else self._answer("done")
+        sent, self.report, self.halted = (self.host.run(*self._job) if self.host is not None
+                                          else self._answer("done"))
         for uart, t, data in sent:
             self.links[uart](t, data)
 

@@ -9,7 +9,7 @@ Supported: register and memory read/write, software breakpoints (Z0/Z1),
 watchpoints (Z2/Z3/Z4), continue, single step, Ctrl-C, detach/kill and an
 ARM M-profile target description.  While stopped, virtual time does not
 advance; the device's peripherals (UART receive, timers) continue when the
-CPU does.  Also usable from IDA/Ghidra/radare2 as a generic GDB target.
+CPU does, and so does the rest of a whole device (plant, meter, other MCUs).  Also usable from IDA/Ghidra/radare2 as a generic GDB target.
 """
 from __future__ import annotations
 
@@ -53,8 +53,11 @@ def _h32(v: int) -> str:
 
 
 class GdbServer:
-    def __init__(self, emu, port: int, host: str = "127.0.0.1"):
+    def __init__(self, emu, port: int, host: str = "127.0.0.1", sim=None):
+        """``sim``: the :class:`~marsemu.plant.cosim.CoSim` that ``emu`` is part
+        of; "continue" then advances the whole device, not this MCU alone."""
         self.emu = emu
+        self.sim = sim
         self.m = emu.machine
         self.port = port
         self.host = host
@@ -99,20 +102,24 @@ class GdbServer:
         print(f"waiting for gdb on {self.host}:{self.port} (target remote :{self.port})", flush=True)
         self.conn, _ = srv.accept()
         log.warning("gdb connected")
-        while True:
-            pkt = self._recv_packet()
-            if pkt is None:
-                break
-            reply = self.handle(pkt)
-            if reply is False:
-                break
-            if reply is not None:
-                self._send(reply)
-        self._clear()
+        self.m.debugger = True
         try:
-            self.conn.close()
-        except OSError:
-            pass
+            while True:
+                pkt = self._recv_packet()
+                if pkt is None:
+                    break
+                reply = self.handle(pkt)
+                if reply is False:
+                    break
+                if reply is not None:
+                    self._send(reply)
+        finally:                                    # also when the connection breaks
+            self.m.debugger = False
+            self._clear()
+            try:
+                self.conn.close()
+            except OSError:
+                pass
 
     def handle(self, p: str):
         m = self.m
@@ -244,7 +251,9 @@ class GdbServer:
             return f"virtual time {e.time:.6f}s\n"
         if cmd.strip() == "at":
             return e.fc41d.dump_transcript(30) + "\n"
-        return "monitor commands: reset, time, at\n"
+        if cmd.split()[:1] == ["regs"]:
+            return self.m.bus.describe(cmd.strip()[4:]) + "\n"
+        return "monitor commands: reset, time, at, regs [NAME ...]\n"
 
     # --------------------------------------------------------- execution
     def _add_bp(self, addr: int) -> None:
@@ -286,6 +295,16 @@ class GdbServer:
         finally:
             self.conn.settimeout(None)
 
+    def _run(self) -> str:
+        if self.sim is None:
+            return self.emu.run(None)
+        from ..plant.cosim import DeviceHalted
+        try:
+            # a Ctrl-C between two slices only shows in self.hit
+            return self.sim.run(float("inf"), until=lambda: self.hit is not None)
+        except DeviceHalted as e:       # another MCU of the device
+            return e.halted["reason"]
+
     def _continue(self) -> str:
         self.hit = None
         pc = self.m.pc
@@ -296,7 +315,7 @@ class GdbServer:
         t.start()
         try:
             while self.hit is None:
-                reason = self.emu.run(None)
+                reason = self._run()
                 if self.hit is None and reason not in ("breakpoint", "watchpoint", "gdb interrupt"):
                     self.hit = "S05"
                     break

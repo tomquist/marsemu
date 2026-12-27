@@ -18,7 +18,8 @@ data from the running firmware:
   the microinverter, the house and the pack (key `T`, arrows to step, `Esc`).
 - **Telemetry and console.** Charts of the last five minutes and every bus
   message (AT commands, MQTT, CT polls, the extension bus, the front end, the
-  CT003's P1 telegrams), with filters; the console can wrap long lines and
+  CT003's P1 telegrams), with filters; the control MCU's resets and faults appear under
+  ALARM, and a halted MCU stops the session with its reason; the console can wrap long lines and
   expand. On a wide screen the separators between the panels can be dragged
   (double-click one to reset it); the sizes are kept in the browser.
 - **Controls.** House load (negative for a house that exports on its own,
@@ -26,7 +27,8 @@ data from the running firmware:
   B2500, four on the Venus D, Venus A and Jupiter), ambient temperature,
   scenarios (load step; on the B2500 a passing cloud and solar surplus, on the
   Venus a house that exports), faults (Wi‑Fi down,
-  CT002 offline, pack over-temperature), a status poll (`cd=1`; `cd=01` on the Venus E Mini), pause, step
+  CT002 offline, pack over-temperature, on the B2500 a silent battery front
+  end), a status poll (`cd=1`; `cd=01` on the Venus E Mini), pause, step
   and a speed limit from 0.1× to as fast as the computer can.
 - **Open in hmjs.** Opens the [hmjs](https://github.com/tomquist/hmjs)
   demo in a new tab, connected to the running device's Bluetooth; it reads
@@ -117,9 +119,9 @@ prefix (Home Assistant's ingress).
 |---|---|
 | `GET api/state` | The firmware images and, while a device runs, its latest snapshot |
 | `GET api/stream` | Server-sent events: `hello` (the state) once, then `tick` four times a second with the snapshot, new bus messages and new chart samples |
-| `POST api/control` | A command for the running device, e.g. `{"op": "load", "w": 800}`, `{"op": "pv", "w": [300, 200]}`, `{"op": "fault", "name": "wifi", "on": true}`, `{"op": "mqtt", "payload": "cd=1"}`, `{"op": "speed", "x": 0}`, `{"op": "pause", "on": true}`, `{"op": "step", "s": 1}`, `{"op": "scenario", "name": "cloud"}`; for the CT `{"op": "batteries", "n": 2}` and `{"op": "battery_w", "w": 300}` |
+| `POST api/control` | A command for the running device, e.g. `{"op": "load", "w": 800}`, `{"op": "pv", "w": [300, 200]}`, `{"op": "fault", "name": "wifi", "on": true}`, `{"op": "fault", "name": "cell1", "value": 2000}` (B2500, [names](interfaces.md#faults-b2500)), `{"op": "mqtt", "payload": "cd=1"}`, `{"op": "speed", "x": 0}`, `{"op": "pause", "on": true}`, `{"op": "step", "s": 1}`, `{"op": "scenario", "name": "cloud"}`; for the CT `{"op": "batteries", "n": 2}` and `{"op": "battery_w", "w": 300}` |
 | `POST api/firmware?name=FILE` | Save the request body as a firmware image |
-| `POST api/start` | `{"image": "FILE", "pv": [W, W], "load": W, "soc": %}`; devices with a BMS image take `"bms": "FILE"`, the Venus D and A `"packs": N`, the CT `"batteries": N` |
+| `POST api/start` | `{"image": "FILE", "pv": [W, W], "load": W, "soc": %}` (a B2500 with a state directory goes on from its last run without `soc`); devices with a BMS image take `"bms": "FILE"`, the Venus D and A `"packs": N`, the CT `"batteries": N` |
 | `POST api/stop` | Stop the device |
 | `GET api/ble` | WebSocket: the running device's Bluetooth, one message per write and notification ([interfaces](interfaces.md#over-websocket)) |
 

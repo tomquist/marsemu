@@ -900,7 +900,7 @@ function renderB2500() {
   for (let i = 0; i < 2; i++) {
     const n = i + 1, pv = SN.pv[i], o = SN.out[i];
     V["pv" + n].textContent = Math.round(pv.w) + " W";
-    V["pv" + n + "s"].textContent = pv.on ? `${pv.v.toFixed(1)} V · ${pv.a.toFixed(2)} A` : "converter off";
+    V["pv" + n + "s"].textContent = pv.on || pv.w > 0 ? `${pv.v.toFixed(1)} V · ${pv.a.toFixed(2)} A` : "converter off";
     V["pv" + n + "t"].textContent = `ref ${pv.v_ref.toFixed(1)} V · ≤ ${pv.i_lim.toFixed(1)} A`;
     V["out" + n].textContent = Math.round(o.w) + " W";
     V["out" + n + "s"].textContent = o.on ? `${o.v.toFixed(1)} V · ${o.a.toFixed(2)} A` : "off";
@@ -1006,6 +1006,7 @@ function renderHud() {
 }
 function renderHudCommon() {
   $("clock").firstChild.nodeValue = "T+" + fmtT(S.t);
+  $("rate").title = SN.error || "";
   $("rate").textContent = SN.error ? "stopped: error" : !SN.running ? "paused" : `${SN.rate.toFixed(1)}× real time`;
   const set = (id, bad, txt) => { const c = $(id); c.classList.remove("off"); c.classList.toggle("bad", bad); c.lastChild.nodeValue = txt; };
   const mq = (SN.fc41d.mqtt || []).some((s) => s.connected);
@@ -1026,6 +1027,7 @@ function renderHudCommon() {
   $("playBtn").setAttribute("aria-label", SN.running ? "Pause" : "Run");
   document.querySelectorAll("[data-speed]").forEach((x) => x.setAttribute("aria-pressed", String(+x.dataset.speed === SN.speed)));
   for (const [id, k] of [["fWifi", "wifi"], ["fCt", "ct"], ["fHot", "heat"]]) if (document.activeElement !== $(id)) $(id).checked = !!S.f[k];
+  if (document.activeElement !== $("fAfe")) $("fAfe").checked = !!(SN.overrides || {}).afe;
 }
 /* --------------------------------------------------------- inspector */
 let sel = "mcu";
@@ -1656,7 +1658,7 @@ $("scCloud").addEventListener("click", () => control({ op: "scenario", name: "cl
 $("scExport").addEventListener("click", () => control({ op: "scenario", name: "surplus" }));
 $("scHouseExport").addEventListener("click", () => control({ op: "scenario", name: "export" }));
 $("scGridLoss").addEventListener("click", () => control({ op: "scenario", name: "grid_loss" }));
-for (const [id, name] of [["fWifi", "wifi"], ["fCt", "ct"], ["fHot", "heat"]])
+for (const [id, name] of [["fWifi", "wifi"], ["fCt", "ct"], ["fHot", "heat"], ["fAfe", "afe"]])
   $(id).addEventListener("change", (e) => control({ op: "fault", name, on: e.target.checked }));
 
 /* -------------------------------------------------------------- trace */
@@ -1785,6 +1787,7 @@ function buildLayout(model, channels) {
   $("houseHead").textContent = ct ? "House and batteries" : pv ? "House and sun" : "House";
   const hmi = model === "HMI";
   $("scStep").hidden = ct; $("fHot").parentElement.hidden = ct || hmi; $("fCt").parentElement.hidden = ct || hmi;
+  $("fAfe").parentElement.hidden = model !== "B2500";
   $("askBtn").textContent = `Ask for status (${statusCmd()})`;
   if (channels) buildFilters(channels);
   sel = "mcu";
@@ -1874,7 +1877,7 @@ $("startBtn").addEventListener("click", async () => {
     await post("api/start", { image: chosen, bms: ch && (ch.needs_bms || ch.bms_optional) ? $("bmsSel").value || undefined : undefined,
       mppt: ch && ch.mppt_optional && !$("mpptPick").hidden ? $("mpptSel").value || undefined : undefined,
       fc41d: $("fcSel").value || undefined,
-      pv: [+$("oPvA").value, +$("oPvB").value, ...(ch && ch.pv_inputs >= 4 ? [+$("oPvC").value, +$("oPvD").value] : [])], load: +$("oLoadS").value, soc: +$("oSoc").value,
+      pv: [+$("oPvA").value, +$("oPvB").value, ...(ch && ch.pv_inputs >= 4 ? [+$("oPvC").value, +$("oPvD").value] : [])], load: +$("oLoadS").value, soc: $("oSoc").value === "" ? undefined : +$("oSoc").value,
       packs: ch && ch.packs ? +$("oPacks").value : undefined, batteries: ch && ch.model === "CT002 / CT003" ? +$("oBats2").value : undefined });
     // don't wait for the stream to tell: a proxy (Home Assistant's ingress, a phone that
     // paused the page) can hold it up, and the start screen would look as if nothing happened

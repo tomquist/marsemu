@@ -12,10 +12,11 @@ in `core/machine.py`: basic and FPU frames, MSP/PSP, EXC_RETURN, tail-chaining,
 priorities with PRIGROUP/BASEPRI/PRIMASK, SVC, faults. FreeRTOS, CMSIS-RTOS2,
 uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matter:
 
-* **Preemption is immediate.** `PENDSVSET` or unmasking BASEPRI/PRIMASK enters
-  the pending handler before the next instruction, or FreeRTOS corrupts its
-  lists. Such writes stop emulation right after the store, and
-  `msr basepri/primask`/`cpsie i` are Unicorn exits (free until hit).
+* **Preemption is immediate.** `PENDSVSET`, setting an interrupt pending
+  (`ISPR`, `STIR`) or unmasking BASEPRI/PRIMASK enters the pending
+  handler before the next instruction, or FreeRTOS corrupts its lists. Such
+  writes stop emulation right after the store, and `msr basepri/primask`/`cpsie i`
+  are Unicorn exits (free until hit).
 * **Virtual time is exact.** Time is executed instructions × CPI (2 by default,
   1 on the Venus E 3.0/A/D control, as on its cached flash). `core/ucount.py`
   finds Unicorn's instruction counter with a self-calibrating probe. WFI and the
@@ -29,21 +30,84 @@ uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matte
   EXC_RETURN, as the hardware does; otherwise a handler preempted inside FP
   code loses its condition flags.
 
+* **Crashes end like on the chip.** A fault while HardFault is active, or with no
+  usable handler or stack, locks the core up: it executes nothing, time goes on,
+  and a running IWDG resets the chip. Without one nothing would ever change, so
+  the run ends and says so. BKPT is a HardFault unless GDB is attached. Lock-up,
+  BKPT escalation and the CFSR/HFSR bits are written from memory of the ARMv7-M
+  manual, not checked against hardware; the DebugMonitor exception and the
+  BusFault/MemManage bits of CFSR are not modelled. The C2000 devices have no
+  lock-up state: a halted C28x ends the run even with its watchdog running.
+
 ## Peripherals
 
 Behavioural models (`periph/n32g45x.py`, `periph/stm32.py`, `periph/hrtim.py`)
 implement what firmware observes: ready flags, level-triggered interrupts, UART
 byte timing with IDLE detection and DMA, DMA routed by peripheral address,
-timers with input capture (on the N32G45x counting at their APB clock, doubled
+timers with input capture and compare matches (a counter that can be read, written
+and stopped at any time; flags and interrupts at the compare value, in channel
+order; prescaler and preloaded values taken over at the update; always counting
+up, no slave modes; on the N32G45x counting at their APB clock, doubled
 when the APB is divided, as on the chip; the UARTs' baud rates follow the same
-APB clocks), timer- and HRTIM-triggered ADC sequences, I2C state
+APB clocks), timer-triggered ADC sequences (HRTIM too on the STM32G4), I2C state
 machines with pluggable slaves (a transfer costs its bus time), CAN/FDCAN,
-CORDIC, flash with persistence, IWDG resets, an RTC on virtual time. Register
+CORDIC, flash with persistence, IWDG resets, an RTC on virtual time with alarms and wake-up timer (24-hour
+format only; the alarms' mask bits and init mode from memory of the STM32
+manuals, sub-second alarms not modelled). After a
+watchdog or software reset the RCC's status register shows the cause next to
+the pin flag, and no power-on (bit positions and the pin flag from memory of the
+STM32 manuals); the B2500 HMJ-2 checks its watchdog flag at every start.
+The backup domain (LSE and RTC settings, the backup registers) survives such a
+reset and is cleared by BDSFTRST, except for the calendar, which runs on: the
+Venus controls set the RTC up only when their backup register is empty. Register
 names come from the vendor SVD files (`data/*.json`) and show up in traces.
+
+How exact the DMA, the ADC and the serial blocks are:
+
+* **DMA to a peripheral**: the model on the other end gets a transfer's bytes at
+  its start (circular channels: half a buffer at a time), and the half and
+  complete flags come after the bus time. The remaining count reads 0 from the
+  start, in circular mode its value at the start of the current half. Peripherals that report
+  no bus time complete at once; circular transfers to them are paced at an
+  assumed 10 µs per item.
+* **SPI**: 8-bit frames as a master. A receive DMA channel gets what the
+  transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
+  gives; transmit DMA waits for its request bit. Frames the CPU writes to the
+  data register take no time.
+* **UART transmit**: bytes the CPU writes to the data register arrive at once and
+  leave TXE and TC set, so polled and interrupt-driven senders take no time. With
+  DMA the flags come after the bytes' time on the line, but the other end has the
+  whole block from the start (see DMA above). Replies can therefore come earlier than
+  on a real bus, and RS-485 turnaround timing can't be judged.
+* **UART receive**: bytes arrive at the baud rate, but one that finds the
+  previous byte unread waits (as with flow control) instead of being lost, and so do
+  bytes that arrive while the receiver is off. `uart.rx_overruns` counts the
+  bytes that found the previous one unread, where a real unit would have lost data.
+  `uart.strict_rx = True` loses them and sets ORE (ORE semantics from memory);
+  bytes for a switched-off receiver still wait. With the FIFO mode of the newer
+  STM32 USARTs on, bytes always wait and aren't counted, as the 8-byte FIFO is
+  not modelled.
+* **ADC**: a sequence converts at once, and a continuous one is refreshed every
+  millisecond. On the N32G45x the end-of-conversion, injected and analog
+  watchdog interrupts work, and a group can be triggered by a timer's update
+  (TRGO in mode "update") or compare match; the trigger numbers are those of the
+  vendor's `n32g45x_adc.h`, that a compare trigger comes at the match is from
+  memory. EXTI and remapped triggers (logged) and the other TRGO modes are not
+  modelled. The STM32 ADCs raise no interrupts and have no watchdog; the G4's
+  are triggered by a timer's TRGO or the HRTIM.
 
 Anything not modelled is a plain register file. Busy-wait loops on such
 registers are broken automatically (after 200 identical reads without a write
 the value is returned inverted once and logged).
+
+`machine.bus.unmodelled()` lists what a firmware used of that: registers of blocks
+without a model, registers whose value was made up to end a wait loop, and unmapped
+memory, each with the first `pc` and time; `--report-unmodelled` (or `-v`) prints it
+at exit. It covers blocks without a model only: a register that a *modelled* block
+ignores or implements in part does not show up, so an empty list does not prove
+that everything the firmware relies on is there. Registers of a plain block that a
+board model reads (`handled`, e.g. the B2500's DAC outputs) are left out, as are
+accesses by DMA and debuggers.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)
 
@@ -185,6 +249,10 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
   the factory records so firmware never needs it.
 * The CH395 Ethernet controller is modelled for the Venus D only (`ch395=True`,
   see [interfaces](interfaces.md)); elsewhere such builds only see a register file.
+* Flash operations that the chip refuses (from memory of the STM32 manuals) are
+  carried out, with one warning each in the log: a store or an erase while the
+  flash is locked, a store without the program bit, or over a cell that was not
+  erased (a wild pointer, usually).
 * GDB single-steps in thread context; exceptions taken while stopped are
   delivered on the next continue.
 

@@ -21,6 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+from ..debugopts import EventPrinter
 from ..fc41d.options import add_network_options, network_config
 
 log = logging.getLogger("emu.hmi")
@@ -57,7 +58,7 @@ def add_parser(sub) -> None:
     v.add_argument("--broker-auth", help="user:password")
     add_network_options(v)
     v.add_argument("--status-every", type=float, default=5.0, help="print a status line every N virtual seconds")
-    v.add_argument("--json-log", metavar="FILE", help="write status lines as JSON")
+    v.add_argument("--json-log", metavar="FILE", help='write the status lines (kind "status") and device events (MQTT, BLE, HTTP, AT with --at) as JSON lines')
     v.add_argument("-v", "--verbose", action="count", default=0)
 
 
@@ -117,6 +118,7 @@ def cmd_hmi(args) -> int:
     from ..fc41d.net import Network
     from ..fc41d.options import forward_ports
     from .hmi import Hmi
+    from .venus3_cli import halt_exit_code
 
     logging.basicConfig(level=logging.WARNING - 10 * min(args.verbose, 2),
                         format="%(levelname)-7s %(name)s: %(message)s")
@@ -154,7 +156,8 @@ def cmd_hmi(args) -> int:
         e.on("at", lambda line: print(f"[{dev.time:8.1f}] AT  {line}", flush=True))
         e.on("at_rx", lambda line, ms=None: print(
             f"[{dev.time:8.1f}] AT< {line}" + ("" if ms is None else f"  (+{ms:.0f} ms)"), flush=True))
-    jlog = open(args.json_log, "a") if args.json_log else None
+    printer = EventPrinter(e, args, echo=False)
+    printer.attach()
 
     def report(now):
         st = dev.status()
@@ -162,14 +165,12 @@ def cmd_hmi(args) -> int:
                        for k, (v, a, w) in enumerate(zip(st["pv_v"], st["pv_a"], st["pv_w"])))
         print(f"[{now:8.1f}] ac {st['ac_w']:6.1f} W  {pv}  relay {'on ' if st['relay'] else 'off'}  "
               f"grid {st['grid_v']:.0f} V {st['grid_hz']:.2f} Hz", flush=True)
-        if jlog:
-            jlog.write(json.dumps(st) + "\n")
-            jlog.flush()
+        printer.record({**st, "kind": "status"})
     dev.sim.every(args.status_every, report)
     t0 = time.time()
     try:
         if args.seconds is None:
-            while True:
+            while not dev.sim.halted:
                 dev.run(60)
         else:
             dev.run(args.seconds)
@@ -177,5 +178,6 @@ def cmd_hmi(args) -> int:
         pass
     finally:
         dev.close()
+        printer.close()
     print(f"{dev.time:.1f} virtual seconds in {time.time() - t0:.1f} s", flush=True)
-    return 0
+    return halt_exit_code(dev)

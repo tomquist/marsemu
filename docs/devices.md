@@ -377,6 +377,47 @@ and a microinverter on each output, modelled as an MPP tracker because the
 firmware shapes the output like a PV panel and lets the inverter find the
 power. Register-level details are in `plant/b2500.py`.
 
+`--inverter-w` caps what each microinverter input draws, in W DC (AC is 4.5 %
+less), from the start-up sweep on. With 0, or `plant.inverters[k].connected =
+False`, nothing is connected: the output rests at 60 V and gives nothing. At its
+limit the model first moves to a lower voltage, as far as 16 V, then draws less
+than the reference allows; how a given real inverter behaves there is not known.
+
+`--temp` sets the pack, the ambient and both heatsinks. `B2500(...,
+heatsink_c=70)` or `(70, 25)` sets the heatsinks alone, `plant.heatsink_c`
+changes them while it runs. They do not warm up with the load.
+
+The front end's charge and discharge FETs gate the main pack: with one open,
+current still flows the other way (its body diode; assumed). With no pack to
+take or supply the power, PV backs off to what the outputs use, and the
+outputs get what PV leaves or go dead. Extension packs carry on. The MCU stays powered with the FETs open, although the pack
+then reads 0 A: how the real board feeds it is not known.
+
+At the ends of the battery the cell voltage runs away: up to 4.5 V at 3 % past
+full, down to 1.5 V at 2 % past empty (estimated slopes), so the cut-off
+voltages can be reached. After that the pack takes or gives nothing. The other
+devices' packs keep the older behaviour (voltage and SOC stop at 0 and 100 %
+while current still flows); `LfpPack(runaway=True)` turns it on for them,
+`runaway=False` off for a B2500.
+
+The front end also protects the pack by itself, with the thresholds and delays
+the firmware writes to it: cell voltage, temperature and current limits open the
+FETs, set the status and flag registers and release as the datasheet says
+(`afe_trips` in `status()`). In normal operation the firmware acts first: HMJ-2
+116 stops charging at 3.66 V and discharging at 2.58 V per cell, well before the
+3.80 V and 2.20 V it sets in the chip. The register layout is from the public
+datasheet (preliminary V0.9A) and fits the values that HMJ-2 110 and 116 write;
+other builds were not compared. Checked every 100 ms, so a short circuit takes
+that long, and over-currents release by timer or register, not by unplugging. Not modelled: the
+secondary over-voltage protection, the watchdog, power-down and pre-charge.
+`B2500(..., afe_protection=False)` turns the chip's protection off.
+
+Balancing takes charge out of the cells: the ones the firmware selects, or, as
+HMJ-2 110 and 116 set the chip up, every cell above 3.50 V. The current is
+small, about 5 mA per cell on average through the chip's own 260 Ω (typical
+value; the board's circuit is not known, `plant.bleed_ohm` changes it), so a
+spread of 1 % takes days to disappear.
+
 ```bash
 marsemu b2500 FIRMWARE.bin --pv 300,300 --load 200
 ```
@@ -391,9 +432,20 @@ marsemu b2500 FIRMWARE.bin --pv 300,300 --load 200
 | HMA V119–V220, V241–V255, HMJ V100 | `b2500-v2` | timers and PV charging (these builds have no CT support) |
 | HMB V121–V144 (v1 hardware) | `b2500-v1` | switched outputs and the PV2 pass-through relay |
 
+In v1 pass-through the PV2 panel hangs on output 2: its converter gets nothing,
+the PV2 voltage the firmware reads is the output's, and `status()` counts the
+panel's power once (`passthrough` says so). Whether the board's PV2 current
+sensor sees that power is not known; it reads 0 here.
+
 All of them start from the pack's state of charge: the profiles seed the
-settings record at 0x0803F000 the way the factory does, and the plant keeps
-the SOC there. Which ADC channel carries which signal depends on the build;
+settings record at 0x0803F000 the way the factory does, and the plant puts
+the SOC there. With `--state-dir` the packs' charge and temperature are kept in
+`packs.json` next to the flash, and the next run goes on from there unless
+`--soc` (or `--temp`) is given; the firmware's record is set to the same SOC.
+That is not quite a power cut: HMJ-2 116 does not store its SOC while it runs
+(none in 400 s and 4 %), so a real unit may come back with an older value.
+From Python, `B2500(pack=…)` starts from that pack and
+`B2500(…, resume=True)` prefers the saved one. Which ADC channel carries which signal depends on the build;
 `analysis/b2500.py` finds out from the image.
 
 **Commands right after the subscription.** For 3 s after it subscribes to
@@ -407,6 +459,13 @@ when the MCU restarts.
 batteries on the UART5 bus. The firmware reports them like real ones
 (connected flags, SOC averaged over all packs, energy summed, each pack's
 voltage, current and temperatures in `cd=26`).
+
+The packs share the current by capacity. An extension pack stops discharging
+below 2.60 V and charging above 3.65 V in any cell (assumed limits, near where
+the firmware stops the main pack), and the others take over its share; `fets` in
+`status()["ext"]` shows what it allows (1 discharge, 2 charge). Packs of
+different charge do not equalise through each other: what flows between them
+depends on the connection in the real device, which is not known.
 
 ## Saturn M microinverter (HMI)
 
@@ -531,6 +590,7 @@ Per-image results are in [`STATUS.md`](STATUS.md), generated by
 | Steering, phase detection, limits, schedules, MQTT/BLE | real control firmware | exact |
 | SOC, current limits, protections, MOSFETs (Venus) | real BMS firmware, measuring the pack model | exact given the cell model |
 | Battery front ends (KA495XX, SH36735, SH367309) | protocols from RE notes and disassembly, scaling measured against the firmware | high |
+| SH367309's own protections (B2500) | its public datasheet (preliminary V0.9A), checked against the thresholds HMJ-2 110 and 116 write; no real trip was compared | medium–high |
 | Venus inverter CAN protocols | captured from Micro v119/v116 in the emulator, RE notes | high |
 | Venus D MPPT, Venus A inverter + MPPT, Jupiter inverter/MPPT/BMS (models, without the firmware) | the control firmware's parsers and senders | medium–high |
 | MPPT board ADC mapping and scales, CAN set-up | the firmware's console (`adcshow`, `canshow`) with each channel fed its own value | high |
@@ -549,4 +609,4 @@ Per-image results are in [`STATUS.md`](STATUS.md), generated by
 | Settings memories (Venus I2C EEPROM, Venus E Mini SPI flash), the Mini's module power switch (PA1) | the firmware's bus transactions and drivers, checked by restarting with `cd=28` / `cd=61,rst=1` | high (behaviour); the exact parts are not known |
 | Power dynamics (grid-connect delay, slew, filters, losses, converter dynamics) | estimates | **calibrate against a real device** |
 | Microinverter MPP tracking on the B2500 outputs | generic sweep + perturb-and-observe | medium |
-| Cells (LFP OCV curve, resistance, thermal) | generic LFP data; the Venus E Mini's OCV from its control's SOC tables, plus an estimated rise at the end of charge | medium |
+| Cells (LFP OCV curve, resistance, thermal) | generic LFP data; the Venus E Mini's OCV from its control's SOC tables, plus an estimated rise at the end of charge; the B2500's voltages beyond 0 and 100 % are estimates | medium |

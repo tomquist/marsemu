@@ -342,12 +342,13 @@ class Emulator:
                     setattr(config, k, st[k])
 
     def save_state(self) -> None:
-        for dev in self.persist:              # devices with a file of their own
-            dev.save()
-        flash_path, mod_path = self._paths()
-        if not flash_path:
-            return
-        open(flash_path, "wb").write(self.machine.flash_bytes())
-        json.dump({"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
-                   "ssid": self.fc41d.cfg.ssid, "password": self.fc41d.cfg.password},
-                  open(mod_path, "w"), indent=1)
+        try:
+            for dev in self.persist:          # devices with a file of their own
+                dev.save()
+        finally:                              # the flash and the module's state do not depend on theirs
+            flash_path, mod_path = self._paths()
+            if flash_path:
+                open(flash_path, "wb").write(self.machine.flash_bytes())
+                json.dump({"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
+                           "ssid": self.fc41d.cfg.ssid, "password": self.fc41d.cfg.password},
+                          open(mod_path, "w"), indent=1)

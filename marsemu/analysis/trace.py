@@ -7,6 +7,10 @@ from unicorn import UC_HOOK_BLOCK
 class MmioTracer:
     """Logs every peripheral register access as ``t pc kind periph.reg size value``.
 
+    ``kind`` is ``r`` or ``w``, and ``rb`` or ``wb`` for a single bit accessed
+    through the bit-band alias: the line then shows the whole register (after
+    the write).  Transfers a DMA model makes by itself are not logged.
+
     Note: Unicorn reports the PC of the accessing instruction for MMIO, so
     the PC column is exact."""
 
@@ -20,7 +24,12 @@ class MmioTracer:
         if p.name in self.skip:
             return
         m = self.emu.machine
+        if self.f.closed:       # after the end of the run: e.g. the device's shutdown
+            return
         self.f.write(f"{m.clock.seconds:.6f} {m.pc:08x} {kind} {p.name}.{p.reg_name(off)} {size} {value:08x}\n")
+
+    def close(self) -> None:
+        self.f.close()
 
 
 class Coverage:

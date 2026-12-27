@@ -6,7 +6,7 @@ import pytest
 from marsemu.core.machine import Machine
 from marsemu.periph import stm32
 from marsemu.periph.ka495xx import Ka495xx, crc8
-from marsemu.plant.battery import LfpPack
+from marsemu.plant.battery import OVERCHARGE_MAX, OVERDISCHARGE_MAX, LfpPack
 from marsemu.plant.canbus import CanBus, Frame, Node, frame_bits
 from marsemu.plant.cosim import CoSim
 from marsemu.plant.venus3 import VenusMicro
@@ -705,3 +705,45 @@ def test_closing_a_venus_d_releases_its_ethernet_port():
     v.close()
     with socket.socket() as s:
         s.bind(("127.0.0.1", port))
+
+
+def test_runaway_pack_leaves_its_voltage_range_and_conserves_charge():
+    for soc, amps, cutoff in ((0.99, 20.0, 3.65), (0.01, -20.0, 2.0)):
+        p = LfpPack(cells_n=14, capacity_ah=50.0, soc=soc, runaway=True)
+        crossed = None
+        for k in range(3600):
+            p.step(1.0, amps)
+            v = p.max_cell_v() if amps > 0 else p.min_cell_v()
+            if crossed is None and (v > cutoff if amps > 0 else v < cutoff):
+                crossed = p.charged_ah + p.discharged_ah
+        assert crossed is not None and crossed < 0.03 * 50, "the cut-off is within a few % of the end"
+        assert p.current_a == 0 and p.current_for_power(amps * 50) == 0, "then it takes, or gives, no more"
+        assert 0.0 <= p.soc <= 1.0
+        moved = sum((c.soc + c.over - soc) * c.capacity_ah for c in p.cells) / 14
+        assert abs(moved - (p.charged_ah - p.discharged_ah)) < 1e-9
+        for k in range(600):                          # and recovers the other way
+            p.step(1.0, -amps / 2)
+        assert p.current_a == -amps / 2 and all(c.over == 0 for c in p.cells) and 2.8 < p.voltage / 14 < 3.6
+
+
+def test_a_weak_cell_ends_the_discharge_of_a_runaway_pack():
+    p = LfpPack(cells_n=14, capacity_ah=50.0, soc=0.5, runaway=True)
+    p.cells[3].soc = 0.05
+    for k in range(3600):
+        p.step(1.0, -20.0)
+    assert p.current_a == 0 and p.min_cell_v() < 2.0 and p.soc > 0.35
+
+
+def test_pack_without_runaway_is_unchanged():
+    p = LfpPack(cells_n=14, capacity_ah=50.0, soc=1.0)
+    p.step(3600.0, 20.0)
+    assert p.current_a == 20.0 and p.soc == 1.0 and p.can_charge and p.ocv == pytest.approx(14 * 3.6)
+
+
+def test_a_long_step_ends_at_the_runaway_limit():
+    for soc, amps, room in ((0.99, 20, 0.04), (0.01, -20, 0.01 + OVERDISCHARGE_MAX)):
+        p = LfpPack(cells_n=14, capacity_ah=50.0, soc=soc, runaway=True)
+        p.step(3600, amps)
+        moved = p.charged_ah if amps > 0 else p.discharged_ah
+        assert moved == pytest.approx(room * 50, abs=1e-6) and abs(p.current_a) == pytest.approx(moved)
+        assert abs(p.cells[0].over) == pytest.approx(OVERCHARGE_MAX if amps > 0 else OVERDISCHARGE_MAX)
