@@ -58,13 +58,26 @@ How exact the DMA, the ADC and the serial blocks are:
 * **DMA to a peripheral**: the model on the other end gets a transfer's bytes at
   its start (circular channels: half a buffer at a time), and the half and
   complete flags come after the bus time. The remaining count reads 0 from the
-  start, in circular mode the start of the current half. Peripherals that report
+  start, in circular mode its value at the start of the current half. Peripherals that report
   no bus time complete at once; circular transfers to them are paced at an
   assumed 10 µs per item.
 * **SPI**: 8-bit frames as a master. A receive DMA channel gets what the
   transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
   gives; transmit DMA waits for its request bit. Frames the CPU writes to the
   data register take no time.
+* **UART transmit**: bytes the CPU writes to the data register arrive at once and
+  leave TXE and TC set, so polled and interrupt-driven senders take no time. With
+  DMA the flags come after the bytes' time on the line, but the other end has the
+  whole block from the start (see DMA above). Replies can therefore come earlier than
+  on a real bus, and RS-485 turnaround timing can't be judged.
+* **UART receive**: bytes arrive at the baud rate, but one that finds the
+  previous byte unread waits (as with flow control) instead of being lost, and so do
+  bytes that arrive while the receiver is off. `uart.rx_overruns` counts the
+  bytes that found the previous one unread, where a real unit would have lost data.
+  `uart.strict_rx = True` loses them and sets ORE (ORE semantics from memory);
+  bytes for a switched-off receiver still wait. With the FIFO mode of the newer
+  STM32 USARTs on, bytes always wait and aren't counted, as the 8-byte FIFO is
+  not modelled.
 * **ADC**: a sequence converts at once, and a continuous one is refreshed every
   millisecond. On the N32G45x the end-of-conversion, injected and analog
   watchdog interrupts work, and a group can be triggered by a timer's update

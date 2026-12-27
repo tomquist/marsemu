@@ -295,3 +295,44 @@ def test_n32_adc_trigger_fills_a_dma_buffer_at_the_timers_rate():
     assert d.read32(0x08 + 0x50 + 4) == 1                  # nothing before the first trigger
     pass_time(m, 1)
     assert d.read32(0) >> 16 & 2
+
+
+# ------------------------------------------------------------------ USART receive
+def _receiver(m, strict, cr1_extra=0):
+    u = m.bus.get("USART1")
+    u.strict_rx = strict
+    u.write32(u.O_CR1, u.CR1_UE | u.CR1_RE | 0x20 | cr1_extra)
+    u.inject(b"ABCD")
+    pass_time(m, 10 * u.byte_cycles())
+    return u
+
+
+def _read_all(m, u):
+    out = b""
+    while u.read32(u.O_STS) & u.RXNE:
+        out += bytes([u.read32(u.O_RDR) & 0xFF])
+        pass_time(m, u.byte_cycles())
+    return out
+
+
+def test_unread_uart_bytes_wait_and_are_counted():
+    u = _receiver(m := n32(), strict=False)
+    assert u.rx_overruns == 1 and not u.read32(u.O_STS) & u.ORE
+    pass_time(m, 50 * u.byte_cycles())
+    assert u.rx_overruns == 1                              # once per byte
+    assert _read_all(m, u) == b"ABCD" and u.rx_overruns == 1
+
+
+def test_strict_uart_loses_unread_bytes_and_sets_ore():
+    for m in (n32(), g4()):
+        u = _receiver(m, strict=True)
+        assert u.rx_overruns == 3 and u.read32(u.O_STS) & u.ORE and not u.rx
+        assert any(u.level().values())
+        if u.O_RDR != u.O_TDR:
+            u.write32(u.O_ICR, 0x8)                        # ORECF
+        assert _read_all(m, u) == b"A" and not u.read32(u.O_STS) & u.ORE
+        u.inject(b"EF")
+        pass_time(m, u.byte_cycles())
+        assert u.read32(u.O_RDR) == ord("E")               # and it goes on
+    u = _receiver(m := g4(), strict=True, cr1_extra=1 << 29)
+    assert u.rx_overruns == 0 and _read_all(m, u) == b"ABCD"   # FIFO mode: bytes wait

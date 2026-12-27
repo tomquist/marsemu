@@ -401,6 +401,12 @@ class Usart(Base):
         self.dma_rx = None
         self.tx_total = 0
         self.rx_total = 0
+        #: lose a byte that arrives while the previous one is unread and set ORE, as
+        #: the hardware does; off, such bytes wait on the line
+        self.strict_rx = False
+        #: bytes that found the previous one unread (held, or lost with strict_rx)
+        self.rx_overruns = 0
+        self._held = False
         #: fallback peripheral-clock divider when the RCC is not the N32 model (see pclk)
         self.pclk_div = 1 if name in self.APB2_UARTS else 2
         super().__init__(machine, name, base)
@@ -491,12 +497,18 @@ class Usart(Base):
     # -- receive side ----------------------------------------------------
     def inject(self, data: bytes) -> None:
         """Queue bytes to be received by the MCU at line speed."""
+        if not self.rx:
+            self._held = False
         self.rx.extend(data)
         self._schedule_rx()
 
     def rx_enabled(self) -> bool:
         c1 = self.regs.get(self.O_CR1, 0)
         return bool(c1 & self.CR1_UE) and bool(c1 & self.CR1_RE)
+
+    def rx_fifo(self) -> bool:
+        """Whether a receive FIFO takes bytes beyond the first (only on newer STM32 USARTs)."""
+        return False
 
     def _schedule_rx(self) -> None:
         if self.rx and self.rx_event is None and self.rx_enabled():
@@ -512,14 +524,22 @@ class Usart(Base):
             dma.push(b)
             self.rx_total += 1
         else:
-            if self.regs.get(self.O_STS, 0) & self.RXNE:
+            unread = self.regs.get(self.O_STS, 0) & self.RXNE and not self.rx_fifo()
+            if unread and not self._held:
+                self.rx_overruns += 1
+            if self.regs.get(self.O_STS, 0) & self.RXNE and not (unread and self.strict_rx):
                 # previous byte not consumed: hold the line (flow control)
+                self._held = True
                 self.rx_event = self.m.clock.after(self.byte_cycles(), self._rx_byte, self.name + "-rx")
                 return
+            self._held = False
             b = self.rx.popleft()
-            self.rx_total += 1
-            self.regs[self.O_RDR] = b
-            self._set(self.RXNE)
+            if unread:
+                self._set(self.ORE)
+            else:
+                self.rx_total += 1
+                self.regs[self.O_RDR] = b
+                self._set(self.RXNE)
         if self.rx:
             self.rx_event = self.m.clock.after(self.byte_cycles(), self._rx_byte, self.name + "-rx")
         else:

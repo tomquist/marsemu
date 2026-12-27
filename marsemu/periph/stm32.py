@@ -240,6 +240,9 @@ class UsartV2(n32.Usart):
 
     RXFT, TXFT = 1 << 26, 1 << 27
 
+    def rx_fifo(self) -> bool:
+        return bool(self.regs.get(self.O_CR1, 0) & (1 << 29))
+
     def _fifo_flags(self, v):
         # FIFO mode: our receive "FIFO" holds one byte, so the RX threshold
         # flag follows RXFNE and the TX threshold flag follows TXFNF

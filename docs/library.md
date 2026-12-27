@@ -91,6 +91,10 @@ Useful objects: `emu.machine` (CPU, memory, `clock`, `nvic`, `bus` with every
 peripheral by name), `emu.fc41d` (module state, `transcript`, `certs`, `mqtt`
 sessions), `emu.consoles` (text printed on each UART).
 
+A UART keeps received bytes the firmware is too slow for.
+`emu.machine.bus.get("USART2").rx_overruns` counts them, and `strict_rx = True` on
+the same object loses them with an overrun error, as the chip does.
+
 ## Extending: board models
 
 Board models plug into the peripheral models without touching the core:
