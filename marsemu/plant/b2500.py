@@ -29,12 +29,19 @@ Read from the firmware (HMA V232):
   or makes it follow a synthetic PV curve (MPP at 35.2 V), so that the
   microinverter's own MPP tracker settles at the wanted power; the inverter is
   modelled with a perturb-and-observe tracker for that reason.
+
+The SH367309's FETs gate the main pack by the sign of its current: with the
+charge FET open it can still discharge and the other way round, through the
+body diode of the open FET (assumed: the usual back-to-back pair).  With no
+pack to take or supply the power, the PV converters back off to what the
+outputs use, and the outputs get what the PV leaves.  The MCU stays powered
+whatever the FETs do; how the real board feeds it then is not known.
 """
 from __future__ import annotations
 
 import logging
 import math
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from ..periph.sh367309 import Sh367309
 from .battery import LfpPack
@@ -147,18 +154,27 @@ class PvConverter:
             # backs off towards open circuit
             p_max = self.i_lim * v_batt / self.efficiency
             if tv * ti > p_max:
-                lo, hi = max(tv, arr.vmp), arr.voc
-                for _ in range(30):
-                    mid = (lo + hi) / 2
-                    if mid * arr.current(mid) > p_max:
-                        lo = mid
-                    else:
-                        hi = mid
-                tv = hi
-                ti = arr.current(tv)
+                tv, ti = self._backed_off(tv, p_max)
         k = 1 - math.exp(-dt / self.tau)
         self.v += (tv - self.v) * k
         self.i += (ti - self.i) * k
+
+    def _backed_off(self, v: float, p_max: float) -> Tuple[float, float]:
+        """The operating point above ``v`` and the MPP where the array gives ``p_max``."""
+        arr = self.array
+        lo, hi = max(v, arr.vmp), arr.voc
+        for _ in range(30):
+            mid = (lo + hi) / 2
+            if mid * arr.current(mid) > p_max:
+                lo = mid
+            else:
+                hi = mid
+        return hi, arr.current(hi)
+
+    def curtail(self, dc_w: float) -> None:
+        """The bus takes no more than ``dc_w`` from this converter."""
+        if self.dc_power > dc_w:
+            self.v, self.i = self._backed_off(self.v, dc_w / self.efficiency)
 
     @property
     def power(self) -> float:
@@ -284,9 +300,10 @@ class OutputStage:
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         self.i_lim = max(0.0, ((dac - zero) * 5.9 + 5) / 1000 + self.offset_a)
 
-    def step(self, dt: float) -> None:
+    def step(self, dt: float, dc_max: float = math.inf) -> None:
+        """``dc_max``: what the battery bus can supply, W."""
         inv = self.inv
-        if not self.enabled:
+        if not self.enabled or dc_max <= 0:
             self.powered_s = 0.0
             self.i = 0.0
             self.v *= math.exp(-dt / 0.5)             # input capacitors discharge
@@ -306,6 +323,7 @@ class OutputStage:
         d = self.slew * dt
         self.i += max(-d, min(d, want - self.i))
         self.v = v
+        self.i = min(self.i, dc_max * self.efficiency / v) if v > 0 else self.i
         inv.track(dt, self.v * self.i)
         if self.powered_s >= inv.start_s and inv.starved(dt, self.v * self.i):
             self.powered_s = 0.0                      # disconnected: restart sequence
@@ -341,10 +359,11 @@ class SwitchedOutput:
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         pass
 
-    def step(self, dt: float, v_batt: float = 0.0) -> None:
+    def step(self, dt: float, v_batt: float = 0.0, dc_max: float = math.inf) -> None:
+        """``dc_max``: what the battery bus can supply, W (pass-through does not use it)."""
         inv = self.inv
         arr = self.passthrough if self.passthrough is not None and self.passthrough.isc > 0 else None
-        source = "pv" if arr is not None else ("battery" if self.battery_on else None)
+        source = "pv" if arr is not None else ("battery" if self.battery_on and dc_max > 0 else None)
         if source != self._source:
             self._source = source
             self.powered_s = 0.0
@@ -369,6 +388,7 @@ class SwitchedOutput:
             self.v = v_batt
             target = inv.max_w if self.powered_s >= inv.start_s else 0.0
             self.p += max(-self.ramp * dt * 4, min(self.ramp * dt, target - self.p))
+            self.p = min(self.p, dc_max)
             self.i = self.p / v_batt if v_batt else 0.0
         inv.p_dc = self.p
         if source == "pv":
@@ -565,16 +585,32 @@ class B2500Plant:
         vb = self.pack.voltage
         for c in self.pv:
             c.step(dt, vb)
-        for o in self.out:
-            o.step(dt, vb) if self.v1 else o.step(dt)
-        # the battery FETs gate everything (BSTATUS3 bit 0 discharge, bit 1 charge)
-        p = sum(c.dc_power for c in self.pv) + sum(o.dc_power for o in self.out) - self.STANDBY_W
+        solar = sum(c.dc_power for c in self.pv)
+        # no pack to discharge: the outputs share what the PV leaves
+        spare = math.inf if self._packs(charge=False) else max(0.0, solar - self.STANDBY_W)
+        for k, o in enumerate(self.out):
+            dc_max = spare / (len(self.out) - k)
+            o.step(dt, vb, dc_max) if self.v1 else o.step(dt, dc_max)
+            spare += o.dc_power
+        used = self.STANDBY_W - sum(o.dc_power for o in self.out)
+        if solar > used and not self._packs(charge=True):
+            for c in self.pv:                         # no pack to charge: the converters back off to what is used
+                c.curtail(c.dc_power * used / solar)
+            solar = used
+        p = solar - used
         # packs in parallel share the bus power by capacity (the main pack's share is what its front end sees)
-        packs = [self.pack] + self.ext_packs
-        total_ah = sum(q.capacity_ah for q in packs)
-        for q in packs:
-            q.step(dt, q.current_for_power(p * q.capacity_ah / total_ah))
+        live = self._packs(charge=p > 0)
+        total_ah = sum(q.capacity_ah for q in live)
+        for q in [self.pack] + self.ext_packs:
+            q.step(dt, q.current_for_power(p * q.capacity_ah / total_ah) if any(q is x for x in live) else 0.0)
         self._refresh_adc()
+
+    def _packs(self, charge: bool) -> List[LfpPack]:
+        """The packs current can flow into (``charge``) or out of: the main pack
+        by its front end's FETs (BSTATUS3 bit 0 discharge, bit 1 charge); the
+        extension packs' own FETs are not modelled, they are always on."""
+        gate = self.afe.fets() & (2 if charge else 1)
+        return ([self.pack] if gate else []) + self.ext_packs
 
     # -- user side
     def set_pv(self, watts: Sequence[float]) -> None:

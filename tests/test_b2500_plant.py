@@ -120,3 +120,79 @@ def test_v1_record_takes_the_soc_and_keeps_its_checksum():
         assert rec[0x12] == 1 and rec[0x14] == 60
         total = sum(struct.unpack_from("<%dH" % (HMB_RECORD_SIZE // 2), rec))
         assert struct.unpack_from("<I", rec, HMB_RECORD_SIZE)[0] == (~total if complement else total) & 0xFFFFFFFF
+
+
+# -- the front end's FETs (CONF bit 5 discharge, bit 4 charge)
+DSG, CHG = 0x20, 0x10
+
+
+def test_both_fets_are_on_after_reset():
+    from marsemu.periph.sh367309 import Sh367309
+    chip = Sh367309()
+    assert chip.fets() == 3
+    chip.regs[0x40] = 0
+    chip.soft_reset()
+    assert chip.fets() == 3
+
+
+@pytest.mark.parametrize("conf", [0, DSG, CHG, DSG | CHG])
+def test_fets_gate_the_pack_by_the_sign_of_the_current(b2500_bench, conf):
+    # PV only
+    b = b2500_bench(pv=[300, 200])
+    b.afe_write(0x40, conf)
+    b.pins(6, 7)
+    b.run(5)
+    pv = sum(b.plant.status()["pv_w"])
+    if conf & CHG:
+        assert b.pack.current_a > 9 and pv == pytest.approx(500, abs=1)
+    else:
+        assert b.pack.current_a == 0 and pv == pytest.approx(4 / 0.97, abs=0.2), "PV backs off to the standby power"
+        assert all(c.v > c.array.vmp for c in b.plant.pv)
+    # outputs only
+    b = b2500_bench()
+    b.afe_write(0x40, conf)
+    b.output_ma(5000)
+    b.pins(14, 15)
+    b.run(60)
+    st = b.plant.status()
+    if conf & DSG:
+        assert b.pack.current_a < -10 and min(st["out_w"]) > 250
+    else:
+        assert b.pack.current_a == 0 and st["out_w"] == [0, 0] and max(st["out_v"]) < 0.1 and st["ac_w"] == 0
+
+
+@pytest.mark.parametrize("profile", ["b2500-v1", "b2500-v3"])
+def test_with_the_fets_open_pv_feeds_the_outputs_directly(b2500_bench, profile):
+    b = b2500_bench(profile, pv=[300, 0])
+    b.afe_write(0x40, 0)
+    b.output_ma(8000)
+    b.pins(6, 14, 15)
+    b.run(60)
+    p = b.plant
+    out = sum(o.power for o in p.out)
+    assert out > 200 and b.pack.current_a == 0
+    assert b.bus_power() == pytest.approx(0, abs=0.01), "PV * eff = outputs / eff + standby"
+    b.plant.set_pv([0, 0])                            # and without PV they collapse
+    b.run(5)
+    assert sum(o.power for o in p.out) == 0 and max(o.v for o in p.out) < 0.1
+
+
+def test_closing_the_fets_again_resumes(b2500_bench):
+    b = b2500_bench(pv=[300, 0])
+    b.pins(6)
+    b.afe_write(0x40, 0)
+    b.run(2)
+    assert b.afe_read(0x45, 3)[0] & 0xC3 == 0, "no direction bit while nothing flows"
+    b.afe_write(0x40, 0x30)
+    b.run(2)
+    assert b.plant.status()["pv_w"][0] == pytest.approx(300, abs=1) and b.pack.current_a > 5
+
+
+def test_extension_packs_carry_on_when_the_main_pack_is_cut_off(b2500_bench):
+    b = b2500_bench(extension_packs=[pack()], pv=[300, 0])
+    b.pins(6)
+    b.afe_write(0x40, 0)
+    b.run(5)
+    ext = b.plant.ext_packs[0]
+    assert b.pack.current_a == 0 and ext.current_a > 5
+    assert ext.voltage * ext.current_a == pytest.approx(300 * 0.97 - 4, abs=2)

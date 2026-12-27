@@ -63,6 +63,7 @@ class Sh367309(I2cDevice):
         #: charge/discharge state detection voltage across the sense resistor, V
         self.state_v = 200e-6
         self._dir = 0
+        self._update_fets()                          # CONF resets with both FETs on
 
     # -- measurements
     def set16(self, reg: int, value: int) -> None:

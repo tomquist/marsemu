@@ -377,6 +377,13 @@ and a microinverter on each output, modelled as an MPP tracker because the
 firmware shapes the output like a PV panel and lets the inverter find the
 power. Register-level details are in `plant/b2500.py`.
 
+The front end's charge and discharge FETs gate the main pack: with one open,
+current still flows the other way (its body diode; assumed). With no pack to
+take or supply the power, PV backs off to what the outputs use, and the
+outputs get what PV leaves or go dead. Extension packs carry on, their own FETs
+are not modelled. The MCU stays powered with the FETs open, although the pack
+then reads 0 A: how the real board feeds it is not known.
+
 ```bash
 marsemu b2500 FIRMWARE.bin --pv 300,300 --load 200
 ```
