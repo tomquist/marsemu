@@ -624,6 +624,8 @@ class RtcG4(n32.Rtc):
             self._wkup_g4()
         if off in (0x18, 0x40, 0x48):
             self._arm_alarms()
+        if off == 0x18:
+            self.update_irq()
 
     def _wkup_g4(self):
         if self.wkup_ev:

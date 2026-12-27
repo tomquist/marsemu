@@ -158,8 +158,12 @@ def run_lockstep(sims, seconds: float, until: Optional[Callable[[], bool]] = Non
     if lead._open is None and any(abs(s.now - t0) > 1e-9 for s in sims):
         raise ValueError("co-simulations are at different times: "
                          + ", ".join(f"{s.now:.3f}" for s in sims))
+    if any(s._open != lead._open for s in sims):
+        raise ValueError("a co-simulation was stopped in mid-slice: finish it with the ones it ran with first")
     step = slice_s or min(s.slice_s for s in sims)
     end = t0 + seconds
+    if not t0 < end - 1e-12:
+        return "time"               # nothing runs: what halted stays so
     again = [s for s in sims if s.halted]
     for s in sims:
         s.halted = None
@@ -192,9 +196,9 @@ def run_lockstep(sims, seconds: float, until: Optional[Callable[[], bool]] = Non
                 # make anything outside (a real Wi-Fi module, a broker)
                 # look slow to the firmware and trip its timeouts.
                 lead._wall0 = _time.monotonic() - lead.now
-        if until is not None and until():
-            return "condition"
         halted = [s for s in sims if s.halted]
+        if until is not None and until() and not any(s.raise_on_halt for s in halted):
+            return "condition"
         if halted:
             if any(s in again or s.raise_on_halt for s in halted):
                 raise DeviceHalted(halted[0].halted)

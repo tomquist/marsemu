@@ -185,3 +185,22 @@ def test_cortex_m_only_options_say_so_on_a_c28x(capsys):
     DebugTools(emu, args, SimpleNamespace(close=lambda: None)).finish()
     out = capsys.readouterr().out
     assert "nothing unmodelled" not in out and "Cortex-M" in out
+
+
+def test_gdb_connection_that_breaks_leaves_no_debugger(monkeypatch):
+    g = GdbServer(Cpu(COUNT), 0)
+    near, far = socket.socketpair()
+
+    class Listener:
+        setsockopt = bind = listen = lambda self, *a: None
+        accept = lambda self: (near, None)
+
+    def reset():
+        assert g.m.debugger
+        raise ConnectionResetError
+    monkeypatch.setattr("marsemu.analysis.gdbstub.socket.socket", lambda *a: Listener())
+    g._recv_packet = reset
+    with pytest.raises(ConnectionResetError):
+        g.serve()
+    assert not g.m.debugger and near.fileno() == -1
+    far.close()

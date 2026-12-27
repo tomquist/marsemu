@@ -4,7 +4,7 @@ import struct
 
 from marsemu.core.machine import Machine
 from marsemu.periph import stm32
-from test_core import boot, make, thumb
+from test_core import boot, m_reg, make, thumb
 from test_debug_options import b2500  # noqa: F401 - fixture
 from test_halts import device
 
@@ -57,3 +57,24 @@ def test_cli_report(b2500, capsys):     # noqa: F811
     prog = thumb(0x4801, 0x6801, 0xE7FE, 0xBF00) + struct.pack("<I", 0x70000000)
     assert b2500(prog, "-t", "0.1", "--report-unmodelled") == 0
     assert "unmapped memory 0x70000000: read, first at t=0.000 pc=0x08000402" in capsys.readouterr().out
+
+
+def test_debugger_reads_do_not_count_and_aligned_words_in_gaps_do():
+    m, img = make(b"")
+    tsc = m.bus.get("TSC").base
+    img[0x400:0x400 + 8] = thumb(0x4801, 0x6801, 0xE7FE, 0xBF00)      # ldr r0,=TSC ; ldr r1,[r0] ; b .
+    img[0x408:0x40C] = struct.pack("<I", tsc)
+    boot(m, img)
+    m.run(cycles=400)
+    m.bus.read(tsc)                                     # as GDB reads it
+    assert [e["count"] for e in m.bus.unmodelled() if e["kind"] == "register"] == [1]
+
+    m = Machine()
+    stm32.build_g4(m, uid=bytes(12))
+    vref = m.bus.get("VREFBUF")
+    gap = vref.base + vref.size + 0x20
+    m.write(0x20001000, thumb(0x6801, 0x6001, 0xE7FE))                # ldr r1,[r0] ; str r1,[r0] ; b .
+    m.rw(m_reg("r0"), gap)
+    m.running = True
+    m.uc.emu_start(0x20001001, 0, count=2)
+    assert [(e["address"], e["access"]) for e in m.bus.unmodelled()] == [(gap, "read"), (gap, "write")]

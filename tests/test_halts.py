@@ -8,7 +8,7 @@ import urllib.request
 import pytest
 
 from marsemu.plant.b2500 import B2500
-from marsemu.plant.cosim import CoSim, DeviceHalted
+from marsemu.plant.cosim import CoSim, DeviceHalted, run_lockstep
 from test_core import BASE, boot, make, thumb
 
 IWDG = 0x40003000
@@ -230,3 +230,57 @@ def test_session_shows_the_halt_and_logs_an_alarm(tmp_path, monkeypatch):
     assert snap["snapshot"]["mcu"]["halted"]["name"] == "control" and snap["snapshot"]["mcu"]["resets"] == 0
     assert sum(e["ch"] == "ALARM" for e in snap["events"]) == 3      # two faults and the halt
     s.stop()
+
+
+def test_the_same_fault_after_a_reset_is_a_new_event():
+    m, img = make(UDF, {3: BASE + 0x500})
+    # HardFault handler: SCB->AIRCR = VECTKEY | SYSRESETREQ
+    img[0x500:0x510] = thumb(0x4801, 0x4902, 0x6001, 0xE7FE) + struct.pack("<II", 0xE000ED0C, 0x05FA0004)
+    boot(m, img)
+    seen = []
+    m.event_hooks.append(lambda e: seen.append(e["kind"]))
+    m.run(cycles=200_000)
+    assert seen[:5] == ["fault", "reset", "fault", "reset", "fault"]
+
+
+def test_locked_up_cpu_without_a_watchdog_stays_so_until_a_reset():
+    m, img = make(UDF, {2: BASE + 0x600})               # no HardFault handler, but one for the NMI
+    img[0x600:0x604] = SPIN + SPIN
+    boot(m, img)
+    assert "no HardFault handler" in m.run(cycles=1000)
+    m.nvic.set_pending(2)
+    assert "no HardFault handler" in m.run(cycles=1000)
+    assert m.pc != BASE + 0x600 and m.nvic.irq_count[2] == 0
+    m.write(BASE + 0x400, SPIN)
+    m.uc.ctl_flush_tb()
+    m.request_reset("pin")
+    assert m.run(cycles=1000) == "time"
+
+
+def test_running_for_no_time_keeps_the_halt():
+    d = device(UDF, UDF)
+    d.run(1.0)
+    assert d.sim.run(0) == "time" and d.status()["halted"]
+    with pytest.raises(DeviceHalted):
+        d.run(1.0)
+
+
+def test_raise_on_halt_also_when_the_condition_is_met():
+    d = device(UDF, UDF)
+    assert d.sim.run(1.0, until=lambda: True) == "condition"
+    d = device(UDF, UDF)
+    d.sim.raise_on_halt = True
+    with pytest.raises(DeviceHalted):
+        d.sim.run(1.0, until=lambda: True)
+
+
+def test_lockstep_refuses_devices_stopped_in_different_slices():
+    a, b = device(SPIN), device(SPIN)
+    m = a.control.machine
+    m.clock.after_ms(5, lambda: m.stop("quit"))
+    assert a.sim.run(0.1) == "quit"
+    with pytest.raises(ValueError, match="mid-slice"):
+        run_lockstep([a.sim, b.sim], 0.1)
+    a.sim.run(0.02 - a.sim.now)
+    b.sim.run(a.sim.now)
+    assert run_lockstep([a.sim, b.sim], 0.1) == "time"

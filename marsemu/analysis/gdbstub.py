@@ -103,21 +103,23 @@ class GdbServer:
         self.conn, _ = srv.accept()
         log.warning("gdb connected")
         self.m.debugger = True
-        while True:
-            pkt = self._recv_packet()
-            if pkt is None:
-                break
-            reply = self.handle(pkt)
-            if reply is False:
-                break
-            if reply is not None:
-                self._send(reply)
-        self._clear()
-        self.m.debugger = False
         try:
-            self.conn.close()
-        except OSError:
-            pass
+            while True:
+                pkt = self._recv_packet()
+                if pkt is None:
+                    break
+                reply = self.handle(pkt)
+                if reply is False:
+                    break
+                if reply is not None:
+                    self._send(reply)
+        finally:                                    # also when the connection breaks
+            self.m.debugger = False
+            self._clear()
+            try:
+                self.conn.close()
+            except OSError:
+                pass
 
     def handle(self, p: str):
         m = self.m

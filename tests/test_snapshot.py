@@ -6,6 +6,7 @@ import pytest
 from marsemu.core.machine import Machine
 from marsemu.periph import n32g45x, stm32
 from test_debug_options import Cpu, gdb  # noqa: F401 - fixture
+from test_core import boot, make, thumb
 from test_halts import SPIN
 
 
@@ -106,3 +107,11 @@ def test_snapshot_leaves_a_running_timer_alone(build):
     names = {off: tim.reg_name(off) for off in (0x10, 0x24)}
     assert regs[names[0x24]] == 500 and regs[names[0x10]] & 3 == 3
     assert {off: tim.read32(off) for off in names} == {off: regs[n] for off, n in names.items()}
+
+
+def test_shcsr_shows_the_active_exceptions():
+    m, img = make(thumb(0xE7FE))
+    boot(m, img)
+    m.nvic.active.append(14)
+    shcsr = m.nvic.snapshot()["regs"]["SHCSR"]
+    assert shcsr == m.nvic.read32(0xE000ED24 - m.nvic.base) == 0x400

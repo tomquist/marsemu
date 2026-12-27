@@ -198,13 +198,13 @@ class Bus:
 
     def note(self, p: Peripheral, off: int, access: str, value: int) -> None:
         """Record that the CPU used a register nothing models."""
+        h = p.handled
+        if access != "poll" and (h is True or off in h or not self.m.running):
+            return          # given meaning elsewhere, or not the CPU (DMA, a debugger)
         rec = self._unmodelled.get((p.name, off, access))
         if rec is not None:
             rec["count"] += 1
             return
-        h = p.handled
-        if access != "poll" and (h is True or off in h or not self.m.running):
-            return          # given meaning elsewhere, or not the CPU (DMA, a debugger)
         pc = self.m.pc
         self._unmodelled[p.name, off, access] = {
             "kind": "poll" if access == "poll" else "register", "peripheral": p.name, "register": p.reg_name(off),
@@ -410,3 +410,10 @@ class _Splitter(Peripheral):
             self.m.bus.note(self, off & ~3, "write", value)
         else:
             p.write(self.base + off - p.base, size, value)
+
+    # aligned words come here directly
+    def read32(self, off):
+        return self.read(off, 4)
+
+    def write32(self, off, value):
+        self.write(off, 4, value)

@@ -366,7 +366,9 @@ class Machine:
         """Record an event; an immediate repeat (a halted CPU that is run
         again, a fault handler that returns to the fault) only counts up."""
         if kind != "reset":
-            for e in list(self.events)[-2:]:
+            for e in reversed(list(self.events)[-2:]):
+                if e["kind"] == "reset":
+                    break
                 if e["kind"] == kind and e["reason"] == reason:
                     e["count"] = e.get("count", 1) + 1
                     return
@@ -392,6 +394,8 @@ class Machine:
             self.uc.emu_stop()
         else:
             log.error("fatal: %s", reason)
+            if self.fault_policy != "stop" and not self.debugger:
+                self._locked = reason
             self.stop(reason)
 
     def _unlock(self) -> None:

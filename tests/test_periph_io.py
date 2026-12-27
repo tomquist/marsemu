@@ -392,3 +392,18 @@ def test_n32_adc_trigger_in_one_pulse_mode_comes_once():
         m, t, at = _conversions("TIM3", 4, (0x04, 2 << 4), (0x0C, dinten), (0x00, 8))
         pass_time(m, 5000)
         assert at() == [1000], dinten
+
+
+def test_circular_spi_dma_goes_on_with_the_half_that_waited():
+    m = n32()
+    spi, got = m.bus.get("SPI1"), []
+    spi.device = type("Dev", (), {"xfer": lambda self, b: got.append(b) or 0xFF})()
+    m.write(RAM, b"ABCD")
+    spi.write32(0x04, 2)
+    dma_setup(m, 3, 0x80 | 0x20 | 0x10 | 1, 4, SPI1_DAT, RAM)
+    spi.write32(0x04, 0)                                   # requests off during the first half
+    pass_time(m, 10 * spi.frame_cycles())
+    assert bytes(got) == b"AB"
+    spi.write32(0x04, 2)
+    pass_time(m, 2 * spi.frame_cycles())
+    assert bytes(got[:6]) == b"ABCDAB"

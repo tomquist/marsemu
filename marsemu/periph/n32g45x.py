@@ -599,6 +599,7 @@ class DmaChannel:
         self.gen = 0
         self._sink = None
         self._waiting = False
+        self._first = 0             # item a waiting transfer goes on from
 
     def cfg(self) -> int:
         return self.dma.regs.get(self.off, 0)
@@ -731,9 +732,9 @@ class DmaChannel:
         self._waiting = False
 
     def request(self) -> None:
-        """The peripheral turned its transmit requests on: start a transfer that waits for them."""
+        """The peripheral turned its transmit requests on: go on with a transfer that waits for them."""
         if self._waiting:
-            self._send()
+            self._send(self._first)
 
     #: bus time per item of a circular transfer to a peripheral model that reports none (assumed)
     PACE_US = 10
@@ -752,7 +753,7 @@ class DmaChannel:
         else:
             data = bytes(self.dma.m.read(self.maddr + i * step, 1)[0] for i in range(first, end))
         delay = self._sink(self, data)
-        self._waiting = delay is None
+        self._waiting, self._first = delay is None, first
         if delay is None:
             return
         gen = self.gen
@@ -1858,6 +1859,8 @@ class Rtc(Base):
             self._wkup()
         if off in (0x08, 0x1C, 0x20):
             self._arm_alarms()
+        if off == 0x08:                             # an interrupt turned on for a flag that is up
+            self.update_irq()
 
     def _init_mode(self, on: bool) -> None:
         """INIT is about to change to ``on``: take the calendar into the registers, or set it."""

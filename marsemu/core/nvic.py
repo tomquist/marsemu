@@ -317,7 +317,8 @@ class Nvic(Peripheral):
         """The core registers firmware uses, and the exceptions by name."""
         regs = {"SYST_CSR": self.st_ctrl | (0x10000 if self.st_countflag else 0), "SYST_RVR": self.st_load,
                 "SYST_CVR": self._st_val(), "ICSR": self._icsr(), "VTOR": self.vtor,
-                "AIRCR": 0xFA050000 | (self.prigroup << 8), "SCR": self.scr, "CCR": self.ccr, "SHCSR": self.shcsr,
+                "AIRCR": 0xFA050000 | (self.prigroup << 8), "SCR": self.scr, "CCR": self.ccr,
+                "SHCSR": self.peek(0xE000ED24 - self.base),
                 "CFSR": self.cfsr, "HFSR": self.hfsr, "CPACR": self.cpacr, "DEMCR": self.demcr}
         return {"base": self.base, "regs": regs, "raw": [],
                 "enabled": [self.name_of(e) for e in range(NUM_EXC) if self.enabled[e]],
