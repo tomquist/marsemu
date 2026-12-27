@@ -333,7 +333,8 @@ class GdbServer:
             return "S05"
         self._stepping_over = pc
         try:
-            m.uc.emu_start(pc | 1, 0, count=1)
+            m.counter.start(pc | 1, 0, 1)
+            m._checked()
         except UcError as e:
             log.warning("step: %s", e)
         finally:

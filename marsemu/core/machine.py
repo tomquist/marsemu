@@ -17,13 +17,19 @@ from unicorn.unicorn_py3.unicorn import uclib as _uclib
 
 from .bus import Bus
 from .clock import Clock
-from .nvic import BUSFAULT, HARDFAULT, NMI, SVCALL, USAGEFAULT, Nvic
+from . import guard as G
+from .nvic import BUSFAULT, HARDFAULT, MEMMANAGE, NMI, SVCALL, USAGEFAULT, Nvic
 from .ucount import Counter
 
 log = logging.getLogger("emu.cpu")
 
-EXCP_UDEF, EXCP_SWI, EXCP_BKPT, EXCP_EXCEPTION_EXIT = 1, 2, 7, 8
+EXCP_UDEF, EXCP_SWI, EXCP_PREFETCH_ABORT, EXCP_DATA_ABORT, EXCP_BKPT, EXCP_EXCEPTION_EXIT = 1, 2, 3, 4, 7, 8
 EXCP_NOCP, EXCP_INVSTATE, EXCP_UNALIGNED = 17, 18, 22
+# bits of the CFSR
+IACCVIOL, IBUSERR, PRECISERR, UNSTKERR, STKERR, BFARVALID = 1 << 0, 1 << 8, 1 << 9, 1 << 11, 1 << 12, 1 << 15
+UNDEFINSTR, INVSTATE, INVPC, NOCP, UNALIGNED, DIVBYZERO = 1 << 16, 1 << 17, 1 << 18, 1 << 19, 1 << 24, 1 << 25
+VECTTBL, FORCED, DEBUGEVT = 1 << 1, 1 << 30, 1 << 31      # and of the HFSR
+XPSR_T = 1 << 24
 
 FRAME_REGS = (A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3, A.UC_ARM_REG_R12, A.UC_ARM_REG_LR)
 FP_REGS = tuple(getattr(A, f"UC_ARM_REG_S{i}") for i in range(16))
@@ -34,7 +40,9 @@ ENTRY_REGS = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_CONTROL, A.UC_ARM_REG_SP) + FRAME_
 #: ICI/IT in the xPSR
 IT_BITS = 0x0600FC00
 IPSR_LR = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_LR)
+PRIVILEGE_REGS = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_CONTROL)
 MASK_REGS = (A.UC_ARM_REG_PRIMASK, A.UC_ARM_REG_BASEPRI, A.UC_ARM_REG_FAULTMASK)
+PRIORITY_REGS = MASK_REGS + PRIVILEGE_REGS
 
 
 #: Machine.run() results that mean the CPU cannot go on; anything else is the
@@ -92,7 +100,6 @@ class Machine:
         self._u32p = ctypes.byref(self._u32)
         self._uch = self.uc._uch
         self._batches: dict = {}
-        self.counter = Counter(self.uc)
         self.unmask_table: Dict[int, tuple] = {}
         self._unmask_image = (0, b"")  # (base, code) the table was built from
         self._exits_on = False
@@ -138,6 +145,7 @@ class Machine:
         self.strict = False
         self._violations: Dict[tuple, dict] = {}
         self._bus_error: Optional[int] = None       # address of an access that found nothing
+        self._refused_pc = 0                        # where refuse_access() stopped the CPU
         self._fetch_error: Optional[int] = None     # and of an instruction fetch
         #: RAM besides the SRAM: (base, size), or None
         self.ext_ram: Optional[tuple] = None
@@ -179,6 +187,12 @@ class Machine:
         self.uc.mem_map_ptr(0, flash_size, UC_PROT_ALL, ctypes.addressof(self.flash))
         self.sram = ctypes.create_string_buffer(sram_size)
         self.uc.mem_map_ptr(sram_base, sram_size, UC_PROT_ALL, ctypes.addressof(self.sram))
+        #: checks each instruction for what Unicorn lets pass; None without the C extension
+        self.guard: Optional[G.Guard] = None
+        if G.ON_INSN:
+            self.guard = G.Guard(self.uc, [(flash_base, flash_size, self.flash), (sram_base, sram_size, self.sram),
+                                           (0, flash_size, self.flash)])
+        self.counter = self.guard or Counter(self.uc)
         #: pages of unmapped memory the firmware touched -> entry of Bus.unmodelled()
         self.auto_pages: Dict[int, dict] = {}
 
@@ -416,7 +430,8 @@ class Machine:
                 mark[0] = m.exc_count
         if feeds_watchdog:
             self.watchdog_waits.add(addr)
-        self.add_code_hook(addr, hit)
+        if not (self.guard and self.guard.watch(addr, lambda: hit(self))):
+            self.add_code_hook(addr, hit)
 
     def feeding_watchdog(self) -> bool:
         """Asleep in a loop that reloads the watchdog on every iteration."""
@@ -474,7 +489,7 @@ class Machine:
         for p in self.bus.peripherals.values():
             p.system_reset(why) if why else p.reset()
         self.nvic.vtor = vt = self.boot_vtor
-        sp = self.r32(vt)
+        sp = self.r32(vt) & ~3
         entry = self.r32(vt + 4)
         for r in range(13):
             self.uc.reg_write(A.UC_ARM_REG_R0 + r, 0)
@@ -501,10 +516,19 @@ class Machine:
 
     # ----------------------------------------------------- exception model
     def _exec_priority(self) -> int:
-        primask, basepri, faultmask = self.rr_many(MASK_REGS)
+        primask, basepri, faultmask, ipsr, control = self.rr_many(PRIORITY_REGS)
+        if control & 1 and not ipsr:
+            # Unicorn hides the masks from unprivileged code, and from us with it
+            self.rw(A.UC_ARM_REG_IPSR, HARDFAULT)
+            primask, basepri, faultmask = self.rr_many(MASK_REGS)
+            self.rw(A.UC_ARM_REG_IPSR, 0)
         return self.nvic.exec_priority(primask, basepri, faultmask)
 
-    def _take(self, exc: int, return_pc: int) -> None:
+    def unprivileged(self) -> bool:
+        ipsr, control = self.rr_many(PRIVILEGE_REGS)
+        return ipsr == 0 and bool(control & 1)
+
+    def _take(self, exc: int, return_pc: int, thumb: bool = True) -> None:
         """Exception entry: stack a frame and branch to the vector."""
         self.exc_count += 1
         if self._skip:                      # it interrupts a wait
@@ -516,11 +540,12 @@ class Machine:
         ipsr, control, sp = r[0], r[1], r[2]
         thread = ipsr == 0
         use_psp = thread and bool(control & 2)
-        fpca = bool(control & 4)
-        vals = r[3:9] + [return_pc & ~1, r[9] | (1 << 24)]
+        aspen = nv.fpccr & 1 << 31
+        fpca = bool(control & 4 and aspen)
+        vals = r[3:9] + [return_pc & ~1, r[9] | XPSR_T if thumb else r[9] & ~XPSR_T]
         frame_size = 0x68 if fpca else 0x20
         sp -= frame_size
-        realign = bool(sp & 4)
+        realign = bool(sp & 4) and (fpca or bool(nv.ccr & 1 << 9))          # CCR.STKALIGN
         if realign:
             sp -= 4
         if realign:
@@ -531,41 +556,93 @@ class Machine:
         if fpca:
             fp = self.rr_many(FP_FRAME_REGS) + [0]
             data += struct.pack("<18I", *fp)
-        if self.strict and not self.is_ram(sp, len(data)):
+        stored = not self.strict or self.is_ram(sp, len(data))
+        if stored:
+            try:
+                uc.mem_write(sp, data)
+            except UcError:
+                stored = False
+        else:
             self.violation("memory", "stack", f"the stack pointer 0x{sp:08x} is outside the RAM while entering "
                            f"{nv.name_of(exc)}")
-            self._lockup(f"stack fault: no RAM at sp=0x{sp:08x} while entering {nv.name_of(exc)}")
-            return
-        try:
-            uc.mem_write(sp, data)
-        except UcError:
-            self._lockup(f"stack fault: no memory at sp=0x{sp:08x} while entering {nv.name_of(exc)}")
-            return
+        if not stored:
+            exc = self._stacking_failed(exc, sp)
+            if exc is None:
+                return
+        elif fpca:
+            nv.fp_stacked(sp + 0x20, thread, bool(control & 1))
         self.rw(A.UC_ARM_REG_SP, sp)
         if r[9] & IT_BITS:                  # the handler does not start inside the IT block it interrupted
             self.rw(A.UC_ARM_REG_XPSR, r[9] & ~IT_BITS | 1 << 24)
-        # handler mode always uses MSP; clear FPCA/SPSEL like the hardware does
-        if control & 6:
-            self.rw(A.UC_ARM_REG_CONTROL, control & ~6)
+        # handler mode always uses MSP; clear FPCA/SPSEL like the hardware does.  Without
+        # automatic FP stacking FPCA stays set, or Unicorn would clear the FPSCR for the handler
+        left = control & ~(6 if aspen else 2)
+        user = thread and control & 1
+        if user:
+            # Unicorn lets only privileged code write CONTROL, and SPSEL only in thread mode
+            self.rw(A.UC_ARM_REG_IPSR, exc)
+            self.rw(A.UC_ARM_REG_CONTROL, control & ~1)
+            self.rw(A.UC_ARM_REG_IPSR, 0)
+            self.rw(A.UC_ARM_REG_CONTROL, left & ~1)
+            self.rw(A.UC_ARM_REG_IPSR, exc)
+            self.rw(A.UC_ARM_REG_CONTROL, left)
+        elif control & 6:
+            self.rw(A.UC_ARM_REG_CONTROL, left)
         exc_return = 0xFFFFFFE1 if fpca else 0xFFFFFFF1
         if thread:
             exc_return |= 0x8
             if use_psp:
                 exc_return |= 0x4
+        self._enter(exc, exc_return)
+
+    def _stacking_failed(self, exc: int, sp: int) -> Optional[int]:
+        """There is no RAM for the frame of ``exc``: a bus fault, whose handler runs in its place, or
+        after it if it is not more urgent (ARMv7-M, "Derived exceptions on exception entry").  Returns
+        the exception to take now, None if the CPU locked up."""
+        nv = self.nvic
+        msg = f"stack fault: no RAM at sp=0x{sp:08x} while entering {nv.name_of(exc)}"
+        self.fault = msg
+        log.warning("%s", msg)
+        nv.cfsr |= STKERR
+        self._event("fault", msg, cfsr=nv.cfsr)
+        prio = self._exec_priority()
+        if self.fault_policy == "stop" or prio < 0:
+            self._lockup(msg)
+            return None
+        derived = BUSFAULT
+        if not nv.enabled[BUSFAULT] or nv.group_prio(nv.prio[BUSFAULT]) >= prio:
+            derived = HARDFAULT
+            nv.hfsr |= FORCED
+        urgent = nv.group_prio(nv.prio[derived]) < nv.group_prio(nv.prio[exc])
+        first, then = (derived, exc) if urgent else (exc, derived)
+        if then != first:
+            nv.pending[then] = True
+        return first
+
+    def _enter(self, exc: int, exc_return: int) -> None:
+        """Start the handler of ``exc``; the frame is on the stack already."""
+        nv = self.nvic
         self.rw_many(IPSR_LR, (exc, exc_return))
         nv.pending[exc] = False
         nv.active.append(exc)
         nv.irq_count[exc] += 1
-        vector = self._vector(nv.vtor, exc)
+        self._sleeping = False
+        self._stalled = False
+        try:
+            vector = self._vector(nv.vtor, exc)
+        except UcError:
+            self._fault(f"no vector table at 0x{nv.vtor:08x}", hfsr=VECTTBL)
+            return
         if self.exc_trace:
-            log.debug("-> %s (ret=0x%08x) vector 0x%08x", nv.name_of(exc), return_pc, vector)
+            log.debug("-> %s vector 0x%08x", nv.name_of(exc), vector)
         if exc == HARDFAULT and (not vector & 1 or vector == 0xFFFFFFFF):
             # a handler without the Thumb bit (an empty vector) faults again at once
             self._lockup(f"fault: no HardFault handler (vector 0x{vector:08x}) after {self.fault}")
             return
         self.rw(A.UC_ARM_REG_PC, vector | 1)
-        self._sleeping = False
-        self._stalled = False
+        if not vector & 1:
+            self._fault(f"no Thumb bit in the vector 0x{vector:08x} of {nv.name_of(exc)}", USAGEFAULT, INVSTATE,
+                        thumb=False)
 
     def _vector(self, vtor: int, exc: int) -> int:
         """Handler address from the vector table; cached for tables in flash,
@@ -580,11 +657,16 @@ class Machine:
 
     def _exception_return(self, exc_return: int) -> None:
         nv = self.nvic
-        if nv.active:
-            done = nv.active.pop()
-        else:
-            log.warning("exception return with no active exception (0x%08x)", exc_return)
-            done = 0
+        done = self.rr(A.UC_ARM_REG_IPSR)
+        if not done:                        # in thread mode it is an address like any other
+            self._execute_never(exc_return & ~1)
+            return
+        nested = len(nv.active)
+        known = done in nv.active
+        if known:
+            nv.active.remove(done)
+        if done != NMI and self.rr(A.UC_ARM_REG_FAULTMASK):
+            self.rw(A.UC_ARM_REG_FAULTMASK, 0)
         for src in self.level_sources.get(done, ()):
             if src():
                 nv.pending[done] = True
@@ -592,9 +674,40 @@ class Machine:
         to_thread = bool(exc_return & 8)
         use_psp = bool(exc_return & 4)
         extended = not (exc_return & 0x10)
+        # integrity checks (ARMv7-M, "Exception return behavior")
+        wrong = None
+        if not known:
+            wrong = f"{nv.name_of(done)} is not active"
+        elif exc_return & 0xF not in (0x1, 0x9, 0xD):
+            wrong = "reserved value"
+        elif to_thread and nested != 1 and not nv.ccr & 1:          # CCR.NONBASETHRDENA
+            wrong = "to thread mode while another exception is active"
+        if wrong:
+            self._fault(f"bad exception return 0x{exc_return:08x} ({wrong})", USAGEFAULT, INVPC, lr=exc_return)
+            return
+        sp = self.rr(A.UC_ARM_REG_PSP if use_psp else A.UC_ARM_REG_MSP)
+        try:
+            if self.strict and not self.is_ram(sp, 0x20):
+                raise UcError(0)
+            raw = self.read(sp, 0x68 if extended else 0x20)
+        except UcError:
+            if self.strict:
+                self.violation("memory", "unstack", f"the stack pointer 0x{sp:08x} is outside the RAM while returning "
+                               f"from {nv.name_of(done)}")
+            self._fault(f"no RAM at sp=0x{sp:08x} for the return from {nv.name_of(done)}", BUSFAULT, UNSTKERR,
+                        lr=exc_return)
+            return
+        vals = struct.unpack_from("<8I", raw)
+        xpsr = vals[7]
+        if to_thread is bool(xpsr & 0x1FF):
+            self._fault(f"bad exception return 0x{exc_return:08x} (xPSR 0x{xpsr:08x} in the frame)", USAGEFAULT,
+                        INVPC, lr=exc_return)
+            return
         if to_thread:
-            self.rw(A.UC_ARM_REG_IPSR, 0)
             control = self.rr(A.UC_ARM_REG_CONTROL)
+            if control & 1:                 # see _take
+                self.rw(A.UC_ARM_REG_CONTROL, control & ~1)
+            self.rw(A.UC_ARM_REG_IPSR, 0)
             if use_psp:
                 control |= 2
             else:
@@ -602,16 +715,12 @@ class Machine:
             if extended:
                 control |= 4
             self.rw(A.UC_ARM_REG_CONTROL, control)
-        sp = self.rr(A.UC_ARM_REG_SP)
-        raw = self.read(sp, 0x68 if extended else 0x20)
-        vals = struct.unpack_from("<8I", raw)
         self.rw_many(FRAME_REGS, vals[:6])
-        if extended:
+        if extended and not nv.fp_unstacked():
             self.rw_many(FP_FRAME_REGS, struct.unpack_from("<17I", raw, 0x20))
-        xpsr = vals[7]
         sp += 0x68 if extended else 0x20
-        if xpsr & (1 << 9):
-            sp += 4
+        if xpsr & (1 << 9) and (extended or nv.ccr & 1 << 9):
+            sp |= 4
         self.rw(A.UC_ARM_REG_SP, sp)
         if not to_thread:
             self.rw(A.UC_ARM_REG_IPSR, xpsr & 0x1FF)
@@ -619,7 +728,7 @@ class Machine:
             # clear, the handler's next FP instruction makes the core open a new FP
             # context with FPSCR = FPDSCR, losing its condition flags
             control = self.rr(A.UC_ARM_REG_CONTROL)
-            want = (control | 4) if extended else (control & ~4)
+            want = (control | 4) if extended or not nv.fpccr & 1 << 31 else (control & ~4)
             if want != control:
                 self.rw(A.UC_ARM_REG_CONTROL, want)
         self.rw(A.UC_ARM_REG_XPSR, (xpsr & ~0x1FF & ~(1 << 9)) | (1 << 24) | (0 if to_thread else (xpsr & 0x1FF)))
@@ -629,56 +738,133 @@ class Machine:
         # tail-chain anything that became pending meanwhile
         nxt = nv.best_pending(self._exec_priority())
         if nxt is not None:
-            self._take(nxt, vals[6])
+            self._take(nxt, vals[6], thumb=bool(xpsr & XPSR_T))
+        elif not xpsr & XPSR_T:
+            self._fault("no Thumb state (T clear in the frame of an exception return)", USAGEFAULT, INVSTATE,
+                        thumb=False)
         elif self._stall_until and sp == self._stall_sp and self.clock.cycles < self._stall_until:
             # back in code that is still waiting for a peripheral
             self._stall_resume = True
             self.uc.emu_stop()
 
-    def _fault(self, kind: str, exc: int = HARDFAULT, cfsr: int = 0, hfsr: int = 1 << 30) -> None:
+    def _fault(self, kind: str, exc: int = HARDFAULT, cfsr: int = 0, hfsr: int = FORCED, thumb: bool = True,
+               lr: Optional[int] = None) -> None:
+        """A fault at the PC.  ``thumb``: False if the CPU had left Thumb state.
+        ``lr``: one of an exception return with this value; its handler gets the frame that is there."""
         pc = self.pc
         msg = f"{kind} at pc=0x{pc:08x} lr=0x{self.reg('LR'):08x} sp=0x{self.reg('SP'):08x}"
         self.fault = msg
         if self.strict and exc != BUSFAULT:         # bus errors are listed where they happen
             self.violation("fault", f"{kind} {pc:x}", f"{kind} at 0x{pc:08x}")
-        self.nvic.cfsr |= cfsr
-        self._event("fault", msg, cfsr=self.nvic.cfsr, regs={
+        nv = self.nvic
+        nv.cfsr |= cfsr
+        self._event("fault", msg, cfsr=nv.cfsr, regs={
             n: self.reg(n) for n in ("r0", "r1", "r2", "r3", "r12", "xpsr")})
-        if self.fault_policy == "stop" or HARDFAULT in self.nvic.active or NMI in self.nvic.active:
+        prio = self._exec_priority()
+        if self.fault_policy == "stop" or prio < 0:     # in HardFault or NMI, or with FAULTMASK set
             self._lockup("fault: " + msg)
             return
-        nv = self.nvic
-        if exc != HARDFAULT and nv.enabled[exc] and nv.group_prio(nv.prio[exc]) < self._exec_priority():
+        if exc != HARDFAULT and nv.enabled[exc] and nv.group_prio(nv.prio[exc]) < prio:
             hfsr = 0
         else:                               # not enabled, or cannot preempt what runs: escalates
             exc = HARDFAULT
         log.warning("fault: %s -> %s", msg, nv.name_of(exc))
         nv.hfsr |= hfsr
-        self._take(exc, pc)
+        if lr is None:
+            self._take(exc, pc, thumb)
+        else:
+            self._enter(exc, lr)
 
     def _on_intr(self, uc, intno, _ud):
         if intno == EXCP_EXCEPTION_EXIT:
             self._exception_return(self.pc | 1)
         elif intno == EXCP_SWI:
-            self._take(SVCALL, self.pc)
+            nv = self.nvic
+            if nv.group_prio(nv.prio[SVCALL]) < self._exec_priority():
+                self._take(SVCALL, self.pc)
+            else:
+                self._fault("SVC where its handler cannot preempt")
         elif intno == EXCP_BKPT:
             if self.debugger or self.fault_policy == "stop":
                 pc = self.pc
                 log.warning("BKPT at 0x%08x", pc)
                 self.stop(f"bkpt at 0x{pc:08x}")
             else:
-                # from memory (ARMv7-M): without a debugger BKPT escalates to
-                # HardFault, HFSR.DEBUGEVT set (DebugMonitor is not modelled)
-                self._fault("bkpt", hfsr=1 << 31)
-        # CFSR bits (UFSR half) from memory: UNDEFINSTR 16, INVSTATE 17, NOCP 19, UNALIGNED 24
+                # without a debugger BKPT escalates to HardFault (DebugMonitor is not modelled)
+                self._fault("bkpt", hfsr=DEBUGEVT)
         elif intno == EXCP_NOCP:
-            self._fault("NOCP (coprocessor)", USAGEFAULT, 1 << 19)
-        elif intno == EXCP_UDEF:
-            self._fault("undefined instruction", USAGEFAULT, 1 << 16)
-        elif intno in (EXCP_INVSTATE, EXCP_UNALIGNED):
-            self._fault(f"usage fault {intno}", USAGEFAULT, 1 << (17 if intno == EXCP_INVSTATE else 24))
+            self._fault("NOCP (coprocessor)", USAGEFAULT, NOCP)
+        elif intno in (EXCP_UDEF, EXCP_INVSTATE):
+            self._undefined()
+        elif intno in (EXCP_DATA_ABORT, EXCP_UNALIGNED):        # of LDREX: Unicorn has no other use for them here
+            self._fault("unaligned access", USAGEFAULT, UNALIGNED)
+        elif intno == EXCP_PREFETCH_ABORT:
+            self._execute_never(self.pc)
         else:
             self._fault(f"cpu exception {intno}")
+
+    def _undefined(self) -> None:
+        if self.rr(A.UC_ARM_REG_XPSR) & XPSR_T:
+            self._fault("undefined instruction", USAGEFAULT, UNDEFINSTR)
+        else:
+            self._fault("no Thumb state (a jump to an even address)", USAGEFAULT, INVSTATE, thumb=False)
+
+    def _execute_never(self, addr: int) -> None:
+        self._fault(f"instruction fetch from 0x{addr:08x}, which is never executable", MEMMANAGE, IACCVIOL)
+
+    def refuse_access(self, addr: int) -> None:
+        """The access of the running instruction to a peripheral at ``addr`` is a bus error."""
+        self._bus_error, self._refused_pc = addr, self.pc
+        self.uc.emu_stop()
+
+    def _checked(self) -> bool:
+        """After a stop of the CPU: raise the fault it stopped for, if any."""
+        if self._bus_error is not None:
+            self.rw(A.UC_ARM_REG_PC, self._refused_pc | 1)
+            self._access_fault()
+            return True
+        g = self.guard
+        if g is None or not g.state.hit:
+            return False
+        hit, addr = g.state.hit, g.state.addr
+        g.state.hit = 0
+        if hit == G.FP:
+            self._fault("floating-point instruction with the FPU off (CPACR)", USAGEFAULT, NOCP)
+        elif hit == G.DIVIDE:
+            self._fault("division by zero", USAGEFAULT, DIVBYZERO)
+        elif hit != G.CONTROL and (hit != G.SINGLE or g.armed(G.TRAP)):
+            self._fault(f"unaligned access to 0x{addr:08x}", USAGEFAULT, UNALIGNED)
+        else:
+            if hit == G.CONTROL:
+                self.nvic.guard_privilege()
+            else:
+                self.violation("memory", f"unaligned {self.pc:x}", f"unaligned access to a peripheral at "
+                               f"0x{addr:08x}: what it does is not defined")
+            g.state.skip = self.pc
+        return True
+
+    def _cpu_error(self, e: UcError) -> None:
+        """Unicorn cannot execute what is at the PC: raise the fault that it is."""
+        self.fault = f"{e} at pc=0x{self.pc:08x}"
+        log.error("emulation error: %s", self.fault)
+        if self.fault_policy == "stop":
+            self.stop_reason = "error: " + self.fault
+            self._stop = True
+        elif e.errno == UC_ERR_INSN_INVALID:
+            self._undefined()
+        elif self._fetch_error is not None:
+            addr, self._fetch_error = self._fetch_error, None
+            self._fault(f"instruction fetch from unmapped 0x{addr:08x}", BUSFAULT, IBUSERR)
+        elif self._bus_error is not None:
+            self._access_fault()
+        else:
+            self._fault(str(e))
+
+    def _access_fault(self) -> None:
+        # a store that goes through the write buffer is reported late on the chip, without an address
+        nv = self.nvic
+        nv.bfar, self._bus_error = self._bus_error, None
+        self._fault(f"bus error at 0x{nv.bfar:08x}", BUSFAULT, BFARVALID | PRECISERR)
 
     def _on_unmapped(self, uc, access, addr, size, value, _ud):
         page = addr & ~0xFFF
@@ -945,11 +1131,15 @@ class Machine:
                 self._early = False
                 self.running = True
                 try:
-                    self.uc.emu_start(pc | 1, 0 if self._exits_on else 1, count=1)
-                except UcError:
+                    self.counter.start(pc | 1, 0 if self._exits_on else 1, 1)
+                except UcError as e:
                     self.running = False
-                    return True  # let the main loop report it
+                    self._cpu_error(e)
+                    self.clock.advance(self.cpi)
+                    return True
                 self.running = False
+                if self._checked():
+                    return True
                 if self._early and self._early_pc and self.rr(PC) == self._early_pc[0]:
                     self._step_over_store(*self._early_pc)
                 self._early_pc = None
@@ -972,7 +1162,7 @@ class Machine:
         if self.rr(A.UC_ARM_REG_XPSR) & 0x0600FC00:
             # inside an IT block: rare; the condition is ignored
             log.debug("msr/cpsie inside IT block at 0x%08x", pc)
-        if kind == "cpsie":
+        if kind == "cpsie":                 # (Unicorn drops these writes for unprivileged code, as the chip)
             self.rw(A.UC_ARM_REG_PRIMASK, 0)
         else:
             v = self.rr(A.UC_ARM_REG_R0 + rn) if rn < 13 else (self.rr(A.UC_ARM_REG_SP) if rn == 13 else self.rr(A.UC_ARM_REG_LR))
@@ -1123,27 +1313,12 @@ class Machine:
                 self._idle_stop = False
                 self.running = True
                 try:
-                    uc.emu_start(pc | 1, 0 if self._exits_on else 1, count=insns)
+                    counter.start(pc | 1, 0 if self._exits_on else 1, insns)
                 except UcError as e:
                     self.running = False
-                    self.fault = f"{e} at pc=0x{self.pc:08x}"
-                    log.error("emulation error: %s", self.fault)
-                    if self.fault_policy == "stop":
-                        self.stop_reason = "error: " + self.fault
-                        self._stop = True
+                    self._cpu_error(e)
+                    if self._stop:
                         break
-                    if e.errno == UC_ERR_INSN_INVALID:
-                        self._fault("undefined instruction", USAGEFAULT, 1 << 16)
-                    elif self._fetch_error is not None:
-                        addr, self._fetch_error = self._fetch_error, None
-                        self._fault(f"instruction fetch from unmapped 0x{addr:08x}", BUSFAULT, 1 << 8)   # IBUSERR
-                    elif self._bus_error is not None:
-                        # CFSR (from memory, ARMv7-M): BFARVALID and PRECISERR; stores that go through
-                        # the write buffer are reported late on the chip, without an address
-                        self.nvic.bfar, self._bus_error = self._bus_error, None
-                        self._fault(f"bus error at 0x{self.nvic.bfar:08x}", BUSFAULT, 1 << 15 | 1 << 9)
-                    else:
-                        self._fault(str(e))
                     clock.advance(budget)
                     break
                 self.running = False
@@ -1152,6 +1327,8 @@ class Machine:
                     done = insns if not self._early else self.early_stop_cycles // cpi
                 done = min(done, insns)
                 clock.advance(max(1, done) * cpi)
+                if self._checked():
+                    break
                 if self._locked or done >= insns and not self._early:     # early: a store may have to be stepped over
                     break
                 # stopped early: find out why

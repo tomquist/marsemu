@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 
+from . import guard as G
 from .bus import Peripheral
 
 log = logging.getLogger("emu.nvic")
@@ -29,6 +30,8 @@ class Nvic(Peripheral):
         self.irq_names: dict[int, str] = {}
         #: SYST_CALIB, if the chip's is known
         self.st_calib: int | None = None
+        #: MPU_TYPE: 8 regions, as on a Cortex-M4 that has the MPU
+        self.mpu_type = 0x800
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -46,6 +49,7 @@ class Nvic(Peripheral):
         self.shcsr = 0
         self.ccr = 0x200
         self.cpacr = 0
+        self.fpccr = 0xC0000000                 # ASPEN, LSPEN
         self.cfsr = 0
         self.bfar = 0
         self.hfsr = 0
@@ -63,6 +67,58 @@ class Nvic(Peripheral):
         self.demcr = 0
         self.itm_buf = bytearray()
         self.irq_count = [0] * NUM_EXC
+        self.arm_guard()
+
+    # ------------------------------------------- checks of the instructions
+    def arm_guard(self) -> None:
+        """Have the instructions checked for the traps that the CCR turns on, and in strict mode
+        for what always faults."""
+        g = self.m.guard
+        if g is None:
+            return
+        strict, trap = self.m.strict, bool(self.ccr & 8)        # CCR.UNALIGN_TRP
+        fpu_off = strict and not self.cpacr >> 20 & 3
+        g.arm(G.DIVIDE, bool(self.ccr & 16))                    # CCR.DIV_0_TRP
+        g.arm(G.TRAP, trap)
+        g.arm(G.SINGLE | G.EXCLUSIVE, strict or trap)
+        g.arm(G.MULTI, strict)
+        g.arm(G.CONTROL, strict and not isinstance(self.m.bus.pages.get(self.base), _Privileged))
+        g.arm(G.LAZY, bool(self.fpccr & 1) and g.armed(G.LAZY))
+        g.arm(G.FP_OFF, fpu_off)
+        g.arm(G.FP, fpu_off or g.armed(G.LAZY))
+
+    def guard_privilege(self) -> None:
+        """The firmware uses unprivileged code: from now on its accesses to system registers are bus errors."""
+        gate = _Privileged(self)
+        for a, p in self.m.bus.pages.items():
+            if p is self:
+                self.m.bus.pages[a] = gate
+        self.m.bus.forget_routes()
+        self.arm_guard()
+
+    def fp_stacked(self, addr: int, thread: bool, user: bool) -> None:
+        """Exception entry reserved the room for the FP registers at ``addr``.  They are stored there at
+        once; with lazy stacking (strict mode only) FPCCR.LSPACT stays set until the first FP instruction."""
+        g = self.m.guard
+        if not self.fpccr & 1 << 30 or not self.m.strict or g is None:
+            return
+        prio = self.m._exec_priority()
+        above = [self.enabled[e] and prio > self.group_prio(self.prio[e]) for e in (BUSFAULT, MEMMANAGE)]
+        self.fpccr = (self.fpccr & 0xC0000000 | above[0] << 6 | above[1] << 5 | (prio > -1) << 4 | thread << 3 |
+                      user << 1 | 1)
+        self.regs[0xE000EF38 - self.base] = addr & ~7
+        g.arm(G.LAZY | G.FP)
+
+    def fp_unstacked(self) -> bool:
+        """Whether the FP registers are to be left alone at a return with an extended frame: no
+        instruction touched them since the entry, so the core does not load them.  A context switch that
+        forgets them shows here."""
+        g = self.m.guard
+        lazy = g is not None and g.armed(G.LAZY)
+        self.fpccr &= ~1
+        if lazy:
+            self.arm_guard()
+        return lazy
 
     def name_of(self, exc: int) -> str:
         if exc < 16:
@@ -213,6 +269,11 @@ class Nvic(Peripheral):
             return self.hfsr
         if a == 0xE000ED88:
             return self.cpacr
+        if a == 0xE000ED90:
+            return self.mpu_type
+        if a == 0xE000EF34:
+            g = self.m.guard
+            return self.fpccr if g is not None and g.armed(G.LAZY) else self.fpccr & ~1
         if a == 0xE000EDFC:
             return self.demcr
         if a == 0xE0001000:
@@ -289,7 +350,8 @@ class Nvic(Peripheral):
         elif a == 0xE000ED10:
             self.scr = v
         elif a == 0xE000ED14:
-            self.ccr = v
+            self.ccr = v & 0x31B
+            self.arm_guard()
         elif 0xE000ED18 <= a < 0xE000ED24:
             n = 4 + (a - 0xE000ED18)
             for i in range(4):
@@ -305,7 +367,11 @@ class Nvic(Peripheral):
         elif a == 0xE000ED38:
             self.bfar = v
         elif a == 0xE000ED88:
-            self.cpacr = v
+            self.cpacr = v & 0x00F00000                 # CP10 and CP11: the FPU
+            self.arm_guard()
+        elif a == 0xE000EF34:
+            self.fpccr = v & 0xC000017B
+            self.arm_guard()
         elif a == 0xE000EDFC:
             self.demcr = v
         elif a == 0xE000EF00:  # STIR
@@ -317,6 +383,8 @@ class Nvic(Peripheral):
         elif 0xE0000000 <= a < 0xE0000080:
             self._itm(v & 0xFF)
         else:
+            if a == 0xE000ED94 and v & 1 and self.m.strict:
+                self.m.violation("unmodelled", "MPU", "the MPU is turned on: marsemu checks no access against it")
             self.regs[off] = v
 
     def write(self, off: int, size: int, value: int) -> None:
@@ -330,9 +398,11 @@ class Nvic(Peripheral):
         if 0xE0000000 <= a < 0xE0000080:
             self._itm(value & 0xFF)
             return
-        if size < 4 and a & ~3 == 0xE000ED38:       # BFAR: the rest of the word stays
+        if size < 4 and (0xE000E400 <= a < 0xE000E500 or 0xE000ED10 <= a < 0xE000ED28 or
+                         a & ~3 == 0xE000ED38):
+            # priorities, SCR, CCR, SHCSR, BFAR: the rest of the word stays
             shift, mask = (off & 3) * 8, (1 << size * 8) - 1
-            self.bfar = self.bfar & ~(mask << shift) | (value & mask) << shift
+            self.write32(off & ~3, self.read32(off & ~3) & ~(mask << shift) | (value & mask) << shift)
             return
         super().write(off, size, value)
 
@@ -396,6 +466,39 @@ class Nvic(Peripheral):
         for i in range(32):
             if v & (1 << i) and base + i < NUM_EXC:
                 arr[base + i] = state
+
+
+class _Privileged(Peripheral):
+    """Stands in front of the system registers once the firmware runs unprivileged code."""
+
+    def __init__(self, nvic: Nvic):
+        super().__init__(nvic.m, nvic.name, nvic.base)
+        self.nvic = nvic
+
+    def _refused(self, off: int) -> bool:
+        m, a = self.m, self.base + off
+        if not m.running or not m.unprivileged() or (a & ~3 == 0xE000EF00 and self.nvic.ccr & 2):    # USERSETMPEND
+            return False
+        m.violation("memory", f"unprivileged {a:x}", f"unprivileged access to the system register at 0x{a:08x}")
+        m.refuse_access(a)
+        return True
+
+    def read(self, off, size):
+        return 0 if self._refused(off) else self.nvic.read(off, size)
+
+    def write(self, off, size, value):
+        if not self._refused(off):
+            self.nvic.write(off, size, value)
+
+    def read32(self, off):
+        return 0 if self._refused(off) else self.nvic.read32(off)
+
+    def write32(self, off, value):
+        if not self._refused(off):
+            self.nvic.write32(off, value)
+
+    def peek(self, off):
+        return self.nvic.peek(off)
 
 
 class _Pending:

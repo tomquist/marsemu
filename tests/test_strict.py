@@ -247,7 +247,8 @@ def test_a_stack_outside_the_ram_is_a_fault(sp):
     m.nvic.enabled[16 + 6] = True
     m.nvic.set_pending(16 + 6)
     m.run(seconds=0.0001)
-    assert m._locked and "stack" in m._locked and m.read(sp - 0x40, 0x40) == before
+    assert "stack" in m.fault and m.nvic.cfsr == 1 << 12 and m.read(sp - 0x40, 0x40) == before
+    assert m.nvic.active == [3]                                  # its handler uses no stack: it runs
     assert kinds(m) == [("memory", False)]
 
 

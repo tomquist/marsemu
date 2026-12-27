@@ -34,10 +34,26 @@ uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matte
   usable handler or stack, locks the core up: it executes nothing, time goes on,
   and a running IWDG resets the chip. Without one nothing would ever change, so
   the run ends and says so. BKPT is a HardFault unless GDB is attached. Lock-up,
-  BKPT escalation and the CFSR/HFSR bits are written from memory of the ARMv7-M
-  manual, not checked against hardware; the DebugMonitor exception and the
-  BusFault/MemManage bits of CFSR are not modelled. The C2000 devices have no
-  lock-up state: a halted C28x ends the run even with its watchdog running.
+  BKPT escalation and the CFSR/HFSR bits follow the ARMv7-M manual and are
+  not checked against hardware. A frame that finds no RAM is a bus fault of the entry
+  (STKERR): its handler runs, and the core locks up when that handler uses the bad stack.
+  The C2000 devices have no lock-up state: a halted C28x ends the run even with its watchdog running.
+* **Faults** are taken as the ARMv7-M manual says: a fault whose handler is off in SHCSR or
+  cannot preempt, and an SVC that cannot, become a HardFault (FORCED), or a lock-up with
+  FAULTMASK set. In every mode: a jump to an even address, a vector or a stacked xPSR without
+  the Thumb bit (INVSTATE), code in the peripheral and system regions (IACCVIOL), a bad exception
+  return (INVPC, UNSTKERR), and, once the firmware turns them on in the CCR, the traps
+  for divisions by zero and unaligned words and halfwords. `STKALIGN` and `FPCCR.ASPEN` count.
+  What only strict mode refuses is [below](#strict-mode).
+* **Instruction checks.** Unicorn runs an unaligned LDRD or a division by zero without a word.
+  `core/_guard.c`, a C callback that also counts the instructions in place of Unicorn's own
+  counter, looks at every instruction before it runs. One hook in place of two keeps the run time about
+  where it was (strict mode takes a few percent more). It is optional like the C2000 accelerator: without it the two CCR
+  traps and these checks of strict mode are missing (strict mode warns). Code in
+  external RAM is not checked.
+* **Not modelled**: the MPU (no known image turns it on; strict mode lists it), imprecise bus faults (a store
+  is always reported at its own instruction), `CCR.BFHFNMIGN`, DebugMonitor, writes to the active and pending bits of
+  SHCSR, `SCR.SLEEPONEXIT`, `FPDSCR`, and access to the FPU for privileged code only (CPACR 0b01 counts as on).
 
 ## Peripherals
 
@@ -190,7 +206,14 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   HardFault), also for DMA (transfer error) and for the stack frame of an interrupt;
   the SRAM has the size of the part instead of at least 256 KB, and it starts with
   random content (`--strict-seed N` for another one); system memory is read-only.
-* *faults*: every fault of the CPU is listed, also one the firmware recovers from.
+* *faults*: every fault of the CPU is listed, also one the firmware recovers from. Faults here only:
+  LDM, STM, LDRD, STRD, VLDR, VSTR, LDREX and STREX at an address that is not a multiple of 4 (LDREXH, STREXH: 2),
+  an FPU instruction while the CPACR leaves the FPU off, and system registers read or written by
+  unprivileged code. An unaligned word or halfword of a peripheral is listed but done: the
+  architecture leaves it undefined, and ARM's Cortex-M4 manual says that the bus splits it.
+* *lazy stacking*: `FPCCR.LSPACT` is set from the entry of an exception with an FPU frame to the first
+  FPU instruction, and without one the return does not load s0–s15 from the frame, so
+  a context switch that forgets them mixes them up as on the chip. The registers are in the frame from the start, though.
 * *flash*: a store or an erase while locked, a store without the program bit or to a
   location that is not erased is dropped and sets the error flags; a store of another
   size than the flash programs (32 bits on the N32) is a bus error, and a write to the
@@ -244,8 +267,7 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   counting in a running timer. Input capture, a slave mode or a break input is a note: nothing drives them.
 
 An empty list is no proof that a firmware works on a device. Not covered: the time
-instructions take, alignment and
-division faults, DMA to a peripheral without a clock, the clocks and set-up of the external memory
+instructions take, the MPU, DMA to a peripheral without a clock, the clocks and set-up of the external memory
 and the QSPI window, pin multiplexing, the low-power modes, the
 front end's EEPROM, the format of what a UART receives (parity, framing and noise errors), a UART's
 transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
@@ -420,7 +442,7 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
 
 ```text
 marsemu/
-  core/       machine.py (CPU, exceptions, run loop) · nvic.py · bus.py · clock.py · ucount.py
+  core/       machine.py (CPU, exceptions, run loop) · nvic.py · bus.py · clock.py · ucount.py · guard.py (+ _guard.c)
   periph/     n32g45x.py · stm32.py · hrtim.py   (peripheral models + SoC builders)
               ka495xx.py · sh36735.py · sh367309.py (battery front ends) · i2c_gpio.py (bit-banged I2C)
   fc41d/      module.py (AT engine) · firmware.py (the module's own firmware) · net.py · mqtt.py · cloud.py
