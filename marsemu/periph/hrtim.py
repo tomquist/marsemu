@@ -159,6 +159,7 @@ class Hrtim:
             u.hrtim = self
             self.units[k] = u
         self.common = bus.get("HRTIM_Common")
+        self.common.handled = True
         #: called with (trigger number 1-4) when an HRTIM ADC trigger fires
         self.adc_listeners: List[Callable[[int], None]] = []
         #: called with the unit after each period of a running unit

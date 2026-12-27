@@ -100,6 +100,15 @@ Anything not modelled is a plain register file. Busy-wait loops on such
 registers are broken automatically (after 200 identical reads without a write
 the value is returned inverted once and logged).
 
+`machine.bus.unmodelled()` lists what a firmware used of that: registers of blocks
+without a model, registers whose value was made up to end a wait loop, and unmapped
+memory, each with the first `pc` and time; `--report-unmodelled` (or `-v`) prints it
+at exit. It covers blocks without a model only: a register that a *modelled* block
+ignores or implements in part does not show up, so an empty list does not prove
+that everything the firmware relies on is there. Registers of a plain block that a
+board model reads (`handled`, e.g. the B2500's DAC outputs) are left out, as are
+accesses by DMA and debuggers.
+
 ## TI C2000 (Saturn M microinverter, MPPT board)
 
 The HMI and the MPPT board of the Venus D and Jupiter C Plus run on a

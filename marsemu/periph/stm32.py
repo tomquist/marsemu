@@ -1016,6 +1016,8 @@ def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
         if name == "FDCAN":  # message RAM
             p.size = 0xA00
         machine.bus.attach(p)
+    machine.bus.get("SYSCFG").handled = ExtiG4.EXTICR
+    machine.bus.get("FDCAN").handled = True     # message RAM, used by Fdcan
     machine.bus.get("FLASH").bank_size = flash_kb * 1024 // 2
     machine.hrtim = Hrtim(machine)
     adcs = [machine.bus.get(n) for n in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5")]
@@ -1076,6 +1078,7 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
         machine.bus.attach(p)
     for i, port in enumerate("ABCDF"):
         machine.bus.attach(GpioV2(machine, "GPIO" + port, 0x48000000 + 0x400 * i, port))
+    machine.bus.get("SYSCFG").handled = ExtiG4.EXTICR
     machine.bus.map_window(0x40000000, 0x24000)
     machine.bus.map_window(0x48000000, 0x1800)
     machine.map_ram(0x1FFF0000, 0x10000)

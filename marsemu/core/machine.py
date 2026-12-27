@@ -132,7 +132,8 @@ class Machine:
         # boot alias at 0x00000000 (BOOT0=0 maps main flash there)
         self.uc.mem_map_ptr(0, flash_size, UC_PROT_ALL, ctypes.addressof(self.flash))
         self.uc.mem_map(sram_base, sram_size)
-        self._auto_pages: set = set()
+        #: pages of unmapped memory the firmware touched -> entry of Bus.unmodelled()
+        self.auto_pages: Dict[int, dict] = {}
 
         self.bus = Bus(self)
         self.nvic = self.bus.attach(Nvic(self))
@@ -531,7 +532,7 @@ class Machine:
 
     def _on_unmapped(self, uc, access, addr, size, value, _ud):
         page = addr & ~0xFFF
-        if page in self._auto_pages:
+        if page in self.auto_pages:
             return True
         if not (0x20000000 <= addr < 0x40000000 or 0x60000000 <= addr < 0xA0000000 or addr < 0x20000000):
             log.warning("bus error: %s 0x%08x at pc=0x%08x", "write" if access == 20 else "read", addr, self.pc)
@@ -539,7 +540,10 @@ class Machine:
             log.warning("access to unmapped 0x%08x at pc=0x%08x -> mapping zero page", addr, self.pc)
         try:
             uc.mem_map(page, 0x1000)
-            self._auto_pages.add(page)
+            self.auto_pages[page] = {
+                "kind": "memory", "address": addr, "access": "write" if access == 20 else "read",
+                "value": value & 0xFFFFFFFF if access == 20 else 0, "pc": self.pc,
+                "t": round(self.clock.seconds, 6)}
             self._event("unmapped", f"{'write to' if access == 20 else 'read of'} unmapped 0x{addr:08x}")
         except UcError:
             return False

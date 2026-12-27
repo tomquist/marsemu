@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Callable, Optional
+from typing import List
 
 #: Wi-Fi passwords in the AT transcript: AT+QSTAAPINFO[DEF]=<ssid>,<pwd>, and
 #: the app's BLE frame "<ssid><.,.><pwd>" that a real module passes on raw.
@@ -32,6 +32,8 @@ def add_debug_options(p) -> None:
     g.add_argument("--trace-mmio", metavar="FILE", help="write every peripheral access to FILE")
     g.add_argument("--trace-irq", action="store_true", help="log exception entry/exit")
     g.add_argument("--coverage", metavar="FILE", help="write executed basic blocks to FILE at exit")
+    g.add_argument("--report-unmodelled", action="store_true",
+                   help="list at exit what the firmware used that is not modelled (also with -v)")
 
 
 def emulator_options(args) -> dict:
@@ -102,6 +104,22 @@ class EventPrinter:
             self.json = None
 
 
+def unmodelled_report(machine) -> List[str]:
+    """:meth:`Bus.unmodelled <marsemu.core.bus.Bus.unmodelled>` as text, a line per entry."""
+    out = []
+    for e in getattr(machine.bus, "unmodelled", list)():        # not on a C28x
+        at = f"first at t={e['t']:.3f} pc=0x{e['pc']:08x}"
+        if e["kind"] == "memory":
+            out.append(f"unmapped memory 0x{e['address']:08x}: {e['access']}, {at}")
+            continue
+        what = f"{e['peripheral']}.{e['register']} (0x{e['address']:08x})"
+        if e["kind"] == "poll":
+            out.append(f"{what}: polled without end, value forced to 0x{e['value']:08x} {e['count']}x, {at}")
+        else:
+            out.append(f"{what}: {e['access']} {e['count']}x, {at}, value 0x{e['value']:08x}")
+    return out
+
+
 class DebugTools:
     """Applies the options to a running :class:`~marsemu.emulator.Emulator`."""
 
@@ -156,3 +174,8 @@ class DebugTools:
         if self.tracer:
             self.tracer.close()
         self.printer.close()
+        if self.args.report_unmodelled or self.args.verbose:
+            lines = unmodelled_report(self.emu.machine)
+            print("not modelled, but used by the firmware:" if lines else "nothing unmodelled was used")
+            for line in lines:
+                print("  " + line, flush=True)

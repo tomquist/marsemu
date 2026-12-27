@@ -226,8 +226,8 @@ available. Peripheral registers read through the models. Ghidra and IDA can
 attach as GDB clients too.
 
 The whole-device commands except `hmi` take `--gdb` as well, along with
-`--trace-mmio`, `--trace-irq`, `--coverage`, `--inject`, `--no-watchdog`, `--uid`
-and `--device-type`:
+`--trace-mmio`, `--trace-irq`, `--coverage`, `--inject`, `--no-watchdog`, `--uid`,
+`--device-type` and `--report-unmodelled`:
 
 ```bash
 marsemu b2500 FIRMWARE.bin --pv 300,300 --gdb 3333 --no-watchdog

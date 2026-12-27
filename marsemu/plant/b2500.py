@@ -612,6 +612,7 @@ class B2500Plant:
         self.tim8 = m.bus.get("TIM8")
         self.tim2 = m.bus.get("TIM2")
         self.dac = m.bus.get("DAC")
+        self.dac.handled = (0x00, 0x08, 0x14)       # CTRL and the two outputs, see _read_refs
         self.gpiob = m.bus.get("GPIOB")
         self.dt = 0.01
         self._schedule()

@@ -53,12 +53,15 @@ class Base(Peripheral):
             if pr is None:
                 from ..core.bus import PollResolver
                 pr = self._poll = PollResolver()
+            self.m.bus.note(self, off, "read", self.regs.get(off, 0))
             return pr.read(self, off, self.regs.get(off, 0))
         return self.regs.get(off, 0)
 
     def write32(self, off, value):
-        if type(self) is Base and "_poll" in self.__dict__:
-            self._poll.note_write()
+        if type(self) is Base:
+            self.m.bus.note(self, off, "write", value)
+            if "_poll" in self.__dict__:
+                self._poll.note_write()
         self.regs[off] = value
 
     def update_irq(self) -> None:
@@ -356,6 +359,7 @@ class Exti(Base):
                 self.m.nvic.set_pending(16 + irq)
 
     SELECTOR = "AFIO"  # STM32: SYSCFG (EXTICR at the same offsets)
+    EXTICR = range(0x08, 0x18, 4)
 
     def gpio_edge(self, port: str, pin: int, level: int) -> None:
         afio = self.m.bus.peripherals.get(self.SELECTOR)
@@ -2190,6 +2194,7 @@ def build(machine, uid: bytes = bytes.fromhex("4d5354454d55303132333435"), flash
             cls = CLASSES.get(name, Base)
             p = cls(machine, name, base)
         machine.bus.attach(p)
+    machine.bus.get("AFIO").handled = Exti.EXTICR
     # peripheral windows (APB1/APB2/AHB) and the QSPI/XMC control block
     machine.bus.map_window(0x40000000, 0x30000)
     machine.bus.map_window(0xA0000000, 0x2000)
