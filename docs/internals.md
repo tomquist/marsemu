@@ -50,7 +50,7 @@ order; prescaler and preloaded values taken over at the update; always counting
 up, no slave modes; on the N32G45x counting at their APB clock, doubled
 when the APB is divided, as on the chip; the UARTs' baud rates follow the same
 APB clocks), timer-triggered ADC sequences (HRTIM too on the STM32G4), I2C state
-machines with pluggable slaves (a transfer costs its bus time), CAN/FDCAN,
+machines with pluggable slaves (on the STM32s a transfer takes no time), CAN/FDCAN,
 CORDIC, flash with persistence, IWDG resets, an RTC on virtual time with alarms and wake-up timer (24-hour
 format only; the alarms' mask bits and init mode from memory of the STM32
 manuals, sub-second alarms not modelled). After a
@@ -70,10 +70,27 @@ How exact the DMA, the ADC and the serial blocks are:
   start, in circular mode its value at the start of the current half. Peripherals that report
   no bus time complete at once; circular transfers to them are paced at an
   assumed 10 µs per item.
-* **SPI**: 8-bit frames as a master. A receive DMA channel gets what the
+* **I2C** (N32G45x; the rules are those of its reference manual): a master with 7-bit
+  addresses. Each start, stop and byte takes its time at the speed that `CLKCTRL` and the
+  APB clock give, and raises its flags when it ends; two received bytes are held (`BSF`),
+  a byte is acknowledged as `ACKEN` and `ACKPOS` say when it ends, and DMA moves a byte per
+  event. A loop that only polls a status register sleeps until the bus is done; a time-out
+  that it counts down in a register or in RAM near an address it holds gets what the skipped
+  turns would have taken off. As marsemu's CPU takes one cycle per instruction and the chip's
+  takes more, a skipped turn counts for twice its cycles plus an APB access (estimated), so a
+  time-out just around the length of a byte proves nothing; one that cannot be recognised
+  doesn't run out. In default mode reads without any `ACKEN`, and data sent before the
+  address flag was cleared, still work. Not modelled: slave mode, 10-bit addresses, PEC, SMBus,
+  arbitration, bus errors, what a slave that was not given a NACK does to the bus, a stop that
+  cuts off a byte still waiting in `DAT`, and whether `BUSY` really falls when the block is
+  switched off (the manual is not clear).
+* **SPI**: a master with 8-bit frames, on the N32G45x also 16-bit ones (bit order: only the
+  order of the two bytes). A receive DMA channel gets what the
   transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
-  gives; transmit DMA waits for its request bit. Frames the CPU writes to the
-  data register take no time.
+  gives; transmit DMA waits for its request bit. A frame the CPU writes to the
+  data register takes no time, unless the previous answer is unread: then (N32G45x) it
+  ends after its time, and if the answer is still unread it is lost and sets `OVER`.
+  Not modelled: hardware NSS, receive-only and one-wire modes, CRC, slave mode.
 * **UART transmit**: a byte takes its time on the line and arrives at the other end
   when its frame ends. TXE is set while the data register (the 8-byte FIFO of the newer
   STM32 USARTs in FIFO mode) has room, TC once the line is quiet. With DMA the other
@@ -149,6 +166,12 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   the module's 115200 or the extension packs' 9600 gives garbage; bytes nobody reads
   in time are lost (`strict_rx`; only a note while a flash operation holds the CPU,
   as shipped firmware loses some then), and so are those that arrive while the receiver is off.
+* *I2C*: a disabled block (`EN`) ignores starts and data; there is no start with `CLKFREQ`
+  outside 2 to 36 or too small a `CLKCTRL` (a `CLKFREQ` that is not the APB clock is a
+  note); `CLKCTRL` and `TMRISE` can only be written while disabled; `STARTBF` and `ADDRF`
+  need their read of `STS1`, else the bus stands still; a read that ends without a NACK is
+  listed; an address where marsemu knows no device is not acknowledged (a note).
+* *SPI*: no frame without `SPIEN` and `MSEL`; `SSMEN` without `SSEL` is a mode fault.
 * *unmodelled*: a wait loop ended only because marsemu made up a register's value; an
   address at which it knows no peripheral is a note.
 * *power stage* (B2500): an enable pin counts only as an output of the port, and

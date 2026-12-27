@@ -758,20 +758,25 @@ class Machine:
         off -= self.flash_base if off >= self.flash_base else 0
         return lo <= off < hi
 
-    def skip_loop(self, period: int, turns: int, counter: Optional[int] = None) -> None:
+    def skip_loop(self, period: int, turns: int, counter=None, words: tuple = ()) -> None:
         """The running code, at the load of a register without read side
         effects, would do nothing for ``turns`` turns of ``period`` cycles but
-        count down register number ``counter`` (of :data:`ALL_REGS`), if any:
-        the CPU sleeps instead, and the counter gets what the turns take off."""
+        count down register number ``counter`` (of :data:`ALL_REGS`; or several, a
+        tuple), if any, and the ``words`` of RAM at these addresses: the CPU
+        sleeps instead, and the counters get what the turns take off."""
         if turns > 0 and self.running and not self._early and not self.nvic.pend_set:
             self.stall(turns * period, load=True)
-            self._skip = (self.clock.cycles, period, turns, counter)
+            regs = counter if isinstance(counter, tuple) else () if counter is None else (counter,)
+            self._skip = (self.clock.cycles, period, turns, regs, words)
 
     def _end_skip(self) -> None:
-        (start, period, turns, counter), self._skip = self._skip, None
+        (start, period, turns, regs, words), self._skip = self._skip, None
         turns = min(turns, max(0, self.clock.cycles - start) // period)
-        if counter is not None and turns:
-            self.rw(ALL_REGS[counter], self.rr(ALL_REGS[counter]) - turns & 0xFFFFFFFF)
+        if turns:
+            for i in regs:
+                self.rw(ALL_REGS[i], self.rr(ALL_REGS[i]) - turns & 0xFFFFFFFF)
+            for a in words:
+                self.w32(a, self.r32(a) - turns & 0xFFFFFFFF)
 
     def stall(self, cycles: int, load: bool = False) -> None:
         """The running code waits ``cycles`` for a peripheral (a polled bus
