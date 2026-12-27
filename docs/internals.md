@@ -42,7 +42,9 @@ up, no slave modes; on the N32G45x counting at their APB clock, doubled
 when the APB is divided, as on the chip; the UARTs' baud rates follow the same
 APB clocks), timer- and HRTIM-triggered ADC sequences, I2C state
 machines with pluggable slaves (a transfer costs its bus time), CAN/FDCAN,
-CORDIC, flash with persistence, IWDG resets, an RTC on virtual time. After a
+CORDIC, flash with persistence, IWDG resets, an RTC on virtual time with alarms and wake-up timer (24-hour
+format only; the alarms' mask bits and init mode from memory of the STM32
+manuals, sub-second alarms not modelled). After a
 watchdog or software reset the RCC's status register shows the cause next to
 the pin flag, and no power-on (bit positions and the pin flag from memory of the
 STM32 manuals); the B2500 HMJ-2 checks its watchdog flag at every start.

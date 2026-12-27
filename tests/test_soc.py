@@ -417,3 +417,109 @@ def test_basic_timers_have_no_compare_flags():
     t.write32(CTRL1, 1)
     _wait(m, 1000)
     assert t.read32(STS) == 1
+
+
+def _rtcs():
+    """(machine, RTC, control register, flag register, first alarm register, first alarm flag)."""
+    a, f0, g4 = make(thumb(0xE7FE))[0], _f0(), _g4()
+    return [(m, m.bus.get("RTC"), *regs) for m, regs in
+            ((a, (0x08, 0x0C, 0x1C, 0x100)), (f0, (0x08, 0x0C, 0x1C, 0x100)), (g4, (0x18, 0x50, 0x40, 1)))]
+
+
+def _set_rtc(rtc, *writes, init=True):
+    if init:
+        rtc.write32(0x0C, 0x80)
+    for off, v in writes:
+        rtc.write32(off, v)
+    if init:
+        rtc.write32(0x0C, 0)
+
+
+def _date(rtc):
+    return hex(rtc.read32(0x04) & 0xFF1FFF), hex(rtc.read32(0x00))
+
+
+TSH, DATE = 0x00, 0x04
+DAY = 86400
+
+
+@pytest.mark.parametrize("init", [True, False])
+def test_rtc_setting_only_time_or_date_keeps_the_other(init):
+    for m, rtc, *_ in _rtcs():
+        for order in ((TSH, 0x120000), (DATE, 0x261220)), ((DATE, 0x261220), (TSH, 0x120000)):
+            _set_rtc(rtc, *order, init=init)
+            assert _date(rtc) == ("0x261220", "0x120000")
+        m.advance(3 * DAY)
+        _set_rtc(rtc, (TSH, 0x123000), init=init)
+        assert _date(rtc) == ("0x261223", "0x123000")
+        m.advance(5 * 3600)
+        _set_rtc(rtc, (DATE, 0x270101), init=init)
+        assert _date(rtc) == ("0x270101", "0x173000")
+        rtc.system_reset("SYSRESETREQ")
+        _set_rtc(rtc, (TSH, 0x080000), init=init)
+        assert _date(rtc) == ("0x270101", "0x80000")
+
+
+def test_rtc_init_mode_without_a_write_loses_no_time():
+    """The Venus D's warm start enters init mode only to set the prescaler."""
+    for m, rtc, *_ in _rtcs():
+        _set_rtc(rtc, (TSH, 0x120000), (DATE, 0x261220))
+        rtc.write32(0x0C, 0x80)
+        m.advance(10)
+        assert rtc.read32(TSH) == 0x120000              # stands still while it can be set
+        rtc.write32(0x10, 0x7F00FF)
+        rtc.write32(0x0C, 0)
+        assert _date(rtc) == ("0x261220", "0x120010")
+
+
+def test_rtc_alarms():
+    MSK_S, MSK_M, MSK_H, WDSEL, MSK_D = 1 << 7, 1 << 15, 1 << 23, 1 << 30, 1 << 31
+    for m, rtc, ctrl, flags, alarm, bit in _rtcs():
+        exti = m.bus.get("EXTI")
+
+        def seen(seconds):
+            """Times at which alarm A fires during the next ``seconds``, its flag cleared each time."""
+            out, end = [], m.clock.seconds + seconds
+            while m.clock.seconds < end:
+                m.advance(min(0.5, end - m.clock.seconds))
+                if rtc.read32(flags) & bit:
+                    out.append(_date(rtc))
+                    rtc.write32(*((0x5C, bit) if flags == 0x50 else (flags, ~bit & 0xFFFF7F)))
+                    assert exti.regs.get(0x14, 0) & 1 << 17
+                    exti.write32(0x14, 1 << 17)
+            return out
+
+        def start(value):
+            _set_rtc(rtc, (TSH, 0x115930), (DATE, 0x261220))         # a Sunday
+            rtc.write32(alarm, value)
+            rtc.write32(ctrl, 0x100)
+
+        start(MSK_D | 0x120000)
+        assert seen(60) == [("0x261220", "0x120000")]
+        rtc.write32(TSH, 0x115959)                                   # set back: comes again
+        assert seen(3) == [("0x261220", "0x120000")]
+        start(MSK_D | MSK_H | MSK_M | 0x15)
+        assert seen(120) == [("0x261220", "0x120015"), ("0x261220", "0x120115")]
+        start(MSK_D | MSK_H | MSK_M | MSK_S)
+        assert len(seen(10.1)) == 10                                 # every second
+        rtc.write32(ctrl, 0)
+        assert seen(5) == []
+        after = rtc.now().replace(year=2026, month=12, day=20, hour=12, minute=0, second=0, microsecond=0)
+        nxt = [rtc._next_match(v, after) for v in (0x31 << 24 | 0x120000, 0x20 << 24 | 0x120000,
+                                                   WDSEL | 3 << 24 | 0x235959, 0)]
+        assert [t and t.isoformat() for t in nxt] == ["2026-12-31T12:00:00", "2027-01-20T12:00:00",
+                                                      "2026-12-23T23:59:59", None]
+
+
+def test_rtc_alarm_interrupts():
+    for (m, rtc, ctrl, *_), irq in zip(_rtcs(), (41, 2, 41)):
+        alarm = 0x20 if ctrl == 8 else 0x48                          # alarm B
+        rtc.write32(alarm, 1 << 31 | 1 << 23 | 1 << 15 | 1 << 7)
+        rtc.write32(ctrl, 0x200)
+        m.advance(2)
+        assert not m.nvic.pending[16 + irq]
+        rtc.write32(ctrl, 0x2200)                                    # with its interrupt
+        m.advance(2)
+        assert m.nvic.pending[16 + irq]
+        rtc.reset()
+        assert _queued(m) == []

@@ -572,10 +572,13 @@ class AdcV2(Base):
 class RtcG4(n32.Rtc):
     """G4 RTC: TR/DR/SSR/ICSR/PRER/WUTR/CR/.../SR/SCR."""
 
+    ALARMS = ((0x40, 1), (0x48, 2))
+    FLAGS, CTRL = 0x50, 0x18
+
     def level(self):
         sr = self.regs.get(0x50, 0)
         cr = self.regs.get(0x18, 0)
-        return {"RTC_WKUP": bool(sr & 4 and cr & 0x4000), "RTC_ALARM": bool(sr & 3 and cr & 0x3000)}
+        return {"RTC_WKUP": bool(sr & 4 and cr & 0x4000), "RTC_ALARM": bool(sr & 1 and cr & 0x1000 or sr & 2 and cr & 0x2000)}
 
     def read32(self, off):
         if off in (0x00, 0x04):
@@ -588,6 +591,7 @@ class RtcG4(n32.Rtc):
 
     def write32(self, off, v):
         if off == 0x0C:
+            self._init_mode(bool(v & 0x80))
             self.regs[0x0C] = (v & 0x80) | (0x40 if v & 0x80 else 0) | 0x37
             return
         if off == 0x5C:  # SCR
@@ -600,6 +604,8 @@ class RtcG4(n32.Rtc):
         self.regs[off] = v
         if off in (0x18, 0x14):
             self._wkup_g4()
+        if off in (0x18, 0x40, 0x48):
+            self._arm_alarms()
 
     def _wkup_g4(self):
         if self.wkup_ev:

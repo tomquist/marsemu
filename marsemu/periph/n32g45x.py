@@ -1441,25 +1441,40 @@ def _unbcd(b: int) -> int:
 
 
 class Rtc(Base):
-    """Calendar RTC.  Runs on virtual time starting at a configurable epoch."""
+    """Calendar RTC.  Runs on virtual time starting at a configurable epoch.
+
+    TSH and DATE are held in the registers only in init mode; leaving it sets
+    the calendar if one of them was written.  From memory of the STM32 manuals,
+    whose register map this RTC shares: init mode, the alarm mask bits, alarms on
+    EXTI line 17.  Not modelled: 12-hour format, sub-second alarms, calibration."""
+
+    #: (alarm register, flag) of alarms A and B; flag register; their bits in CTRL
+    ALARMS = ((0x1C, 0x100), (0x20, 0x200))
+    FLAGS, CTRL = 0x0C, 0x08
 
     def __init__(self, machine, name, base):
         self.epoch = _dt.datetime.now().replace(microsecond=0)
         self.offset = 0.0
         self.wkup_ev = None
+        self.alarm_evs = [None, None]
+        self.cal_written = False
         super().__init__(machine, name, base)
         self.register_levels()
 
     def reset(self):
         super().reset()
         self.regs.update({0x0C: 0x07 | 0x20 | 0x10, 0x10: 0x007F00FF, 0x14: 0xFFFF})
-        if self.wkup_ev:
-            self.wkup_ev.cancel()
-            self.wkup_ev = None
+        for ev in (self.wkup_ev, *self.alarm_evs):
+            if ev:
+                ev.cancel()
+        self.wkup_ev = None
+        self.alarm_evs = [None, None]
+        self.cal_written = False
 
     def system_reset(self, why):
         """The RTC is in the backup domain (from memory of the STM32 manuals):
         only init mode ends."""
+        self._init_mode(False)
         self.regs[0x0C] = self.regs.get(0x0C, 0) & ~0xC0
 
     def backup_reset(self) -> None:
@@ -1472,14 +1487,21 @@ class Rtc(Base):
     def level(self):
         sts = self.regs.get(0x0C, 0)
         ctrl = self.regs.get(0x08, 0)
-        return {"RTC": bool(sts & 0x400 and ctrl & 0x4000), "RTCAlarm": bool(sts & 0x300 and ctrl & 0x3000)}
+        wkup = bool(sts & 0x400 and ctrl & 0x4000)
+        alarm = bool(sts & 0x100 and ctrl & 0x1000 or sts & 0x200 and ctrl & 0x2000)
+        if "RTCAlarm" not in self.irqs:             # STM32F0: one interrupt for all
+            return {"RTC": wkup or alarm}
+        return {"RTC": wkup, "RTCAlarm": alarm}
 
-    def read32(self, off):
+    def _calendar(self, off: int) -> int:
         t = self.now()
         if off == 0x00:
             return _bcd(t.second) | (_bcd(t.minute) << 8) | (_bcd(t.hour) << 16)
-        if off == 0x04:
-            return _bcd(t.day) | (_bcd(t.month) << 8) | ((t.isoweekday()) << 13) | (_bcd(t.year % 100) << 16)
+        return _bcd(t.day) | (_bcd(t.month) << 8) | ((t.isoweekday()) << 13) | (_bcd(t.year % 100) << 16)
+
+    def read32(self, off):
+        if off in (0x00, 0x04):
+            return self.regs.get(off, 0) if self.regs.get(0x0C, 0) & 0x80 else self._calendar(off)
         if off == 0x0C:
             return self.regs.get(0x0C, 0) | 0x20 | 0x04 | 0x10
         if off == 0x28:
@@ -1488,6 +1510,7 @@ class Rtc(Base):
 
     def write32(self, off, v):
         if off == 0x0C:
+            self._init_mode(bool(v & 0x80))
             cur = self.regs.get(0x0C, 0)
             if v & 0x80:
                 cur |= 0xC0
@@ -1497,19 +1520,90 @@ class Rtc(Base):
             self.regs[0x0C] = cur
             return
         if off in (0x00, 0x04):
-            self.regs[off] = v
-            tsh, date = self.regs.get(0x00, 0), self.regs.get(0x04, 0)
-            try:
-                newt = _dt.datetime(2000 + _unbcd((date >> 16) & 0xFF), max(1, _unbcd((date >> 8) & 0x1F)),
-                                    max(1, _unbcd(date & 0x3F)), _unbcd((tsh >> 16) & 0x3F),
-                                    _unbcd((tsh >> 8) & 0x7F), _unbcd(tsh & 0x7F))
-                self.offset += (newt - self.now()).total_seconds()
-            except ValueError:
-                pass
+            self._write_calendar(off, v)
             return
         self.regs[off] = v
         if off in (0x08, 0x14):
             self._wkup()
+        if off in (0x08, 0x1C, 0x20):
+            self._arm_alarms()
+
+    def _init_mode(self, on: bool) -> None:
+        """INIT is about to change to ``on``: take the calendar into the registers, or set it."""
+        if on and not self.regs.get(0x0C, 0) & 0x80:
+            self.regs[0x00], self.regs[0x04] = self._calendar(0x00), self._calendar(0x04)
+            self.cal_written = False
+        elif not on and self.cal_written:
+            self._set_calendar(self.regs[0x00], self.regs[0x04])
+
+    def _write_calendar(self, off: int, v: int) -> None:
+        self.regs[off] = v
+        if self.regs.get(0x0C, 0) & 0x80:
+            self.cal_written = True
+        else:                                       # outside init mode: the other half runs on
+            self._set_calendar(v if off == 0x00 else self._calendar(0x00), v if off == 0x04 else self._calendar(0x04))
+
+    def _set_calendar(self, tsh: int, date: int) -> None:
+        self.cal_written = False
+        try:
+            newt = _dt.datetime(2000 + _unbcd((date >> 16) & 0xFF), max(1, _unbcd((date >> 8) & 0x1F)),
+                                max(1, _unbcd(date & 0x3F)), _unbcd((tsh >> 16) & 0x3F),
+                                _unbcd((tsh >> 8) & 0x7F), _unbcd(tsh & 0x7F))
+        except ValueError:
+            return
+        self.offset += (newt - self.now()).total_seconds()
+        self._arm_alarms()
+
+    # -- alarms ------------------------------------------------------------
+    def _next_match(self, reg: int, after: _dt.datetime) -> Optional[_dt.datetime]:
+        """The first full second after ``after`` that matches an alarm register."""
+        start = after.replace(microsecond=0) + _dt.timedelta(seconds=1)
+
+        def field(masked, value, n):
+            return range(n) if reg & masked else ((value,) if value < n else ())
+        seconds = field(1 << 7, _unbcd(reg & 0x7F), 60)
+        minutes = field(1 << 15, _unbcd(reg >> 8 & 0x7F), 60)
+        hours = field(1 << 23, _unbcd(reg >> 16 & 0x3F), 24)
+        for days in range(63):                      # the 31st comes at least this often
+            day = start.date() + _dt.timedelta(days=days)
+            if not reg & 1 << 31 and (day.isoweekday() != (reg >> 24 & 0xF) if reg & 1 << 30
+                                      else day.day != _unbcd(reg >> 24 & 0x3F)):
+                continue
+            first = (start.hour, start.minute, start.second) if not days else (0, 0, 0)
+            for h in hours:
+                if h < first[0]:
+                    continue
+                for mi in minutes:
+                    if (h, mi) < first[:2]:
+                        continue
+                    for sec in seconds:
+                        if (h, mi, sec) >= first:
+                            return _dt.datetime(day.year, day.month, day.day, h, mi, sec)
+        return None
+
+    def _arm_alarms(self) -> None:
+        for i in (0, 1):
+            self._arm_alarm(i, self.now())
+
+    def _arm_alarm(self, i: int, after: _dt.datetime) -> None:
+        ev, self.alarm_evs[i] = self.alarm_evs[i], None
+        if ev:
+            ev.cancel()
+        off, flag = self.ALARMS[i]
+        if not self.regs.get(self.CTRL, 0) & 0x100 << i:
+            return
+        due = self._next_match(self.regs.get(off, 0), after)
+        if due is None:
+            return
+
+        def fire():
+            self.regs[self.FLAGS] = self.regs.get(self.FLAGS, 0) | flag
+            self.m.bus.get("EXTI").trigger(17)
+            self.update_irq()
+            self._arm_alarm(i, due)
+        # now() counts whole microseconds: one more, so that the calendar shows the alarm's second
+        us = (due - self.now()) // _dt.timedelta(microseconds=1) + 1
+        self.alarm_evs[i] = self.m.clock.after_us(us, fire, "rtc-alarm")
 
     def _wkup(self) -> None:
         if self.wkup_ev:
