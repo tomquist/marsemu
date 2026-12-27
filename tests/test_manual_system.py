@@ -4,6 +4,7 @@ import datetime
 import struct
 
 import pytest
+from unicorn import arm_const
 
 from marsemu.core.machine import Machine
 from marsemu.core.strict import APB1EN, APB2EN, enable
@@ -637,6 +638,37 @@ def test_a_delay_that_reads_systick_right_after_its_start():
         m.run(cycles=500)
         assert m.clock.cycles < 110_000
     assert m.clock.cycles >= 100_000
+
+
+@pytest.mark.parametrize("ctrl, first, then, due", [(3, 20000, 99, 800), (7, 0, 99, 100)])
+def test_a_shorter_systick_period_starts_in_time(ctrl, first, then, due):
+    # LOAD = r1 ; CTRL = r2 ; nop ; LOAD = r3 ; b .       (r0 = 0xE000E010)
+    m, irq = chip(False, code=struct.pack("<5H", 0x6041, 0x6002, 0xBF00, 0x6043, 0xE7FE), handler=b"\x70\x47"), []
+    pend = m.nvic.set_pending
+    m.nvic.set_pending = lambda e: (irq.append(m.clock.cycles), pend(e))
+    for name, v in (("r0", 0xE000E010), ("r1", first), ("r2", ctrl), ("r3", then)):
+        m.uc.reg_write(getattr(arm_const, "UC_ARM_REG_" + name.upper()), v)
+    m.run(cycles=5 * due)
+    assert due <= irq[0] <= due + 20 and all(0 <= t - irq[0] - k * due <= 2 for k, t in enumerate(irq))
+
+
+@pytest.mark.parametrize("load", [50, 99, 1000])
+def test_the_systick_period_does_not_drift(load):
+    m, irq = chip(False, handler=b"\x70\x47"), []
+    m.nvic.set_pending = lambda e: irq.append(m.clock.cycles)
+    m.bus.write(0xE000E014, load)
+    m.bus.write(0xE000E010, 7)
+    m.run(cycles=101 * (load + 1))
+    assert abs(irq[100 - 1] - 100 * (load + 1)) <= 2
+
+
+def test_the_cycle_counter_runs_inside_a_slice_and_can_be_set():
+    # r1 = CYCCNT ; 4 x nop ; r2 = CYCCNT ; CYCCNT = r3 ; r4 = CYCCNT ; b .
+    m = chip(False, code=struct.pack("<9H", 0x6841, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0x6842, 0x6043, 0x6844, 0xE7FE))
+    m.uc.reg_write(arm_const.UC_ARM_REG_R0, 0xE0001000)
+    m.uc.reg_write(arm_const.UC_ARM_REG_R3, 1000)
+    m.run(cycles=100)
+    assert 5 <= m.reg("r2") - m.reg("r1") <= 15 and 1000 < m.reg("r4") <= 1010
 
 
 def test_the_bus_fault_address_can_be_written():

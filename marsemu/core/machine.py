@@ -947,12 +947,19 @@ class Machine:
         interrupt either, everything else goes on.  Returns when that ends."""
         start = max(self.now(), self._flash_until)
         self._flash_until, self._flash_range = start + cycles, (lo, hi)
+        self._stop_after_store()
+        return self._flash_until
+
+    def _stop_after_store(self) -> None:
         if self.running and not self._early:
-            # stop after the store that started this
             pc = self.rr(A.UC_ARM_REG_PC)
             self._early, self._early_pc = True, (pc, self._store_size(pc))
             self.uc.emu_stop()
-        return self._flash_until
+
+    def due_at(self, when: int) -> None:
+        """The running code's store has brought an event forward to ``when``: the slice may not run past it."""
+        if when < self.clock.cycles + self.slice_cycles:
+            self._stop_after_store()
 
     def power_cut(self, seed: int = 0) -> bool:
         """The supply goes now.  A flash operation under way stays half done

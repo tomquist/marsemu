@@ -1194,9 +1194,9 @@ class Usart(Base):
             # a circular channel goes on without a gap: no TC between its passes
             more = self._tx_hold or ch.active() and ch.cfg() & 0x20
             self._set(self.TXE if more else self.TXE | self.TC)
-            self._tx(block)
             if self._tx_hold and self._tx_ev is None:
                 self._tx_frame(self._tx_hold.popleft(), clock.cycles)
+            self._tx(block)                         # after that: who gets it may write as well
             self.update_irq()
         end = start + bc * len(data)
         self._tx_dma = rec = [clock.at(end, done, self.name + "-txc"), done, data, start, 0]

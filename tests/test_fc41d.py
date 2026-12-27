@@ -302,6 +302,36 @@ def test_a_message_waits_for_a_long_answer_without_a_reply_delay_too():
     assert u.rx.endswith(b"message")
 
 
+def test_waiting_messages_keep_their_order_and_a_closed_socket_gives_none():
+    m = Machine()
+    n32g45x.build(m)
+    f, u = Fc41d(m, Network(), Fc41dConfig()), FakeUart()
+    f.attach(u)
+    f.got_ip = True
+    f.on_tx(b'AT+QIOPEN=1,"UDP SERVICE","127.0.0.1",0,12345,1\r\n')
+    m.advance(0.1)
+    old = f.sockets[1]
+    u.rx.clear()
+    f.send(b"x" * 1000)
+    f.socket_received(1, b"stale", ("1.2.3.4", 5))
+    for i in range(5):
+        f.send_after_reply(b"<%d>" % i, 3)
+        m.advance(0.001)
+    f.on_tx(b"AT+QICLOSE=1\r\n")
+    f.on_tx(b'AT+QIOPEN=1,"UDP SERVICE","127.0.0.1",0,12345,1\r\n')
+    f.socket_received(1, b"fresh", ("1.2.3.4", 5))
+    m.advance(1)
+    assert f.sockets[1] is not old and b"stale" not in u.rx and b"fresh" in u.rx
+    assert [bytes(u.rx).index(b"<%d>" % i) for i in range(5)] == sorted(bytes(u.rx).index(b"<%d>" % i) for i in range(5))
+    f.send(b"x" * 1000)
+    f.send_after_reply(b"lost", 0)
+    m.advance(0.005)
+    f.reset_state()
+    f.send_after_reply(b"after", 0)
+    m.advance(1)
+    assert b"lost" not in u.rx and u.rx.endswith(b"after")
+
+
 class _Broker:
     """A minimal MQTT 3.1.1 broker on localhost: CONNACKs every CONNECT and,
     like mosquitto, closes an older connection that has the same client ID."""

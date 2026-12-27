@@ -52,6 +52,7 @@ class Nvic(Peripheral):
         self.fpccr = 0xC0000000                 # ASPEN, LSPEN
         self.cfsr = 0
         self.bfar = 0
+        self.cyc_0 = 0
         self.hfsr = 0
         self.scr = 0
         # SysTick
@@ -192,6 +193,7 @@ class Nvic(Peripheral):
             self.st_top = count or self.st_load
             self.st_event = self.m.clock.at(self.m.now() + (count or self.st_load + 1) * self._st_div(), self._st_fire,
                                             "systick")
+            self.m.due_at(self.st_event.when)
 
     def _st_fire(self) -> None:
         ev = self.st_event
@@ -201,8 +203,8 @@ class Nvic(Peripheral):
         if self.st_ctrl & 2:
             self.set_pending(SYSTICK)
         self.st_top = self.st_load
-        self.st_event = self.m.clock.after((self.st_load + 1) * self._st_div(), self._st_fire,
-                                           "systick") if self.st_load else None
+        self.st_event = self.m.clock.at(ev.when + (self.st_load + 1) * self._st_div(), self._st_fire,
+                                        "systick") if self.st_load else None
 
     def _st_left(self) -> int:
         """Ticks until the running counter reaches 0; more than ``st_top`` while it is at 0, before the reload."""
@@ -279,8 +281,8 @@ class Nvic(Peripheral):
             return self.demcr
         if a == 0xE0001000:
             return self.dwt_ctrl
-        if a == 0xE0001004:
-            return self.m.clock.cycles & 0xFFFFFFFF
+        if a == 0xE0001004:                         # DWT_CYCCNT; counts always
+            return self.m.now() - self.cyc_0 & 0xFFFFFFFF
         if 0xE0000000 <= a < 0xE0000080:  # ITM stimulus ports: always ready
             return 1
         if a == 0xE0042000:  # DBGMCU IDCODE
@@ -304,6 +306,8 @@ class Nvic(Peripheral):
                 self.st_top = self.st_load
                 self.st_event = self.m.clock.at(reload + self.st_top * self._st_div(), self._st_fire,
                                                 "systick") if self.st_load else None
+                if self.st_event:
+                    self.m.due_at(self.st_event.when)
             elif self.st_ctrl & 1 and self.st_event is None:
                 self._st_restart()
         elif a == 0xE000E018:
@@ -380,7 +384,7 @@ class Nvic(Peripheral):
         elif a == 0xE0001000:
             self.dwt_ctrl = v
         elif a == 0xE0001004:
-            pass
+            self.cyc_0 = self.m.now() - v
         elif 0xE0000000 <= a < 0xE0000080:
             self._itm(v & 0xFF)
         else:
