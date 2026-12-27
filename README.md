@@ -168,6 +168,7 @@ power is served at `http://localhost:8090/power`:
 ```bash
 marsemu b2500 HMJ-2/116/*.bin --pv 300,300 --load 300
 marsemu venus3 VNSE3-0/Control/151/*.bin VNSE3-0/BMS/115/*.bin --load 600
+marsemu venusd VNSD-0/Control/149/*.bin VNSD-0/BMS/118/*.bin --load 600 --packs 2
 ```
 
 After the first MQTT connection the command switches the device to

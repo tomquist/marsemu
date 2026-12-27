@@ -122,6 +122,25 @@ whose MOSFETs are on.
 | master | the first pack (claims at boot) | the pack with the master marker |
 | when the stack is coded | as soon as an uncoded pack announces itself | 2 s after boot |
 
+**Venus D: which pack is master matters.** By default the first pack is an
+uncoded one and the others carry the slave marker. Such a master stays in the
+BMS firmware's single-pack branch: it codes the stack, but **never rotates the
+packs**. To run the stack as units in the field do (charge in 10 % steps,
+discharge and full-pack rotation), pass `coded_stack=True`. Every pack then
+carries the marker, as after a BMS factory reset, and the first pack's BMS key
+is held for 7 s at start; it takes address 1 as a multi-pack master and codes
+the others about 10 s in. This is a Python API option only, there is no
+command line flag:
+
+```python
+from marsemu.plant.battery import LfpPack
+from marsemu.plant.venusd import VenusD
+
+packs = [LfpPack(cells_n=16, capacity_ah=50.0, soc=s, **VenusD.PACK_KW) for s in (0.5, 0.3)]
+v = VenusD(CONTROL, BMS, packs=packs, coded_stack=True)
+v.run(20)
+```
+
 ## Venus C/E
 
 The Venus C and E (HMG-50, control V146–V158) have no inverter MCU: the
