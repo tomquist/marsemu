@@ -112,6 +112,10 @@ emu.machine.bus.get("ADC1").values[3] = 2900                                   #
 emu.machine.bus.get("GPIOB").set_input(14, 0)                                  # a button
 ```
 
+In a whole B2500 the plant sets the ADC channels and the front end's
+measurements itself, so values written like this are lost there: use
+`b.plant.override("pv_v0", 2900)` ([names](interfaces.md#faults-b2500)).
+
 `Emulator(..., fc41d_firmware="….rbl")` (or `control_kwargs={"fc41d_firmware": …}`
 of a whole device) runs the Wi-Fi module's own firmware. `emu.fc41d` then is a
 `marsemu.fc41d.firmware.Fc41dFirmware` with the same interface; `emu.fc41d.chip`

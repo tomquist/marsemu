@@ -576,6 +576,14 @@ class B2500Session(DeviceSession):
             self.sun = [max(0.0, float(x)) for x in c["w"]][:2]
             self.dev.set_pv(self.sun)
             return True
+        if op == "fault" and c["name"] not in self.faults:
+            # the plant's own (see B2500Plant.override): "value", or just "on"
+            name, value = self.plant.check_override(c["name"], c.get("value", True) if c.get("on", True) else None)
+            self.plant.override(name, value)
+            self._log("EVT" if value is None else "ALARM", "",
+                      f"{name} works again" if value is None else f"fault {name} = {value} injected")
+            self._mark = name + (" cleared" if value is None else " fault")
+            return True
         if op == "scenario" and c.get("name") == "cloud":
             sun = list(self.sun)
             self.dev.set_pv([w * 0.15 for w in sun])
@@ -611,6 +619,7 @@ class B2500Session(DeviceSession):
     def _device_snapshot(self) -> dict:
         st, afe, d = self.plant, self.plant.afe, self.dev
         return {
+            "overrides": dict(st.overrides),
             "heatsink": round(max(st.heatsinks), 1),
             "pv": [{"avail": round(a, 1), "w": round(w, 1), "v": round(c.v, 2), "a": round(c.i, 3),
                     "v_ref": round(c.v_ref, 2), "i_lim": round(c.i_lim, 2), "on": bool(c.enabled)}

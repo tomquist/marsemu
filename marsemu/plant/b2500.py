@@ -43,7 +43,7 @@ import json
 import logging
 import math
 import os
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, Sh367309
 from .battery import LfpPack
@@ -68,6 +68,13 @@ HMB_LAYOUT = {
     "pv_v0": ("ADC1", 3), "pv_i0": ("ADC2", 4), "pv_v1": ("ADC2", 5), "pv_i1": ("ADC2", 12),
     "out_i0": ("ADC1", 1), "out_i1": ("ADC1", 2),
 }
+
+
+#: the heatsink NTCs, on the same channels in every build
+HEATSINK_LAYOUT = {"heatsink0": ("ADC2", 8), "heatsink1": ("ADC2", 9)}
+
+#: what a broken or shorted battery NTC looks like to the front end, kOhm
+NTC_FAULT_KOHM = {"open": 1e6, "short": 0.0}
 
 
 def v_to_adc(volts: float) -> int:
@@ -456,6 +463,8 @@ class ExtensionPack:
         self.uart = emu.machine.bus.get(uart)
         self.parser = FrameParser()
         self.answered = 0
+        #: False: unplugged; it neither answers nor carries current
+        self.connected = True
         #: what the pack allows: bit 0 discharge, bit 1 charge
         self.fets = 3
         self.protect()
@@ -481,10 +490,14 @@ class ExtensionPack:
 
     def _link(self, request: bytes) -> None:
         from ..b2500bus import link_reply
+        if not self.connected:
+            return
         self.uart.inject(link_reply(request, self.pack.current_a * 1000, self.fets))
 
     def _reply(self) -> None:
         from ..b2500bus import pack_reply
+        if not self.connected:
+            return
         p = self.pack
         v = p.voltage
         self.uart.inject(pack_reply(self.index, [c * 1000 for c in p.cell_voltages], v * 1000, p.current_a * 1000,
@@ -580,6 +593,8 @@ class B2500Plant:
         #: the pack's ambient temperature.  It does not follow the load: the board's
         #: thermal resistance is not known
         self.heatsink_c = heatsink_c
+        #: the faults in force, name -> value (see :meth:`override`)
+        self.overrides: Dict[str, Union[float, str]] = {}
         self.adc = {}
         #: signal -> (ADC, channel); resolved from the image once the ADC DMA runs
         self.layout: Optional[dict] = HMB_LAYOUT if self.v1 else None
@@ -620,10 +635,14 @@ class B2500Plant:
         else:
             values.update(out_v0=v_to_adc(out[0].v), out_i0=out_i_to_adc(out[0].i),
                           out_v1=v_to_adc(out[1].v), out_i1=out_i_to_adc(out[1].i))
-        layout = self.layout or HMA_V232_LAYOUT
-        adc = {pin: values[sig] for sig, pin in layout.items()}
-        adc[("ADC2", 8)], adc[("ADC2", 9)] = (heatsink_adc(t) for t in self.heatsinks)
-        self.adc = adc
+        values.update(zip(HEATSINK_LAYOUT, (heatsink_adc(t) for t in self.heatsinks)))
+        values.update({sig: v for sig, v in self.overrides.items() if sig in values})
+        self.adc = {pin: values[sig] for sig, pin in self.adc_layout.items()}
+
+    @property
+    def adc_layout(self) -> Dict[str, Tuple[str, int]]:
+        """Signal -> (ADC, channel), as far as it is known by now."""
+        return {**(self.layout or HMA_V232_LAYOUT), **HEATSINK_LAYOUT}
 
     def _resolve_layout(self) -> None:
         """Which ADC channel carries which signal in this build (see
@@ -687,11 +706,12 @@ class B2500Plant:
         afe.tick()
 
     def _sense(self, afe: Sh367309) -> None:
-        afe.set_cells_mv([v * 1000 for v in self.pack.cell_voltages])
-        r = afe_ntc_kohm(self.pack.temp_c)
+        ov = self.overrides
+        afe.set_cells_mv([ov.get(f"cell{k}", v * 1000) for k, v in enumerate(self.pack.cell_voltages, 1)])
         for k in range(3):
-            afe.set_ntc_kohm(k, r)
-        afe.set_current(self.pack.current_a, RSENSE_OHM)
+            t = ov.get(f"ntc{k + 1}", self.pack.temp_c)
+            afe.set_ntc_kohm(k, NTC_FAULT_KOHM[t] if t in NTC_FAULT_KOHM else afe_ntc_kohm(t))
+        afe.set_current(ov.get("current", self.pack.current_a), RSENSE_OHM)
 
     # -- physics
     def _schedule(self) -> None:
@@ -753,8 +773,64 @@ class B2500Plant:
         extension packs by their own cell limits.  A completely empty or full
         pack drops out too."""
         bit = 2 if charge else 1
-        gates = [(self.pack, self.afe.fets())] + [(x.pack, x.fets) for x in self.ext]
+        gates = [(self.pack, self.afe.fets())] + [(x.pack, x.fets) for x in self.ext if x.connected]
         return [q for q, fets in gates if fets & bit and (q.can_charge if charge else q.can_discharge)]
+
+    # -- faults
+    def check_override(self, name: str, value) -> Tuple[str, Union[float, str, None]]:
+        """The name and value :meth:`override` would use; ValueError if there is no such fault."""
+        signals = [*self.adc_layout, *(f"cell{k + 1}" for k in range(len(self.pack.cells))), "ntc1", "ntc2", "ntc3",
+                   "current"]
+        words = {"afe": ("nack", "bad_crc"), "inverter1": ("off",), "inverter2": ("off",),
+                 **{f"ext{x.index}": ("off",) for x in self.ext}}
+        if name not in signals and name not in words:
+            raise ValueError(f"unknown fault {name!r}; there are {', '.join([*signals, *words])}")
+        if value is None or value is False or value in ("clear", ""):
+            return name, None
+        if name in words:
+            value = words[name][0] if value is True else value
+            if value not in words[name]:
+                raise ValueError(f"{name}: expected {' or '.join(words[name])}, not {value!r}")
+            return name, value
+        if name.startswith("ntc") and value in NTC_FAULT_KOHM:
+            return name, value
+        lo, hi, unit = ((0, 4095, "ADC counts") if name in self.adc_layout else (0, 5000, "mV") if name.startswith("cell")
+                        else (-50, 150, "degC, open or short") if name.startswith("ntc") else (-250, 250, "A"))
+        try:
+            v = math.nan if value is True else float(value)
+        except (TypeError, ValueError):
+            v = math.nan
+        if not lo <= v <= hi:
+            raise ValueError(f"{name}: expected {lo} to {hi} {unit}, not {value!r}")
+        return name, int(v) if name in self.adc_layout else v
+
+    def override(self, name: str, value=None) -> None:
+        """Make a sensor or a part fail; ``value`` None makes it work again.
+        Only what the firmware sees (or can reach) changes, not the pack behind it:
+        to change that, set ``pack.cells[n].soc``, ``pack.temp_c`` or ``heatsink_c``.
+
+        ===============================  =================================================
+        ``pv_v0`` .. ``out_i1``,         ADC counts, 0-4095 (names of :attr:`adc_layout`;
+        ``heatsink0``, ``heatsink1``     a broken heatsink NTC reads 4095, a shorted one 0)
+        ``cell1`` ..                     cell voltage at the front end, mV
+        ``ntc1`` .. ``ntc3``             battery temperature, degC, or ``"open"``, ``"short"``
+        ``current``                      battery current at the front end, A (+ = charge)
+        ``afe``                          ``"nack"``: silent, or ``"bad_crc"``
+        ``ext1``, ``ext2``               ``"off"``: extension pack unplugged
+        ``inverter1``, ``inverter2``     ``"off"``: nothing connected to the output
+        ===============================  ================================================="""
+        name, value = self.check_override(name, value)
+        if value is None:
+            self.overrides.pop(name, None)
+        else:
+            self.overrides[name] = value
+        if name == "afe":
+            self.afe.fail = value
+        elif name.startswith("ext"):
+            next(x for x in self.ext if x.index == int(name[3:])).connected = value is None
+        elif name.startswith("inverter"):
+            self.inverters[int(name[8:]) - 1].connected = value is None
+        self._refresh_adc()
 
     # -- user side
     def set_pv(self, watts: Sequence[float]) -> None:
@@ -792,6 +868,7 @@ class B2500Plant:
             "fets": self.afe.fets(),
             "afe_trips": sorted(self.afe.trips),
             **({"passthrough": self.passthrough_on} if self.v1 else {}),
+            **({"faults": dict(self.overrides)} if self.overrides else {}),
             **({"ext": [{"soc": round(x.pack.soc * 100, 2), "pack_v": round(x.pack.voltage, 2),
                          "i_a": round(x.pack.current_a, 2), "fets": x.fets} for x in self.ext]} if self.ext else {}),
         }

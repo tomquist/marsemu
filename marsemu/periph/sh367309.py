@@ -108,6 +108,9 @@ class Sh367309(I2cDevice):
         self.reads: Dict[int, int] = {}
         self.writes: Dict[int, int] = {}
         self.bad_crc = 0
+        #: fault injection: "nack" (does not answer) or "bad_crc" (every read ends in a wrong CRC).
+        #: The chip itself goes on measuring and protecting
+        self.fail: Optional[str] = None
         #: charge/discharge state detection voltage across the sense resistor, V
         self.state_v = 200e-6
         self._dir = 0
@@ -216,6 +219,10 @@ class Sh367309(I2cDevice):
 
     # -- I2C
     def start(self, read: bool) -> bool:
+        if self.fail == "nack":
+            self.wire = []
+            self.reading = False
+            return False
         if read:
             if len(self.wire) == 3:
                 self.reading = True
@@ -255,7 +262,8 @@ class Sh367309(I2cDevice):
         data = [self.regs[r] if (r <= 0x19 or 0x40 <= r <= 0x72) else 0xFF for r in range(reg, reg + n)]
         if reg <= BFLAG2 < reg + n:
             self.regs[BFLAG2] &= ~0x30                # VADC/CADC flags clear on read
-        self._out = data + [crc8_07(self.wire[:3] + [ADDR << 1 | 1] + data)]
+        crc = crc8_07(self.wire[:3] + [ADDR << 1 | 1] + data)
+        self._out = data + [crc ^ 0xFF if self.fail == "bad_crc" else crc]
 
     def _write(self, reg: int, value: int) -> None:
         self.writes[reg] = self.writes.get(reg, 0) + 1

@@ -199,7 +199,7 @@ class CtCallback:
 
 
 # --------------------------------------------------------------------------- HTTP
-def serve_http(port: int, house: House, status, set_pv=None) -> ThreadingHTTPServer:
+def serve_http(port: int, house: House, status, set_pv=None, set_faults=None) -> ThreadingHTTPServer:
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -242,6 +242,14 @@ def serve_http(port: int, house: House, status, set_pv=None) -> ThreadingHTTPSer
                     return self._json({"error": 'expected {"pv": [W, W, W, W]}'}, 400)
                 set_pv(pv)
                 return self._json({"pv": pv})
+            if self.path.startswith("/fault") and set_faults is not None:
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError('expected {"NAME": VALUE}, null to clear')
+                    return self._json(set_faults(body))
+                except ValueError as exc:
+                    return self._json({"error": str(exc)}, 400)
             self._json({"error": "not found"}, 404)
 
     srv = ThreadingHTTPServer(("0.0.0.0", port), H)
@@ -382,6 +390,19 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
 
 
 # --------------------------------------------------------------------------- command
+def timed_fault(text: str) -> tuple:
+    """``T:NAME=VALUE`` of ``--fault``, as (seconds, name, value)."""
+    t, _, rest = text.partition(":")
+    name, eq, value = rest.partition("=")
+    try:
+        at = float(t)
+    except ValueError:
+        at = -1.0
+    if not (0 <= at < float("inf") and name and eq):
+        raise argparse.ArgumentTypeError(f"expected T:NAME=VALUE, not {text!r}")
+    return at, name, value
+
+
 def add_parser(sub) -> None:
     for cmd, model in (("venus3", "Venus E 3.0"), ("venusd", "Venus D"), ("venusa", "Venus A"), ("venusce", "Venus C/E"),
                        ("jupiter", "Jupiter C/E/C Plus"), ("venusmini", "Venus E Mini"), ("b2500", "B2500")):
@@ -428,6 +449,10 @@ def _add(sub, cmd: str, model: str) -> None:
                        help="power limit of the microinverter input on each output, W DC; 0: nothing connected")
         v.add_argument("--extension-packs", type=int, default=0, choices=[0, 1, 2],
                        help="extension battery packs on the bus (same SOC as --soc)")
+        v.add_argument("--fault", action="append", type=timed_fault, default=[], metavar="T:NAME=VALUE",
+                       help="from T virtual seconds on, let a sensor or part fail, e.g. 60:cell1=2000 (mV), "
+                            "60:ntc1=open, 60:afe=nack, 60:ext1=off; 90:cell1=clear ends it (repeatable; "
+                            "names in docs/interfaces.md)")
     v.add_argument("-t", "--seconds", type=float, default=None, help="virtual seconds to run (default: forever)")
     v.add_argument("--state-dir", help="persist control flash/EEPROM and module state here")
     resumed = "; a B2500 with --state-dir goes on from the last run" if cmd == "b2500" else ""
@@ -555,6 +580,23 @@ def cmd_venus3(args) -> int:
     if args.cmd == "b2500" and temp_given:           # also when the rest is resumed
         for q in [v.pack] + v.plant.ext_packs:
             q.temp_c = args.temp
+    set_faults = None
+    if args.cmd == "b2500":
+        try:
+            faults = [(at, *v.plant.check_override(name, value)) for at, name, value in args.fault]
+        except ValueError as exc:
+            print(f"--fault: {exc}", file=sys.stderr)
+            return 2
+        for at, name, value in faults:
+            v.sim.at(at, lambda name=name, value=value: v.plant.override(name, value))
+
+        def set_faults(body: dict) -> dict:
+            """From the HTTP thread: check here, apply on the simulation's own."""
+            checked = dict(v.plant.check_override(name, value) for name, value in body.items())
+            for name, value in checked.items():
+                v.sim.after(0, lambda name=name, value=value: v.plant.override(name, value))
+            now = {**v.plant.overrides, **checked}
+            return {"faults": {name: value for name, value in now.items() if value is not None}}
     mppt = getattr(v, "mppt", None)
     set_pv = v.set_pv if hasattr(v, "set_pv") else (mppt.set_pv if mppt else None)
     e = v.control
@@ -585,7 +627,7 @@ def cmd_venus3(args) -> int:
         print(f"Ethernet: Modbus TCP on 127.0.0.1:{v.ch395.host_port}", flush=True)
     status = lambda: {**v.status(), "grid": house.grid(), "ct_polls": meter.polls}
     if args.http_port:
-        serve_http(args.http_port, house, status, set_pv)
+        serve_http(args.http_port, house, status, set_pv, set_faults)
         print(f"grid power at http://127.0.0.1:{args.http_port}/power, status at /status", flush=True)
 
     e.on("mqtt_publish", lambda t, p: log.info("MQTT> %s %s", t, p[:200]))

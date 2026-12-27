@@ -1026,6 +1026,7 @@ function renderHudCommon() {
   $("playBtn").setAttribute("aria-label", SN.running ? "Pause" : "Run");
   document.querySelectorAll("[data-speed]").forEach((x) => x.setAttribute("aria-pressed", String(+x.dataset.speed === SN.speed)));
   for (const [id, k] of [["fWifi", "wifi"], ["fCt", "ct"], ["fHot", "heat"]]) if (document.activeElement !== $(id)) $(id).checked = !!S.f[k];
+  if (document.activeElement !== $("fAfe")) $("fAfe").checked = !!(SN.overrides || {}).afe;
 }
 /* --------------------------------------------------------- inspector */
 let sel = "mcu";
@@ -1656,7 +1657,7 @@ $("scCloud").addEventListener("click", () => control({ op: "scenario", name: "cl
 $("scExport").addEventListener("click", () => control({ op: "scenario", name: "surplus" }));
 $("scHouseExport").addEventListener("click", () => control({ op: "scenario", name: "export" }));
 $("scGridLoss").addEventListener("click", () => control({ op: "scenario", name: "grid_loss" }));
-for (const [id, name] of [["fWifi", "wifi"], ["fCt", "ct"], ["fHot", "heat"]])
+for (const [id, name] of [["fWifi", "wifi"], ["fCt", "ct"], ["fHot", "heat"], ["fAfe", "afe"]])
   $(id).addEventListener("change", (e) => control({ op: "fault", name, on: e.target.checked }));
 
 /* -------------------------------------------------------------- trace */
@@ -1785,6 +1786,7 @@ function buildLayout(model, channels) {
   $("houseHead").textContent = ct ? "House and batteries" : pv ? "House and sun" : "House";
   const hmi = model === "HMI";
   $("scStep").hidden = ct; $("fHot").parentElement.hidden = ct || hmi; $("fCt").parentElement.hidden = ct || hmi;
+  $("fAfe").parentElement.hidden = model !== "B2500";
   $("askBtn").textContent = `Ask for status (${statusCmd()})`;
   if (channels) buildFilters(channels);
   sel = "mcu";

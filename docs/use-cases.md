@@ -58,7 +58,9 @@ Examples by task, with the options that do it. `CONTROL.bin`, `BMS.bin` and
 * *Edge cases*: start empty or full (`--soc 3`, `--soc 99`), cold (`--temp -5`),
   lose Wi‑Fi (`wifi-down` in `-i`), press buttons (`--gpio B14=0`), fake a
   sensor (`--adc ADC1:3=1800`), answer cloud requests your way
-  (`--http-rule 'getDeviceVersion=200:{...}'`).
+  (`--http-rule 'getDeviceVersion=200:{...}'`). On a B2500, a low cell, a broken
+  temperature sensor or a silent battery front end: `--fault 60:cell1=2000`
+  ([names](interfaces.md#faults-b2500)).
 * *Upgrade paths*: run an old image, then a new one on the same `--state-dir`,
   and see what survives in flash and EEPROM.
 * *Firmware regressions*: run two versions through the same scenario with

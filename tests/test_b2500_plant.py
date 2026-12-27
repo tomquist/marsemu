@@ -508,3 +508,180 @@ def test_dashboard_server_resumes_by_default(monkeypatch, tmp_path):
     app.start({"image": "x.bin"})
     app.start({"image": "x.bin", "soc": 20})
     assert [(k["soc"], k["resume"]) for k in made] == [(60.0, True), (20.0, False)]
+
+
+# -- faults
+ALL_ADC = [*HMA_V232_LAYOUT, "heatsink0", "heatsink1"]
+
+
+@pytest.mark.parametrize("name", ALL_ADC)
+def test_an_adc_signal_can_be_overridden(b2500_bench, name):
+    b = b2500_bench(pv=[300, 200])
+    b.pins(6, 7)
+    b.run(1)
+    p = b.plant
+    pin, before = p.adc_layout[name], dict(p.adc)
+    p.override(name, 1800)
+    b.run(0.1)
+    assert p._sample(*pin) == 1800 and {k: v for k, v in p.adc.items() if k != pin} == pytest.approx(
+        {k: v for k, v in before.items() if k != pin}, abs=2)
+    p.override(name)
+    assert p._sample(*pin) == pytest.approx(before[pin], abs=2)
+
+
+def test_front_end_measurements_can_be_overridden(b2500_bench):
+    b = b2500_bench(pack=pack(0.5), pv=[300, 0])
+    b.pins(6)
+    b.run(1)
+    word = lambda reg: int.from_bytes(bytes(b.afe_read(reg, 2)), "big", signed=True)
+    healthy = [word(r) for r in (CELL1 + 4, 0x46, 0x48, 0x6E)]
+    for name, value in (("cell3", 2000), ("ntc1", "open"), ("ntc2", "short"), ("current", -10)):
+        b.plant.override(name, value)
+    assert word(CELL1 + 4) * 5 / 32 == pytest.approx(2000, abs=0.2)
+    assert word(0x46) > 32700 and word(0x48) == 0
+    assert 200 * word(0x6E) / 21470 / RSENSE_OHM / 1000 == pytest.approx(-10, abs=0.02)
+    assert b.pack.min_cell_v() > 3.2 and b.pack.current_a > 5, "the pack itself is fine"
+    assert b.plant.status()["faults"] == {"cell3": 2000, "ntc1": "open", "ntc2": "short", "current": -10}
+    for name in list(b.plant.overrides):
+        b.plant.override(name, "clear")
+    assert [word(r) for r in (CELL1 + 4, 0x46, 0x48, 0x6E)] == pytest.approx(healthy, abs=5)
+    assert "faults" not in b.plant.status()
+
+
+def test_the_front_end_can_be_silent_or_garbled(b2500_bench):
+    from marsemu.periph.sh36735 import crc8_07
+    b = b2500_bench()
+    i2c = b.emu.machine.bus.get("I2C2")
+
+    def acknowledged():
+        i2c.write32(0x00, 0x101)
+        i2c.write32(0x10, 0x34)
+        failed = bool(i2c.read32(0x14) & 0x400)       # acknowledge failure
+        i2c.write32(0x14, 0)
+        i2c.write32(0x00, 0x201)
+        return not failed
+    assert acknowledged()
+    b.plant.override("afe", "nack")
+    assert not acknowledged()
+    b.plant.override("afe", None)
+    assert acknowledged()
+    b.plant.override("afe", "nack")                   # a driver that gives up without a STOP and starts over
+    i2c.write32(0x00, 0x101)
+    i2c.write32(0x10, 0x34)
+    assert i2c.read32(0x18) & 2
+    i2c.write32(0x00, 0x400)
+    i2c.write32(0x00, 0x401)
+    assert not i2c.read32(0x18) & 3 and not i2c.read32(0x14), "bus free again"
+    b.plant.override("afe", None)
+    assert acknowledged()
+
+    def crc_ok():
+        b.afe.start(False)
+        for x in (CELL1, 2):
+            b.afe.write(x)
+        b.afe.start(True)
+        d = [b.afe.read() for _ in range(3)]
+        return crc8_07([0x34, CELL1, 2, 0x35] + d[:2]) == d[2]
+    assert crc_ok()
+    b.plant.override("afe", "bad_crc")
+    assert not crc_ok()
+
+
+def test_extension_packs_and_inverters_can_be_unplugged(b2500_bench):
+    b = b2500_bench(extension_packs=[pack()])
+    b.output_ma(5000)
+    b.pins(14, 15)
+    b.run(60)
+    x, sent = b.plant.ext[0], []
+    x.uart.inject = sent.append
+    assert x.pack.current_a < -5 and b.plant.out[0].power > 200
+    b.plant.override("ext1", "off")
+    b.run(1)
+    x._reply()
+    x._link(bytes.fromhex("73000a3600010111005e"))
+    assert x.pack.current_a == 0 and not sent
+    assert b.pack_power() == pytest.approx(b.bus_power(), rel=0.02), "the main pack carries it all"
+    b.plant.override("inverter1", True)
+    b.run(1)
+    assert b.plant.out[0].power == 0 and b.plant.out[0].v == 60 and b.plant.out[1].power > 200
+    b.plant.override("ext1", False)
+    b.plant.override("inverter1")
+    b.run(60)
+    x._reply()
+    assert x.pack.current_a < -5 and len(sent) == 1 and b.plant.out[0].power > 200
+
+
+@pytest.mark.parametrize("name,value", [("cell15", 3000), ("cell1", "nack"), ("cell1", True), ("cell1", 9000), ("ext1", "off"),
+                                        ("afe", 5), ("pv_v0", 4096), ("ntc1", "nan"), ("current", [1]), ("volts", 1)])
+def test_unknown_faults_are_refused(b2500_bench, name, value):
+    b = b2500_bench()
+    with pytest.raises(ValueError, match=name):
+        b.plant.override(name, value)
+    assert not b.plant.overrides
+
+
+def test_faults_from_the_command_line_and_over_http(b2500_file, monkeypatch, capsys):
+    import json
+    import urllib.error
+    import urllib.request
+
+    from marsemu import cli
+    from marsemu.plant import venus3_cli
+    servers = []
+    serve = venus3_cli.serve_http
+    monkeypatch.setattr(venus3_cli, "serve_http", lambda port, *a: servers.append(serve(0, *a)))
+    seen = {}
+
+    def post(body):
+        url = f"http://127.0.0.1:{servers[0].server_address[1]}/fault"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode()), timeout=5) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as e:
+            return e.code, json.load(e)
+    from marsemu.plant.cosim import CoSim
+    run = CoSim.run
+
+    def spy(sim, seconds, until=None):
+        plant = sim.emulators[0].machine.bus.get("ADC1").provider.__self__
+        run(sim, 1.5)
+        seen["during"] = dict(plant.overrides)
+        run(sim, 1.0)
+        seen["after"] = dict(plant.overrides)
+        seen["ok"], seen["bad"], seen["list"] = post({"cell2": 2500, "current": None}), post({"cell2": 1, "volts": 1}), post([1])
+        run(sim, 0.1)
+        seen["http"] = dict(plant.overrides)
+    monkeypatch.setattr(CoSim, "run", spy)
+    argv = ["b2500", b2500_file, "--no-setup", "-t", "3"]
+    try:
+        assert not cli.main([*argv, "--http-port", "1", "--fault", "1:cell1=2000", "--fault", "2:cell1=clear",
+                             "--fault", "2:current=3"])
+    finally:
+        for s in servers:
+            s.shutdown()
+            s.server_close()
+    assert seen["during"] == {"cell1": 2000} and seen["after"] == {"current": 3}
+    assert seen["ok"] == (200, {"faults": {"cell2": 2500}}) and seen["http"] == {"cell2": 2500}, "a bad request changes nothing"
+    assert seen["bad"][0] == 400 and "volts" in seen["bad"][1]["error"] and seen["list"][0] == 400
+    assert cli.main([*argv, "--http-port", "0", "--fault", "1:volts=3"]) == 2
+    assert "unknown fault 'volts'" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli.main([*argv, "--fault", "cell1=3"])
+
+
+def test_dashboard_takes_the_same_faults(b2500_file):
+    from marsemu.ui.session import B2500Session
+    s = B2500Session(b2500_file)
+    try:
+        s._apply({"op": "fault", "name": "afe", "on": True})
+        s._apply({"op": "fault", "name": "cell1", "value": 2000})
+        s._take_snapshot()
+        assert s.plant.afe.fail == "nack" and s.snapshot["overrides"] == {"afe": "nack", "cell1": 2000}
+        s._apply({"op": "fault", "name": "afe", "on": False})
+        assert s.plant.afe.fail is None
+        with pytest.raises(ValueError):
+            s._apply({"op": "fault", "name": "nothing", "on": True})
+        s._apply({"op": "fault", "name": "wifi", "on": True})
+        assert s.faults["wifi"] and "wifi" not in s.plant.overrides
+    finally:
+        s.stop()

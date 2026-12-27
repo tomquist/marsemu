@@ -1493,6 +1493,16 @@ class I2c(Base):
                 self.regs = {0x00: 0}
                 self.cur = None
                 return
+            if not v & 1:
+                # switched off (EN = 0): gives up the bus and drops its flags.  That
+                # BUSY falls too is assumed: HMJ-2 116 recovers from a silent
+                # front end this way and then waits for it
+                if self.cur:
+                    self.cur.stop()
+                self.cur = None
+                self.reading = False
+                self.txn_bytes = 0
+                self.regs[0x14] = self.regs[0x18] = 0
             if v & (1 << 8):  # START
                 v &= ~(1 << 8)
                 self.regs[0x14] = (self.regs.get(0x14, 0) | 1) & ~0x0400

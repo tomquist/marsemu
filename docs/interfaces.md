@@ -235,6 +235,34 @@ The whole-device commands serve the house on `--http-port` (8090):
 * `POST /pv` with `{"pv": [W, …]}` changes the available PV power
 * `GET /status` → the device's state (AC/DC power, SOC, pack, BMS limits,
   MOSFETs, CT polls)
+* `POST /fault` (B2500) with `{"cell1": 2000, "afe": "nack"}` makes sensors and
+  parts fail, `null` ends a fault; the answer lists the faults in force
+
+### Faults (B2500)
+
+The same names work in `POST /fault`, as `--fault T:NAME=VALUE` (from T virtual
+seconds on; `NAME=clear` ends it), as `plant.override(name, value)` from Python
+and as `{"op": "fault", "name": …, "value": …}` in the dashboard's API:
+
+| Name | Value |
+|---|---|
+| `cell1` … `cell14` | cell voltage at the front end, mV |
+| `ntc1` … `ntc3` | battery temperature, °C, or `open`, `short` |
+| `current` | battery current at the front end, A (+ = charge) |
+| `afe` | `nack`: the front end does not answer; `bad_crc`: its answers have a wrong checksum |
+| `pv_v0`, `pv_i0`, `pv_v1`, `pv_i1`, `out_v0`, `out_i0`, `out_v1`, `out_i1` | ADC counts, 0–4095 (no `out_v…` on v1) |
+| `heatsink0`, `heatsink1` | ADC counts; a broken NTC reads 4095, a shorted one 0 |
+| `ext1`, `ext2` | `off`: the extension pack is unplugged |
+| `inverter1`, `inverter2` | `off`: nothing connected to the output |
+
+```bash
+marsemu b2500 FIRMWARE.bin --pv 300,300 --fault 60:cell3=2000 --fault 90:cell3=clear
+```
+
+A sensor fault changes what the firmware and the front end's own protections
+read, not the battery: `status()` keeps showing the real pack, and `faults` what
+is in force. For a cell that really is weak or empty change the model instead
+(`plant.pack.cells[2].soc`, `.r_ohm`, `plant.pack.temp_c`, `plant.heatsink_c`).
 
 ## Modbus (Home Assistant and other clients)
 
