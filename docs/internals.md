@@ -112,6 +112,20 @@ that everything the firmware relies on is there. Registers of a plain block that
 board model reads (`handled`, e.g. the B2500's DAC outputs) are left out, as are
 accesses by DMA and debuggers.
 
+### Flash operations
+
+Programming and erasing the MCU's flash takes the datasheet's typical time (N32G452:
+0.112 ms for 32 bits, 2 ms for a page of 2 KB; STM32G474: 0.0817 ms for 64 bits, 22 ms;
+STM32F030: 0.0535 ms for 16 bits, 30 ms), with `--worn-flash` the longest (N32: 0.225 and
+20 ms). Meanwhile the CPU stands still if its code is in that flash (on the G4: in
+that bank): no interrupt is served, while DMA, timers and the serial ports go on, so
+bytes that nobody fetches can be lost (`--strict`). Code in RAM runs on and sees the
+busy flag; its reads of the flash are not held up (only running from it is), and
+DMA from the flash is not either. A reset ends an operation as if it were complete.
+A wrong key locks the flash until the next reset. `FLASH.wear` counts the erases of
+each page. `machine.power_cut(seed)` leaves the operation under way half done; save
+the flash and start again on it to see whether a firmware survives that.
+
 ### Strict mode
 
 By default marsemu lets a firmware get as far as possible, so one can run here and
@@ -125,13 +139,16 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   random content (`--strict-seed N` for another one); system memory is read-only.
 * *faults*: every fault of the CPU is listed, also one the firmware recovers from.
 * *flash*: a store or an erase while locked, a store without the program bit or to a
-  location that is not erased (except with 0) is dropped and sets the error flags.
+  location that is not erased is dropped and sets the error flags; a store of another
+  size than the flash programs (32 bits on the N32) is a bus error; so is none of this
+  allowed with the internal oscillator off, or the controller written while it is busy.
 * *clocks*: a peripheral whose clock is off in the RCC ignores writes and reads as 0; a
   rising reset bit resets it (it is not held in reset). The access itself is only a note and does not
   change the exit code, as shipped firmware makes some.
 * *serial ports*: sending needs the transmitter on; a baud rate that is 4 % or more off
   the module's 115200 or the extension packs' 9600 gives garbage; bytes nobody reads
-  in time are lost (`strict_rx`), and so are those that arrive while the receiver is off.
+  in time are lost (`strict_rx`; only a note while a flash operation holds the CPU,
+  as shipped firmware loses some then), and so are those that arrive while the receiver is off.
 * *unmodelled*: a wait loop ended only because marsemu made up a register's value; an
   address at which it knows no peripheral is a note.
 * *power stage* (B2500): an enable pin counts only as an output of the port, and
@@ -139,11 +156,11 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   channels and outputs on.
 
 An empty list is no proof that a firmware works on a device. Not covered: the time
-instructions and flash operations take, alignment and
+instructions take, alignment and
 division faults, DMA to a peripheral without a clock, the clocks and set-up of the external memory
 and the QSPI window, pin multiplexing, timer modes, the clock tree, the
 front end's EEPROM, and everything the plant models simplify. The
-4 % and which stores the flash refuses are from memory of similar chips' manuals. On
+4 % are from memory of similar chips' manuals. On
 a whole device with several MCUs only the control board is strict.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)

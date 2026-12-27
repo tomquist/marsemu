@@ -8,7 +8,7 @@ from test_core import BASE, _g4, boot, m_reg, make, thumb
 from marsemu.core.machine import Machine
 
 
-LDR, STR = 0x6801, 0x6001                              # ldr r1,[r0] ; str r1,[r0]
+LDR, STR, STRH = 0x6801, 0x6001, 0x8001                # ldr r1,[r0] ; str r1,[r0] ; strh r1,[r0]
 
 
 def cpu_access(m, op, addr, r1=0) -> int:
@@ -549,7 +549,11 @@ def test_flash_warns_about_operations_the_chip_refuses(build, caplog):
 
     unlock_and_erase()                                 # as firmware does it: silent
     w(cr, 1)
-    cpu_access(m, STR, cell, 0x0F000000)
+    if build == "f0":
+        cpu_access(m, STRH, cell + 2, 0x0F00)
+        cpu_access(m, STRH, cell, 0)
+    else:
+        cpu_access(m, STR, cell, 0x0F000000)
     w(cr, 0)
     w(cr, lock)
     assert warnings() == [] and m.r32(cell) == 0x0F000000

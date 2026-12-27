@@ -162,6 +162,9 @@ class Machine:
         self._stall_until = 0
         self._stall_sp = 0
         self._stall_resume = False
+        #: until when (cycles) which offsets of the flash cannot be read (see flash_busy)
+        self._flash_until = 0
+        self._flash_range = (0, 0)
         self._skip: Optional[tuple] = None
 
         # --- memory -------------------------------------------------------
@@ -316,7 +319,8 @@ class Machine:
     def watch_flash_writes(self, fn: Callable[[int, int, int], None]) -> None:
         """Call ``fn(offset, size, value)`` before each store of the CPU to the
         main flash (at its own address or at the alias at 0); in strict mode
-        the store is dropped if it returns True.  The flash is
+        the store is dropped if it returns True, and is a bus error if it
+        returns None.  The flash is
         mapped read-only for this, so reading and running it costs nothing."""
         for base in (self.flash_base, 0):
             self.uc.mem_protect(base, self.flash_size, UC_PROT_READ | UC_PROT_EXEC)
@@ -330,7 +334,11 @@ class Machine:
                 self.violation("memory", f"rom {addr:x}", f"write to read-only memory at 0x{addr:08x}")
                 return True
             value &= (1 << 8 * size) - 1
-            if fn(off, size, value) and self.strict:
+            refused = fn(off, size, value)
+            if refused is None and self.strict:
+                self._bus_error = addr
+                return False
+            if refused and self.strict:
                 return True
             ctypes.memmove(ctypes.addressof(self.flash) + off, value.to_bytes(size, "little"), size)
             for base in (self.flash_base, 0):
@@ -471,6 +479,8 @@ class Machine:
         self._sleeping = False
         self._stall_until = 0
         self._stalled = False
+        self._flash_until = 0
+        self._skip = None
         for h in self.reset_hooks:
             h()
         log.info("reset #%d: SP=0x%08x PC=0x%08x", self.reset_count, sp, entry)
@@ -716,6 +726,37 @@ class Machine:
         of the running slice, which :attr:`clock` gets at its end."""
         done = self.counter.value() if self.running else 0
         return self.clock.cycles + min(done or 0, self.slice_cycles // self.cpi) * self.cpi
+
+    def flash_busy(self, cycles: int, lo: int, hi: int) -> int:
+        """The flash from offset ``lo`` to ``hi`` cannot be read for ``cycles``
+        from now, so the CPU stands still while it runs from there: it takes no
+        interrupt either, everything else goes on.  Returns when that ends."""
+        start = max(self.now(), self._flash_until)
+        self._flash_until, self._flash_range = start + cycles, (lo, hi)
+        if self.running and not self._early:
+            # stop after the store that started this
+            pc = self.rr(A.UC_ARM_REG_PC)
+            self._early, self._early_pc = True, (pc, self._store_size(pc))
+            self.uc.emu_stop()
+        return self._flash_until
+
+    def power_cut(self, seed: int = 0) -> bool:
+        """The supply goes now.  A flash operation under way stays half done
+        (which bits had changed is random).  Returns whether there was one;
+        go on with a new machine, or emulator, on this one's flash."""
+        self.stop("power cut")
+        return self.bus.get("FLASH").tear(seed)
+
+    def flash_held(self, cycles: int) -> bool:
+        """Whether a flash operation held the CPU within the last ``cycles``."""
+        return 0 < self._flash_until and self.clock.cycles - self._flash_until < cycles
+
+    def _held_by_flash(self) -> bool:
+        if self.clock.cycles >= self._flash_until:
+            return False
+        off, (lo, hi) = self.pc, self._flash_range
+        off -= self.flash_base if off >= self.flash_base else 0
+        return lo <= off < hi
 
     def skip_loop(self, period: int, turns: int, counter: Optional[int] = None) -> None:
         """The running code, at the load of a register without read side
@@ -971,12 +1012,19 @@ class Machine:
                     target = min(target, end)
                 clock.cycles = max(clock.cycles + 1, target)
                 continue
-            self._check_interrupts()
-            if self._stop:
-                break
-            if self._locked:
-                continue
+            held = self._flash_until and self._held_by_flash()
+            if not held:
+                self._check_interrupts()
+                if self._stop:
+                    break
+                if self._locked:
+                    continue
+                held = self._flash_until and self._held_by_flash()
             nd = clock.next_deadline()
+            if held:
+                target = min(self._flash_until, nd if nd is not None else self._flash_until)
+                clock.cycles = max(clock.cycles + 1, target if end is None else min(target, end))
+                continue
             if self._sleeping:
                 # WFI: jump to the next timed event (or end of budget)
                 target = nd if nd is not None else end

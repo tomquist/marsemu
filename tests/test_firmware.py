@@ -75,6 +75,33 @@ def test_shipped_firmware_passes_strict_mode(name, pattern, seed):
 
 
 @pytest.mark.firmware
+@pytest.mark.parametrize("nth", [17, 1625])
+@pytest.mark.parametrize("version", ["V110", "V116"])
+def test_a_b2500_starts_again_after_the_power_went_during_a_flash_write(version, nth, tmp_path):
+    files = sorted(glob.glob(f"{FW}/HMJ-2/{version}/*.bin"))
+    if not files:
+        pytest.skip(f"B2500 HMJ-2 {version} not available")
+    emu = Emulator(files[0], state_dir=str(tmp_path), worn_flash=nth == 17)
+    m, flash = emu.machine, emu.machine.bus.get("FLASH")
+    start, ops, torn = flash._start, [], []
+
+    def counted(*op):
+        start(*op)
+        ops.append(op[0])
+        if len(ops) == nth:
+            m.clock.after_ms(0.06, lambda: torn.append((m.power_cut(nth), m.flash_bytes())))
+    flash._start = counted
+    emu.run(seconds=10, until=lambda: bool(torn))
+    assert torn and torn[0][0]
+    emu.save_state()
+    (tmp_path / "flash.bin").write_bytes(torn[0][1])
+    again, subs = Emulator(files[0], state_dir=str(tmp_path)), []
+    again.on("mqtt_subscribe", subs.append)
+    again.run(seconds=40, until=lambda: bool(subs))
+    assert subs and again.machine.fault is None and again.machine.reset_count == 1
+
+
+@pytest.mark.firmware
 @pytest.mark.parametrize("version", ["V110", "V116"])
 def test_a_whole_b2500_passes_strict_mode(version):
     """With sun, an extension pack, and resets while it answers."""

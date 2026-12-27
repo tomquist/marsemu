@@ -12,6 +12,7 @@ import ctypes
 import datetime as _dt
 import json
 import logging
+import random
 import os
 from collections import deque
 from typing import Callable, Dict, List, Optional, Tuple
@@ -159,17 +160,35 @@ class Rcc(Base):
 
 # --------------------------------------------------------------------------- FLASH controller
 class FlashChecks(Base):
-    """Warns, once each, about flash operations that the chip refuses (from
-    memory of the STM32 manuals) but the models carry out: a store or an erase
-    while locked, a store without the program bit, a store that sets bits
-    without an erase."""
+    """Warns, once each, about flash operations that the chip refuses but the
+    models carry out: a store or an erase while locked, a store without the
+    program bit, of the wrong size or without an erase.  A store or an erase
+    of the running CPU takes its time (:meth:`Machine.flash_busy`)."""
 
     #: control register and its program bit(s)
     CR, PG = 0x10, 1
+    #: what the chip programs at once (bytes), and the sizes of the stores it takes
+    UNIT, STORES = 4, (4,)
+    #: whether 0 can be written over something else than an erased location
+    ZERO_OVER = False
+    #: datasheet (N32G452, table 4-21), ms: typical and maximum (after 10 000 erases), per unit and per erase
+    TIMES = {"program": (0.112, 0.225), "erase": (2.0, 20.0)}
+    BSY = 1
+    #: the high-speed oscillator has to run
+    NEEDS_HSI = True
 
     def __init__(self, machine, name, base, **kw):
         #: cleared only by the key sequence, whatever is written to the control register
         self.locked = True
+        #: a wrong key locks the flash until the next reset
+        self.dead = False
+        #: times are the datasheet's maximum instead of the typical ones
+        self.worn = False
+        #: the operation under way: (event, offset, content before, content after)
+        self.op: Optional[tuple] = None
+        #: erases by page offset, and how long programs and erases took in all (cycles)
+        self.wear: Dict[int, int] = {}
+        self.busy_cycles = 0
         self._warned: set = set()
         super().__init__(machine, name, base, **kw)
         machine.watch_flash_writes(self._check_store)
@@ -177,9 +196,50 @@ class FlashChecks(Base):
     def reset(self):
         super().reset()
         self.locked = True
+        self.dead = False
+        if getattr(self, "op", None):       # a reset does not cut the operation short: as if it ended now
+            self.op[0].cancel()
+            self.op = None
+
+    def _start(self, kind: str, off: int, before: bytes, after: bytes) -> None:
+        """The operation starts; its result is in the flash already, where nobody can look yet."""
+        if not self.m.running:
+            self._done()
+            return
+        if self.NEEDS_HSI and not self.m.bus.get("RCC").regs.get(0, 0) & 1:
+            self._refused("programmed or erased with the internal oscillator (HSI) off", off)
+        cycles = self.m.clock.ms_to_cycles(self.TIMES[kind][self.worn])
+        until = self.m.flash_busy(cycles, *self._bank(off))
+        self.busy_cycles += cycles
+        if self.op:                         # queued behind the one before (a store of several words)
+            self.op[0].cancel()
+            off0, before0, after0 = self.op[1:]
+            if off == off0 + len(before0):
+                off, before, after = off0, before0 + before, after0 + after
+        self.op = self.m.clock.at(until, self._done, "flash"), off, before, after
+
+    def _bank(self, off: int) -> Tuple[int, int]:
+        """The part of the flash that cannot be read during an operation at ``off``."""
+        return 0, self.m.flash_size
+
+    def _done(self) -> None:
+        self.op = None
+        self.regs[self.SR] = self.regs.get(self.SR, 0) | self.EOP
+
+    def tear(self, seed: int = 0) -> bool:
+        """The power goes now: the operation under way stays half done.  Which
+        bits had changed by then is random (a guess).  False if there was none."""
+        if not self.op:
+            return False
+        ev, off, before, after = self.op
+        ev.cancel()
+        self.op, rnd = None, random.Random(seed)
+        torn = bytes(b & m | a & ~m & 0xFF for b, a, m in zip(before, after, rnd.randbytes(len(before))))
+        ctypes.memmove(ctypes.addressof(self.m.flash) + off, torn, len(torn))
+        return True
 
     #: status register and its programming and write protection error flags (vendor's n32g45x.h)
-    SR, PGERR, WRPERR = 0x0C, 0x04, 0x10
+    SR, PGERR, WRPERR, EOP = 0x0C, 0x04, 0x10, 0x20
 
     def _refused(self, what: str, off: int) -> None:
         if self.m.strict:
@@ -190,25 +250,52 @@ class FlashChecks(Base):
             log.warning("flash 0x%08x %s at pc=0x%08x: the chip would refuse this (logged once)",
                         self.m.flash_base + off, what, self.m.pc)
 
-    def _check_store(self, off: int, size: int, value: int) -> bool:
-        """Whether the chip refuses the store."""
+    def _check_store(self, off: int, size: int, value: int) -> Optional[bool]:
+        """Whether the chip refuses the store (None: with a bus error)."""
         refused, flag = True, self.PGERR
+        old = self.m.flash[off:off + size]
         if self.locked:
             self._refused("written while locked", off)
             flag = self.WRPERR
         elif not self.regs.get(self.CR, 0) & self.PG:
             self._refused("written without the program bit", off)
+        elif size not in self.STORES:
+            self._refused(f"written with a store of {size} bytes", off)
+            refused = None
         else:
             refused = False
-        old = int.from_bytes(self.m.flash[off:off + size], "little")
-        # from memory of the STM32F1, whose controller this is like: only an erased
-        # location can be written, except with 0; the other modes only want no bit set
-        if value & ~old or self.m.strict and value and old != (1 << 8 * size) - 1:
+        if not self._writable(off, old, value):
             self._refused("written without an erase", off)
-            refused = True
+            refused = refused is not None or None
         if refused and self.m.strict:
             self.regs[self.SR] = self.regs.get(self.SR, 0) | flag
+        if refused is False or refused and not self.m.strict:
+            if (off + size) % self.UNIT == 0:
+                start = off + size - self.UNIT
+                self._start("program", start, self.m.flash[start:off] + old,
+                            self.m.flash[start:off] + value.to_bytes(size, "little"))
         return refused
+
+    def _writable(self, off: int, old: bytes, value: int) -> bool:
+        """Manual, FLASH_STS.PGERR and FLASH_CTRL.SMPSEL: only an erased location
+        can be written, or with SMPSEL the same value again."""
+        if old.count(0xFF) == len(old) or self.ZERO_OVER and not value:
+            return True
+        return bool(self.SMPSEL and self.regs.get(self.CR, 0) & self.SMPSEL and
+                    value == int.from_bytes(old, "little"))
+
+    SMPSEL = 0
+
+    def _key(self, v: int, stage: int) -> int:
+        """A write to the key register, at stage 0 or 1; returns the next stage."""
+        if self.dead:
+            return 0
+        if v == (0x45670123, 0xCDEF89AB)[stage]:
+            self.locked = self.locked and not stage
+            return 1 - stage
+        self.locked = self.dead = True
+        self._refused("unlocked with a wrong key: it stays locked until the next reset", 0)
+        return 0
 
     def _check_erase(self, off: int) -> bool:
         if self.locked:
@@ -218,6 +305,7 @@ class FlashChecks(Base):
 
 class FlashCtl(FlashChecks):
     PAGE = 0x800
+    SMPSEL = 1 << 8
 
     def reset(self):
         super().reset()
@@ -226,16 +314,17 @@ class FlashCtl(FlashChecks):
         self.erases = 0
 
     def read32(self, off):
+        if off == self.SR and self.op:
+            return self.regs.get(off, 0) | self.BSY
         return self.regs.get(off, 0)
 
     def write32(self, off, v):
+        if self.op and self.m.strict:       # manual: "when BUSY is 1, you cannot write to any register"
+            self._refused("controller written while busy", 0)
+            return
         if off == 0x04:  # KEY
-            if v == 0x45670123:
-                self.key_stage = 1
-            elif v == 0xCDEF89AB and self.key_stage == 1:
-                self.regs[0x10] = self.regs.get(0x10, 0) & ~0x80
-                self.locked = False
-                self.key_stage = 0
+            self.key_stage = self._key(v, self.key_stage)
+            self.regs[0x10] = self.regs.get(0x10, 0) & ~0x80 | (0x80 if self.locked else 0)
             return
         if off == 0x0C:  # STS: write-1-to-clear
             self.regs[0x0C] = self.regs.get(0x0C, 0) & ~v
@@ -256,7 +345,6 @@ class FlashCtl(FlashChecks):
                 if self.locked and self.m.strict:
                     self.regs[0x0C] = self.regs.get(0x0C, 0) | self.WRPERR
                     return
-                self.regs[0x0C] = (self.regs.get(0x0C, 0) | 0x20) & ~1  # EOP
             self.regs[0x10] = v
             self.locked = self.locked or bool(v & 0x80)
             return
@@ -270,6 +358,8 @@ class FlashCtl(FlashChecks):
         size = min(size, self.m.flash_size - off)
         if self._check_erase(off) and self.m.strict:
             return
+        self._start("erase", off, self.m.flash[off:off + size], b"\xff" * size)
+        self.wear[off] = self.wear.get(off, 0) + 1
         ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, size)
         try:
             self.m.uc.ctl_remove_cache(addr, addr + size)
@@ -671,8 +761,10 @@ class Usart(Base):
             if unread and not self._held:
                 self.rx_overruns += 1
                 if self.m.strict:
-                    self.m.violation("uart", self.name + " overrun", f"{self.name} lost received bytes that were not "
-                                     "read in time")
+                    # the CPU stood still for a flash operation: shipped firmware loses bytes that way too
+                    flash = self.m.flash_held(self.byte_cycles())
+                    self.m.violation("uart", f"{self.name} overrun {flash}", f"{self.name} lost received bytes that "
+                                     "were not read in time" + flash * ", during a flash operation", note=flash)
             if self.regs.get(self.O_STS, 0) & self.RXNE and not (unread and self.strict_rx):
                 # previous byte not consumed: hold the line (flow control)
                 self._held = True

@@ -69,6 +69,13 @@ class RccG4(Base):
         self.regs[off] = v
 
 
+class FlashF0(n32.FlashCtl):
+    """Programs half-words; datasheet STM32F030, table 39 (no maximum given)."""
+
+    UNIT, STORES, ZERO_OVER, SMPSEL = 2, (2,), True, 0
+    TIMES = {"program": (0.0535, 0.0535), "erase": (30.0, 30.0)}
+
+
 class RccF0(n32.Rcc):
     """STM32F0: like F1 plus CR2 (HSI14/HSI48)."""
 
@@ -94,6 +101,10 @@ class FlashG4(n32.FlashChecks):
     """G4 flash: unlock via KEYR, page erase via PER/PNB/BKER/STRT."""
 
     CR, PG = 0x14, 1 | 1 << 18              # PG, FSTPG
+    SR, PGERR, WRPERR, EOP, BSY = 0x10, 1 << 5, 1 << 4, 1, 1 << 16     # PGSERR, WRPERR (from memory)
+    UNIT, STORES, ZERO_OVER = 8, (4,), True
+    TIMES = {"program": (0.0817, 0.08335), "erase": (22.02, 24.47)}     # datasheet STM32G474, table 47
+    NEEDS_HSI = False
 
     def __init__(self, machine, name, base, page=0x800, bank_size=0x40000):
         self.page = page
@@ -105,13 +116,18 @@ class FlashG4(n32.FlashChecks):
         self.regs.update({0x00: 0x600, 0x14: 0xC0000000, 0x20: 0xFFEFF8AA})
         self.stage = 0
 
+    def _bank(self, off):
+        """The other bank can be read meanwhile."""
+        lo = off - off % self.bank_size
+        return lo, lo + self.bank_size
+
+    def read32(self, off):
+        return super().read32(off) | (self.BSY if off == self.SR and self.op else 0)
+
     def write32(self, off, v):
         if off == 0x08:  # KEYR
-            if v == 0x45670123:
-                self.stage = 1
-            elif v == 0xCDEF89AB and self.stage == 1:
-                self.regs[0x14] = self.regs.get(0x14, 0) & ~(1 << 31)
-                self.locked = False
+            self.stage = self._key(v, self.stage)
+            self.regs[0x14] = self.regs.get(0x14, 0) & ~(1 << 31) | (self.locked << 31)
             return
         if off == 0x10:  # SR: w1c
             self.regs[0x10] = self.regs.get(0x10, 0) & ~v
@@ -125,7 +141,6 @@ class FlashG4(n32.FlashChecks):
                     bank = (v >> 11) & 1
                     self._erase(self.m.flash_base + bank * self.bank_size + pnb * self.page, self.page)
                 v &= ~(1 << 16)
-                self.regs[0x10] = self.regs.get(0x10, 0) | 1  # EOP
             self.regs[0x14] = v
             self.locked = self.locked or bool(v & (1 << 31))
             return
@@ -135,6 +150,9 @@ class FlashG4(n32.FlashChecks):
         off = addr - self.m.flash_base
         if 0 <= off < self.m.flash_size:
             self._check_erase(off)
+            size = min(size, self.m.flash_size - off)
+            self._start("erase", off, self.m.flash[off:off + size], b"\xff" * size)
+            self.wear[off] = self.wear.get(off, 0) + 1
             ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, min(size, self.m.flash_size - off))
             self.m.uc.ctl_remove_cache(addr, addr + size)
 
@@ -1085,7 +1103,7 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
         ("USART1", 0x40013800, UsartV2, ["USART1"]), ("TIM15", 0x40014000, n32.Timer, ["TIM15"]),
         ("TIM16", 0x40014400, n32.Timer, ["TIM16"]), ("TIM17", 0x40014800, n32.Timer, ["TIM17"]),
         ("DMA1", 0x40020000, n32.Dma, ["DMA1_CH1", "DMA1_CH2_3", "DMA1_CH4_5"]),
-        ("RCC", 0x40021000, RccF0, ["RCC"]), ("FLASH", 0x40022000, n32.FlashCtl, ["FLASH"]),
+        ("RCC", 0x40021000, RccF0, ["RCC"]), ("FLASH", 0x40022000, FlashF0, ["FLASH"]),
         ("CRC", 0x40023000, CrcV2, []),
     ]
     machine.periph_db = {name: {"base": base, "regs": {}, "irqs": {n: irq[n] for n in irqs}}

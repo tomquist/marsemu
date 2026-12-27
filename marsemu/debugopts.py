@@ -42,6 +42,9 @@ def add_debug_options(p) -> None:
                         "baud rates, ...), list it at exit and exit with 3 (N32G45x boards)")
     g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",
                    help="with --strict: another random content of the RAM at power-on")
+    g.add_argument("--worn-flash", action="store_true",
+                   help="programming and erasing the MCU's flash takes the datasheet's longest time, as after 10000 "
+                        "erases, instead of the typical one (Cortex-M images only)")
     g.add_argument("--latency-seed", type=int, metavar="SEED",
                    help="vary the response times of the network's HTTP servers and of the built-in meter at random "
                         "(default: always the same)")
@@ -56,6 +59,8 @@ def emulator_options(args) -> dict:
         out["device_type"] = args.device_type
     if args.latency_seed is not None:
         out["latency_seed"] = args.latency_seed
+    if args.worn_flash:
+        out["worn_flash"] = True
     if args.strict:
         out.update(strict=True, strict_seed=args.strict_seed)
     return out

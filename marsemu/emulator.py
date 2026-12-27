@@ -80,7 +80,7 @@ class Emulator:
                  fc41d_uart: Optional[str] = None, device_type: Optional[str] = None,
                  idle_skip: bool = True, external_module: Optional[str] = None,
                  fc41d_firmware=None, strict: bool = False, strict_seed: int = 0,
-                 latency_seed: Optional[int] = None):
+                 latency_seed: Optional[int] = None, worn_flash: bool = False):
         if latency_seed is not None:
             fc41d = replace(fc41d or Fc41dConfig(), latency_seed=latency_seed)
         #: the FC41D's own firmware (.rbl) to run in place of the module's model
@@ -118,6 +118,7 @@ class Emulator:
             stm32.build_f0(m, uid=self.uid, flash_kb=p.flash_kb)
         else:
             n32g45x.build(m, uid=self.uid, flash_kb=p.flash_kb)
+        m.bus.get("FLASH").worn = worn_flash
         if strict:
             from .core.strict import enable
             if not p.name.startswith("venus3"):         # the only boards with external RAM
