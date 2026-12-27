@@ -102,8 +102,9 @@ class Rcc(Base):
             v &= 0x1F00
         elif off == 0x20:  # BDCTRL: LSE ready
             v = (v & ~2) | (2 if v & 1 else 0)
-            if v & (1 << 16):
+            if v & (1 << 16):  # BDSFTRST
                 v = 0
+                self.reset_backup_domain()
         elif off == 0x24:  # CTRLSTS: LSI ready, RMRSTF clears reset flags
             keep = self.regs.get(0x24, 0) & 0xFFF80000
             if v & (1 << 24):
@@ -115,6 +116,8 @@ class Rcc(Base):
     #: stay until the firmware removes them, and that a reset from inside the chip also
     #: pulls the reset pin (PINRSTF), are from memory of the STM32 manuals.
     CSR = 0x24
+    #: backup domain control register: LSE and RTC clock, kept over a system reset
+    BDCR = 0x20
     RESET_FLAGS = {"SYSRESETREQ": 1 << 28, "IWDG": 1 << 29, "WWDG": 1 << 30}
 
     def note_reset(self, why: str) -> None:
@@ -122,9 +125,17 @@ class Rcc(Base):
 
     def system_reset(self, why):
         before = self.regs.get(self.CSR, 0) & 0xFE000000
+        bdcr = self.regs.get(self.BDCR, 0)
         self.reset()
+        self.regs[self.BDCR] = bdcr
         self.regs[self.CSR] = (self.regs[self.CSR] & 0x01FFFFFF) | before | 1 << 26
         self.note_reset(why)
+
+    def reset_backup_domain(self) -> None:
+        for name in ("RTC", "BKP", "TAMP"):
+            p = self.m.bus.peripherals.get(name)
+            if p is not None:
+                p.backup_reset()
 
     def sysclk(self) -> int:
         return self.m.clock.hz
@@ -1308,6 +1319,15 @@ class Rtc(Base):
             self.wkup_ev.cancel()
             self.wkup_ev = None
 
+    def system_reset(self, why):
+        """The RTC is in the backup domain (from memory of the STM32 manuals):
+        only init mode ends."""
+        self.regs[0x0C] = self.regs.get(0x0C, 0) & ~0xC0
+
+    def backup_reset(self) -> None:
+        # the calendar runs on: the emulated device's RTC is set from the start
+        self.reset()
+
     def now(self) -> _dt.datetime:
         return self.epoch + _dt.timedelta(seconds=self.m.clock.seconds + self.offset)
 
@@ -1604,6 +1624,9 @@ class Bkp(Base):
     def reset(self):
         if not hasattr(self, "regs") or not self.regs:
             super().reset()
+
+    def backup_reset(self) -> None:
+        super().reset()
 
 
 class Wwdg(Base):

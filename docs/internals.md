@@ -42,7 +42,10 @@ machines with pluggable slaves (a transfer costs its bus time), CAN/FDCAN,
 CORDIC, flash with persistence, IWDG resets, an RTC on virtual time. After a
 watchdog or software reset the RCC's status register shows the cause next to
 the pin flag, and no power-on (bit positions and the pin flag from memory of the
-STM32 manuals); the B2500 HMJ-2 checks its watchdog flag at every start. Register
+STM32 manuals); the B2500 HMJ-2 checks its watchdog flag at every start.
+The backup domain (LSE and RTC settings, the backup registers) survives such a
+reset and is cleared by BDSFTRST, except for the calendar, which runs on: the
+Venus controls set the RTC up only when their backup register is empty. Register
 names come from the vendor SVD files (`data/*.json`) and show up in traces.
 
 Anything not modelled is a plain register file. Busy-wait loops on such

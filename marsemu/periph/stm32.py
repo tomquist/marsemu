@@ -32,8 +32,9 @@ def _db(name: str) -> dict:
 
 # --------------------------------------------------------------------------- RCC
 class RccG4(Base):
-    CSR, RESET_FLAGS = 0x94, n32.Rcc.RESET_FLAGS
+    CSR, BDCR, RESET_FLAGS = 0x94, 0x90, n32.Rcc.RESET_FLAGS
     note_reset, system_reset = n32.Rcc.note_reset, n32.Rcc.system_reset
+    reset_backup_domain = n32.Rcc.reset_backup_domain
 
     def reset(self):
         super().reset()
@@ -53,6 +54,9 @@ class RccG4(Base):
             v = (v & ~0xC) | ((v & 3) << 2)
         elif off == 0x90:  # BDCR: LSERDY
             v = (v & ~2) | (2 if v & 1 else 0)
+            if v & (1 << 16):  # BDRST
+                v = 1 << 16    # until the firmware clears it
+                self.reset_backup_domain()
         elif off == 0x94:  # CSR: LSIRDY, RMVF clears reset flags
             keep = self.regs.get(0x94, 0) & 0xFE000000
             if v & (1 << 23):
@@ -622,6 +626,16 @@ class RtcG4(n32.Rtc):
             self.wkup_ev = self.m.clock.after(int(secs * self.m.clock.hz), fire, "rtc-wkup")
 
 
+class TampG4(Base):
+    """Tamper block: holds the backup registers, so a system reset leaves it alone."""
+
+    def system_reset(self, why):
+        pass
+
+    def backup_reset(self) -> None:
+        self.reset()
+
+
 # --------------------------------------------------------------------------- CORDIC (G4)
 class Cordic(Base):
     """G4 CORDIC coprocessor: cos, sin, phase, modulus, arctan, sqrt (and the
@@ -946,7 +960,7 @@ class Fdcan(Base):
 
 # --------------------------------------------------------------------------- SoC builders
 G4_CLASSES = {
-    "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "CRC": CrcV2,
+    "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "TAMP": TampG4, "CRC": CrcV2,
     "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": n32.Wwdg, "DMA1": n32.Dma, "DMA2": n32.Dma,
     "FDCAN1": Fdcan, "FDCAN2": Fdcan, "FDCAN3": Fdcan, "CORDIC": Cordic,
 }

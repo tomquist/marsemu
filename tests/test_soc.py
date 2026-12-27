@@ -163,3 +163,34 @@ def test_reset_cause_flags(build, csr, rmvf):
     m.bus.write(csr, 1 << rmvf)
     system_reset("gdb")
     assert flags() == PIN
+
+
+@pytest.mark.parametrize("build", ["n32", "f0", "g4"])
+def test_backup_domain_survives_a_system_reset(build):
+    """RTC set-up, LSE and backup registers stay over a watchdog or software
+    reset, so firmware that finds its backup magic has a working RTC."""
+    if build == "g4":
+        m, bdcr, rtc, ctrl, flag, bkp = _g4(), 0x40021090, 0x40002800, 0x18, (0x50, 4), 0x40002500
+    else:
+        m = make(thumb(0xE7FE))[0] if build == "n32" else _f0()
+        bdcr, rtc, ctrl, flag, bkp = 0x40021020, 0x40002800, 0x08, (0x0C, 0x400), 0x40006C04
+        if build == "f0":
+            bkp = rtc + 0x50
+    boot(m, make(thumb(0xE7FE))[1])
+    w, r = m.bus.write, m.bus.read
+    w(bkp, 0xA5A5)
+    w(bdcr, 0x8101)                                    # LSE, RTC from LSE, RTC on
+    w(rtc + 0x14, 1)                                   # wake-up every 2 s
+    w(rtc + ctrl, 0x4404)
+    m.run(seconds=0.5)
+    m.request_reset("IWDG")
+    m.run(seconds=0.1)
+    assert m.reset_count == 2
+    assert (r(bkp), r(bdcr), r(rtc + 0x14), r(rtc + ctrl)) == (0xA5A5, 0x8103, 1, 0x4404)
+    assert not r(rtc + flag[0]) & flag[1]
+    m.run(seconds=1.5)
+    assert r(rtc + flag[0]) & flag[1]                  # on time, 2 s after it was started
+    w(bdcr, 1 << 16)                                   # backup domain reset
+    w(bdcr, 0)
+    assert (r(bkp), r(bdcr), r(rtc + 0x14), r(rtc + ctrl)) == (0, 0, 0xFFFF, 0)
+    assert _queued(m) == []
