@@ -43,6 +43,11 @@ class Peripheral:
     def reset(self) -> None:
         self.regs = dict(self.reset_values)
 
+    def system_reset(self, why: str) -> None:
+        """A reset with the power on (``why``: see :meth:`Machine.request_reset`).
+        Overridden by blocks that keep something over it."""
+        self.reset()
+
     def r(self, off: int) -> int:
         return self.regs.get(off, 0)
 

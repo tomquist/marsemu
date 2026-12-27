@@ -111,10 +111,20 @@ class Rcc(Base):
             v = (v & 0x1) | (2 if v & 1 else 0) | keep
         self.regs[off] = v
 
+    #: control/status register with the reset-cause flags.  Their positions, that they
+    #: stay until the firmware removes them, and that a reset from inside the chip also
+    #: pulls the reset pin (PINRSTF), are from memory of the STM32 manuals.
+    CSR = 0x24
+    RESET_FLAGS = {"SYSRESETREQ": 1 << 28, "IWDG": 1 << 29, "WWDG": 1 << 30}
+
     def note_reset(self, why: str) -> None:
-        flag = {"IWDG": 29, "WWDG": 30, "SYSRESETREQ": 28}.get(why)
-        if flag:
-            self.regs[0x24] = self.regs.get(0x24, 0) | (1 << flag)
+        self.regs[self.CSR] = self.regs.get(self.CSR, 0) | self.RESET_FLAGS.get(why, 0)
+
+    def system_reset(self, why):
+        before = self.regs.get(self.CSR, 0) & 0xFE000000
+        self.reset()
+        self.regs[self.CSR] = (self.regs[self.CSR] & 0x01FFFFFF) | before | 1 << 26
+        self.note_reset(why)
 
     def sysclk(self) -> int:
         return self.m.clock.hz
@@ -1251,7 +1261,6 @@ class Iwdg(Base):
         self.fired += 1
         if self.enabled:
             log.warning("IWDG expired (pc=0x%08x) -> reset", self.m.pc)
-            self.m.bus.get("RCC").note_reset("IWDG")
             self.m.request_reset("IWDG")
         else:
             log.info("IWDG expired (ignored)")

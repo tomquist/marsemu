@@ -32,6 +32,9 @@ def _db(name: str) -> dict:
 
 # --------------------------------------------------------------------------- RCC
 class RccG4(Base):
+    CSR, RESET_FLAGS = 0x94, n32.Rcc.RESET_FLAGS
+    note_reset, system_reset = n32.Rcc.note_reset, n32.Rcc.system_reset
+
     def reset(self):
         super().reset()
         self.regs.update({0x00: 0x00000500, 0x04: 0x40000000, 0x08: 0x5, 0x0C: 0x1000, 0x94: 0x0C000000,
@@ -60,11 +63,6 @@ class RccG4(Base):
         elif off == 0x1C:  # CICR
             return
         self.regs[off] = v
-
-    def note_reset(self, why: str) -> None:
-        flag = {"IWDG": 29, "WWDG": 30, "SYSRESETREQ": 28}.get(why)
-        if flag:
-            self.regs[0x94] = self.regs.get(0x94, 0) | (1 << flag)
 
 
 class RccF0(n32.Rcc):

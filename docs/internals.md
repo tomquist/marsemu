@@ -39,7 +39,10 @@ timers with input capture (on the N32G45x counting at their APB clock, doubled
 when the APB is divided, as on the chip; the UARTs' baud rates follow the same
 APB clocks), timer- and HRTIM-triggered ADC sequences, I2C state
 machines with pluggable slaves (a transfer costs its bus time), CAN/FDCAN,
-CORDIC, flash with persistence, IWDG resets, an RTC on virtual time. Register
+CORDIC, flash with persistence, IWDG resets, an RTC on virtual time. After a
+watchdog or software reset the RCC's status register shows the cause next to
+the pin flag, and no power-on (bit positions and the pin flag from memory of the
+STM32 manuals); the B2500 HMJ-2 checks its watchdog flag at every start. Register
 names come from the vendor SVD files (`data/*.json`) and show up in traces.
 
 Anything not modelled is a plain register file. Busy-wait loops on such

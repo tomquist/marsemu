@@ -264,12 +264,13 @@ class Machine:
         return self._sleeping and bool(self.watchdog_waits) and self.pc in self.watchdog_waits
 
     # ---------------------------------------------------------------- reset
-    def reset(self) -> None:
+    def reset(self, why: Optional[str] = None) -> None:
+        """Reset the chip: a power-on, or a system reset with its cause ``why``."""
         self.reset_count += 1
         self._rescan_unmask_exits()
         self._vectors.clear()
         for p in self.bus.peripherals.values():
-            p.reset()
+            p.system_reset(why) if why else p.reset()
         self.nvic.vtor = vt = self.boot_vtor
         sp = self.r32(vt)
         entry = self.r32(vt + 4)
@@ -700,7 +701,7 @@ class Machine:
                 why, self._reset_req = self._reset_req, None
                 log.warning("system reset (%s) at t=%.3fs", why, clock.seconds)
                 self.last_reset = why
-                self.reset()
+                self.reset(why)
             clock.run_due()
             for h in self.slice_hooks:
                 h()

@@ -5,6 +5,8 @@ import pytest
 
 from test_core import BASE, _g4, boot, m_reg, make, thumb
 
+from marsemu.core.machine import Machine
+
 
 LDR, STR = 0x6801, 0x6001                              # ldr r1,[r0] ; str r1,[r0]
 
@@ -118,3 +120,46 @@ def test_a_reset_cancels_uart_and_rtc_events(build):
     uart.write32(cr1, ue_re)                           # receives again afterwards
     uart.inject(b"c")
     assert _queued(m) == ["USART1-rx"]
+
+
+def _f0():
+    from marsemu.periph import stm32
+    m = Machine(hz=48_000_000, flash_size=128 * 1024, sram_size=256 * 1024)
+    stm32.build_f0(m, uid=bytes(12))
+    return m
+
+
+@pytest.mark.parametrize("build, csr, rmvf", [("n32", 0x40021024, 24), ("f0", 0x40021024, 24), ("g4", 0x40021094, 23)])
+def test_reset_cause_flags(build, csr, rmvf):
+    """CTRLSTS/CSR tells the firmware why it started, until it removes the flags."""
+    PIN, POR, SFT, IWDG = 1 << 26, 1 << 27, 1 << 28, 1 << 29
+    m, img = make(thumb(0xE7FE))
+    if build != "n32":
+        m = {"f0": _f0, "g4": _g4}[build]()
+    boot(m, img)
+
+    def flags():
+        return m.bus.read(csr) & 0xFE000000
+
+    def system_reset(why):
+        n = m.reset_count
+        m.request_reset(why)
+        m.run(cycles=100)
+        assert m.reset_count == n + 1 and m.last_reset == why
+
+    assert flags() == PIN | POR
+    m.bus.write(csr, 1 << rmvf)
+    assert flags() == 0
+    m.bus.write(0x40003004, 0)                         # the watchdog: 4 * 16 / 40 kHz
+    m.bus.write(0x40003008, 15)
+    m.bus.write(0x40003000, 0xCCCC)
+    m.run(seconds=0.002)
+    assert m.last_reset == "IWDG" and flags() == PIN | IWDG
+    system_reset("SYSRESETREQ")
+    assert flags() == PIN | IWDG | SFT                 # not removed: still there
+    m.bus.write(csr, 1 << rmvf)
+    system_reset("SYSRESETREQ")
+    assert flags() == PIN | SFT
+    m.bus.write(csr, 1 << rmvf)
+    system_reset("gdb")
+    assert flags() == PIN
