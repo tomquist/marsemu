@@ -308,6 +308,18 @@ class Nvic(Peripheral):
             return
         super().write(off, size, value)
 
+    def snapshot(self) -> dict:
+        """The core registers firmware uses, and the exceptions by name."""
+        regs = {"SYST_CSR": self.st_ctrl | (0x10000 if self.st_countflag else 0), "SYST_RVR": self.st_load,
+                "SYST_CVR": self._st_val(), "ICSR": self._icsr(), "VTOR": self.vtor,
+                "AIRCR": 0xFA050000 | (self.prigroup << 8), "SCR": self.scr, "CCR": self.ccr, "SHCSR": self.shcsr,
+                "CFSR": self.cfsr, "HFSR": self.hfsr, "CPACR": self.cpacr, "DEMCR": self.demcr}
+        return {"base": self.base, "regs": regs, "raw": [],
+                "enabled": [self.name_of(e) for e in range(NUM_EXC) if self.enabled[e]],
+                "pending": [self.name_of(e) for e in sorted(self.pending.s)],
+                "active": [self.name_of(e) for e in self.active],
+                "counts": {self.name_of(e): n for e, n in enumerate(self.irq_count) if n}}
+
     def _itm(self, ch: int) -> None:
         if ch == 10:
             self.m.console("itm", self.itm_buf.decode("latin1"))

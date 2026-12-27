@@ -208,6 +208,7 @@ adc ADC1 3 1800             change a sensor reading
 meter 500,-200,1000         CT002/CT003: grid power the meter measures (+ import)
 meter-plug off              CT003: unplug the utility meter's P1 cable (on: plug it back)
 at                          last AT transcript lines
+regs TIM8 GPIOB             registers of peripherals, by name (PPB: the core's)
 status
 ```
 
@@ -221,8 +222,9 @@ gdb-multiarch -ex 'set architecture armv7e-m' -ex 'target remote :3333'
 ```
 
 The CPU halts at reset. Breakpoints, watchpoints, stepping, register and memory
-access and Ctrl‑C work; `monitor time`, `monitor at` and `monitor reset` are
-available. Peripheral registers read through the models. Ghidra and IDA can
+access and Ctrl‑C work; `monitor time`, `monitor at`, `monitor reset` and
+`monitor regs TIM8` are available. Reading peripheral memory goes through the
+models, so it can clear flags as on the chip; `monitor regs` changes nothing. Ghidra and IDA can
 attach as GDB clients too.
 
 The whole-device commands except `hmi` take `--gdb` as well, along with

@@ -95,6 +95,28 @@ A UART keeps received bytes the firmware is too slow for.
 `emu.machine.bus.get("USART2").rx_overruns` counts them, and `strict_rx = True` on
 the same object loses them with an overrun error, as the chip does.
 
+## Registers by name
+
+`emu.machine.bus.snapshot(["TIM8", "DAC"])` returns
+`{"TIM8": {"base": …, "regs": {"CTRL1": …}, "raw": […]}, …}`, JSON-ready, and changes
+nothing: unlike reading through the bus it clears no flags. Without names it
+covers every peripheral, handy to compare two moments or two versions:
+
+```python
+before = emu.machine.bus.snapshot()
+emu.run(5)
+after = emu.machine.bus.snapshot()
+print({(p, r): v for p, s in after.items() for r, v in s["regs"].items() if v != before[p]["regs"].get(r, 0)})
+```
+
+Counters, pin levels and clocks are computed for the moment. Registers listed
+under `raw` show what is stored where the CPU could read something else. State
+a model keeps outside its registers (UART queues, DMA progress, the watchdog's
+time left) is not included, except for `PPB`, the core's own block, which also names
+the enabled, pending and active exceptions. Take snapshots between `run()`
+calls or in a hook, not from another thread. Cortex-M machines only, not the
+C2000 devices.
+
 ## Crashes and resets
 
 `emu.machine.events` keeps the last 200 resets, faults, lock-ups, halts and first

@@ -210,6 +210,7 @@ HELP = """commands:
   meter <A>[,<B>,<C>]      CT002/CT003: grid power the meter measures per phase, W (+ import)
   meter-plug <on|off>      CT003: plug the utility meter's P1 cable in or out
   at                       print the last 40 lines of the AT transcript
+  regs <name> ...          registers of a peripheral, e.g. regs TIM8 (PPB: the core's); no name lists them
   status                   time, PC, resets, MQTT state
   quit"""
 
@@ -273,6 +274,12 @@ def interactive(emu: Emulator, stop_evt: threading.Event):
                 mod.post(lambda: meter.set_connected(on))
             elif cmd == "at":
                 print(mod.dump_transcript(40))
+            elif cmd == "regs":
+                describe = getattr(emu.machine.bus, "describe", None)
+                if describe is None:
+                    print("not available for this MCU")
+                    continue
+                mod.post(lambda names=" ".join(parts[1:]): print(describe(names), flush=True))
             elif cmd == "status":
                 m = emu.machine
                 print(f"t={emu.time:.3f}s pc=0x{m.pc:08x} resets={m.reset_count} fault={m.fault} "

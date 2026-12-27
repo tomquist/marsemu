@@ -249,7 +249,9 @@ class GdbServer:
             return f"virtual time {e.time:.6f}s\n"
         if cmd.strip() == "at":
             return e.fc41d.dump_transcript(30) + "\n"
-        return "monitor commands: reset, time, at\n"
+        if cmd.split()[:1] == ["regs"]:
+            return self.m.bus.describe(cmd.strip()[4:]) + "\n"
+        return "monitor commands: reset, time, at, regs [NAME ...]\n"
 
     # --------------------------------------------------------- execution
     def _add_bp(self, addr: int) -> None:

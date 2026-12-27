@@ -32,6 +32,8 @@ _TRG_BITS_24 = {"M": (0, 1, 2, 3, 4), "A": (None, 10, 11, 12, None), "B": (None,
 class HrtimUnit(Base):
     """One HRTIM timer unit (``HRTIM_Master`` or ``HRTIM_TIMx``)."""
 
+    pure_reads = (0x10,)
+
     def __init__(self, machine, name, base, key: str):
         self.key = key
         self.ev = None
@@ -160,6 +162,7 @@ class Hrtim:
             self.units[k] = u
         self.common = bus.get("HRTIM_Common")
         self.common.handled = True
+        self.common.pure_reads = (0x14, 0x18, 0x1C)
         #: called with (trigger number 1-4) when an HRTIM ADC trigger fires
         self.adc_listeners: List[Callable[[int], None]] = []
         #: called with the unit after each period of a running unit

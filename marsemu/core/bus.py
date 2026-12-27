@@ -9,7 +9,8 @@ not model reads back what it wrote instead of crashing.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from collections import Counter
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional
 
 if TYPE_CHECKING:  # pragma: no cover
     from .machine import Machine
@@ -33,6 +34,11 @@ class Peripheral:
     #: for a plain register file: offsets something else gives meaning to (a
     #: board model that reads them), or True for all; not reported as unmodelled
     handled = ()
+    #: offsets :meth:`read32` computes without changing anything (a counter, pin
+    #: levels, a clock): :meth:`snapshot` asks it for these
+    pure_reads = ()
+    #: offsets it computes *with* side effects: a snapshot shows the stored value
+    raw_reads = ()
 
     def __init__(self, machine: "Machine", name: str, base: int, irqs: Optional[Dict[str, int]] = None):
         self.m = machine
@@ -92,6 +98,18 @@ class Peripheral:
         mask = ((1 << (size * 8)) - 1) << shift
         old = self.regs.get(aligned, 0)
         self.write32(aligned, ((old & ~mask) | ((value << shift) & mask)) & 0xFFFFFFFF)
+
+    def snapshot(self) -> dict:
+        """The registers by name, without the side effects of reading them:
+        ``{"base": address, "regs": {name: value}, "raw": [names]}``.  The
+        CPU could read another value from those in ``raw``."""
+        names = {o: self.reg_name(o) for o in sorted(set(self.reg_names) | set(self.regs))}
+        shared = [n for n, k in Counter(names.values()).items() if k > 1]     # e.g. the G4's OPAMP CSRs
+        names = {o: f"{n}+0x{o:03x}" if n in shared else n for o, n in names.items()}
+        return {"base": self.base,
+                "regs": {n: self.read32(o) if o in self.pure_reads else self.regs.get(o, 0)
+                         for o, n in names.items()},
+                "raw": [n for o, n in names.items() if o in self.raw_reads]}
 
     def tick(self) -> None:  # optional per-slice hook
         pass
@@ -218,6 +236,26 @@ class Bus:
 
     def get(self, name: str) -> Peripheral:
         return self.peripherals[name]
+
+    def snapshot(self, names: Optional[Iterable[str]] = None) -> Dict[str, dict]:
+        """:meth:`Peripheral.snapshot` of the named peripherals (default: all)."""
+        return {n: self.peripherals[n].snapshot() for n in (self.peripherals if names is None else names)}
+
+    def describe(self, names: str) -> str:
+        """The registers of the peripherals in ``names`` (separated by spaces)
+        as text, for the command line; the known names if there are none."""
+        known = {n.upper(): n for n in self.peripherals}
+        want = names.upper().split()
+        bad = [n for n in want if n not in known]
+        if bad or not want:
+            return (f"no peripheral {', '.join(bad)}; " if bad else "") + "peripherals: " + " ".join(sorted(known.values()))
+        out = []
+        for name, s in self.snapshot([known[n] for n in want]).items():
+            out.append(f"{name} at 0x{s['base']:08x}")
+            out += [f"  {r:<12} 0x{v:08x}" + ("  (stored value; the CPU may read another)" if r in s["raw"] else "")
+                    for r, v in s["regs"].items()]
+            out += [f"  {k}: {v}" for k, v in s.items() if k not in ("base", "regs", "raw")]
+        return "\n".join(out)
 
     def owner(self, addr: int) -> Peripheral:
         page = addr & ~(PAGE - 1)

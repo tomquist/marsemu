@@ -244,6 +244,8 @@ class FlashCtl(FlashChecks):
 
 # --------------------------------------------------------------------------- GPIO
 class Gpio(Base):
+    pure_reads = (0x08,)
+
     def __init__(self, machine, name, base, port: str):
         self.port = port
         self.inputs: Dict[int, int] = {}  # pin -> forced input level
@@ -1073,6 +1075,18 @@ class Timer(Base):
         self.regs[0x10] = self.regs.get(0x10, 0) | (1 << ch)
         self.update_irq()
 
+    def snapshot(self) -> dict:
+        """The registers brought up to now; the timer itself is left as it was."""
+        saved = dict(self.regs), dict(self.held), self.t0, self.overflows
+        try:
+            self._advance()
+            return super().snapshot()
+        finally:
+            regs, held, self.t0, self.overflows = saved
+            for d, old in ((self.regs, regs), (self.held, held)):
+                d.clear()
+                d.update(old)
+
     def read32(self, off):
         if off in (0x00, 0x10, 0x24):
             self._catch_up()
@@ -1148,6 +1162,8 @@ class Adc(Base):
         ("ADC3", "ADC4"): ((("TIM3", 1), ("TIM2", 3), ("TIM1", 3), ("TIM8", 1), ("TIM8", 0), ("TIM5", 1)),
                            (("TIM1", 0), ("TIM1", 4), ("TIM4", 3), ("TIM8", 2), ("TIM8", 4), ("TIM5", 0))),
     }
+
+    pure_reads = (0x58,)
 
     def __init__(self, machine, name, base):
         self.values: Dict[int, int] = {}
@@ -1596,6 +1612,8 @@ class Spi(Base):
     #: SPIs on APB2 (the rest are on APB1)
     APB2_SPIS = ("SPI1",)
 
+    pure_reads = (0x08,)
+
     def __init__(self, machine, name, base):
         self.device: Optional[SpiDevice] = None
         self.dma_rx = self.dma_tx = None
@@ -1669,6 +1687,8 @@ class Spi(Base):
 
 # --------------------------------------------------------------------------- IWDG
 class Iwdg(Base):
+    pure_reads = (0x0C,)
+
     def __init__(self, machine, name, base):
         self.ev = None
         self.enabled = True  # can be disabled from the CLI
@@ -1750,6 +1770,8 @@ class Rtc(Base):
     #: (alarm register, flag) of alarms A and B; flag register; their bits in CTRL
     ALARMS = ((0x1C, 0x100), (0x20, 0x200))
     FLAGS, CTRL = 0x0C, 0x08
+
+    pure_reads = (0x00, 0x04, 0x0C, 0x28)
 
     def __init__(self, machine, name, base):
         self.epoch = _dt.datetime.now().replace(microsecond=0)
@@ -1925,6 +1947,8 @@ class Rtc(Base):
 
 # --------------------------------------------------------------------------- CRC
 class Crc(Base):
+    pure_reads = (0x00, 0x10)
+
     def reset(self):
         super().reset()
         self.crc = 0xFFFFFFFF
@@ -2066,6 +2090,7 @@ class Qspi(Base):
     the window :func:`attach_qspi_flash` maps."""
 
     CTRL0, CTRL1, EN, TXFN, RXFN, STS, DAT = 0x00, 0x04, 0x08, 0x20, 0x24, 0x28, 0x60
+    raw_reads = (RXFN, STS, DAT)
     #: opcodes SpiNorFlash implements (0xFF: mode bit reset, nothing to do)
     OPCODES = frozenset((0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0B, 0x20, 0x32, 0x35, 0x52, 0x60, 0x6B,
                          0x90, 0x9F, 0xAB, 0xB9, 0xC7, 0xD8, 0xFF))

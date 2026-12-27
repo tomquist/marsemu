@@ -81,6 +81,8 @@ class RccF0(n32.Rcc):
 
 
 class PwrG4(Base):
+    pure_reads = (0x14,)
+
     def read32(self, off):
         if off == 0x14:  # SR2: VOSF=0, REGLPF=0
             return 0
@@ -140,6 +142,8 @@ class FlashG4(n32.FlashChecks):
 # --------------------------------------------------------------------------- GPIO
 class GpioV2(n32.Gpio):
     """MODER/OTYPER/OSPEEDR/PUPDR/IDR/ODR/BSRR/LCKR/AFR/BRR."""
+
+    pure_reads = (0x10,)
 
     def reset(self):
         Base.reset(self)
@@ -208,6 +212,8 @@ class GpioV2(n32.Gpio):
 
 # --------------------------------------------------------------------------- USART
 class UsartV2(n32.Usart):
+    pure_reads = (0x1C,)
+
     O_CR1, O_CR3, O_BRR, O_STS, O_RDR, O_TDR = 0x00, 0x08, 0x0C, 0x1C, 0x24, 0x28
     CR1_UE, CR1_RE = 1 << 0, 1 << 2
     STS_RESET = 0xC0 | (1 << 21) | (1 << 22)  # TXE TC TEACK REACK
@@ -583,6 +589,8 @@ class RtcG4(n32.Rtc):
     ALARMS = ((0x40, 1), (0x48, 2))
     FLAGS, CTRL = 0x50, 0x18
 
+    pure_reads = (0x00, 0x04, 0x08, 0x0C)
+
     def level(self):
         sr = self.regs.get(0x50, 0)
         cr = self.regs.get(0x18, 0)
@@ -648,6 +656,9 @@ class Cordic(Base):
     """G4 CORDIC coprocessor: cos, sin, phase, modulus, arctan, sqrt (and the
     hyperbolic functions) on q1.31 or packed q1.15 arguments, computed in
     floating point.  CSR 0x00, WDATA 0x04, RDATA 0x08."""
+
+    pure_reads = (0x00,)
+    raw_reads = (0x08,)
 
     def reset(self):
         super().reset()
@@ -739,6 +750,8 @@ class Cordic(Base):
 
 # --------------------------------------------------------------------------- CRC (v2)
 class CrcV2(Base):
+    pure_reads = (0x00,)
+
     def reset(self):
         super().reset()
         self.regs.update({0x10: 0xFFFFFFFF, 0x14: 0x04C11DB7})
@@ -806,6 +819,8 @@ class Fdcan(Base):
     """STM32G4 FDCAN: classic-CAN frames, TX FIFO, RX FIFO 0/1 with the filter
     lists and global filter, interrupt lines 0/1.  Frames leave through
     ``tx_listeners`` and arrive through :meth:`inject`."""
+
+    pure_reads = (0x90, 0x98)
 
     def __init__(self, machine, name, base, ram_base=0x4000A400, ram_index=0):
         self.ram = ram_base + ram_index * 0x350
