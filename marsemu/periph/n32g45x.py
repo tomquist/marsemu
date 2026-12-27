@@ -170,11 +170,15 @@ class Rcc(Base):
                 ev = self._starting.pop(name, None)
                 if ev:
                     ev.cancel()
+            elif self.m.strict and name == "PLL" and not v >> self.SOURCES[self._pll_source()][2] & 1:
+                # without its input it does not lock, or loses the lock
+                ev = self._starting.pop(name, None)
+                if ev:
+                    ev.cancel()
+                if not (v >> self.SOURCES[self._pll_source()][1] | old >> enable) & 1:
+                    self._report(f"PLL turned on while its source, the {self._pll_source()}, is off")
             elif old >> flag & 1 or not self.m.strict or name not in self.START_US:
                 v |= 1 << flag
-            elif name == "PLL" and not self._on(self._pll_source()):
-                if not v >> self.SOURCES[self._pll_source()][1] & 1:
-                    self._report(f"PLL turned on while its source, the {self._pll_source()}, is off")
             else:
                 self._start(name)
         return v
@@ -277,7 +281,11 @@ class Rcc(Base):
                 self._report(f"{name} is {hz / 1e6:g} MHz, above its limit of {most} MHz")
         if self.regs.get(0x04, 0) >> 2 & 3 == 2 and sys < 32e6:
             self._report(f"the PLL makes {sys / 1e6:g} MHz: it can make 32 to 144 MHz")
-        if self._late is None and not self._in_time():
+        if self._in_time():
+            if self._late:
+                self._late.cancel()
+            self._late = None
+        elif self._late is None:
             self._late = self.m.clock.after_ms(self.SETTLE_MS, self._settled, "rcc-check")
 
     def _in_time(self) -> bool:
@@ -2353,7 +2361,7 @@ class Iwdg(Base):
                 self._arm()
             return
         if off in self._busy:
-            if self.m.strict and not self._accepts(off):
+            if self.m.strict and not self._accepts(off, v):
                 return
             # how long it takes is not in the manual: some periods of the LSI
             self._busy[off] = self.m.now() + 5 * self.m.clock.hz // self.m.lsi_hz
@@ -2365,13 +2373,13 @@ class Iwdg(Base):
                 self._arm()
         self.regs[off] = v
 
-    def _accepts(self, off: int) -> bool:
+    def _accepts(self, off: int, v: int) -> bool:
         if not self.unlocked:
             why = "while protected: the key 0x5555 has to come first"
-        elif self.m.now() < self._busy[off]:
-            why = "while the value before is still being taken over (IWDG_STS)"
-        else:
+        elif v == self.regs.get(off, 0) or self.m.now() >= self._busy[off]:
             return True
+        else:
+            why = "while the value before is still being taken over (IWDG_STS)"
         self.m.violation("watchdog", f"{off} {why}", f"IWDG {self.reg_name(off)} written {why}")
         return False
 
@@ -2605,6 +2613,8 @@ class RtcN32(Rtc):
         #: when the calendar is in the shadow registers again (RSYF)
         self._synced = 0
         self._wrong_rate = ""
+        #: strict mode: the calendar was read without a clock or at a wrong rate; checked again a little later
+        self._doubt = None
         #: whether it runs from a clock that the firmware chose, and that clock's nominal frequency
         self._clock = False, 32768
         super().reset()
@@ -2669,6 +2679,13 @@ class RtcN32(Rtc):
     def _resync(self) -> None:
         self._synced = self.m.now() + int(2 * self.m.clock.hz / (self.hz or 32768))
 
+    #: a register is written that leaves the running wake-up timer alone
+    _keep_wkup = False
+
+    def _wkup(self) -> None:
+        if not self._keep_wkup:
+            super()._wkup()
+
     def _wkup_seconds(self, ctrl: int) -> float:
         if not self.hz or not self.rate:
             return 0
@@ -2709,12 +2726,18 @@ class RtcN32(Rtc):
             return self._divs() - int(self.now().microsecond * (self._divs() + 1) // 1_000_000)
         if off == self.WRP:
             return 0
-        if off in (self.TSH, self.DATE) and self.m.strict and self.m.running:
-            if not self.hz:
-                self._report("the RTC's calendar is read, but it stands still: no clock (RCC_BDCTRL)")
-            elif self._wrong_rate:
-                self._report(self._wrong_rate)
+        if off in (self.TSH, self.DATE) and self.m.strict and self.m.running and self._doubt is None \
+                and (not self.hz or self._wrong_rate):
+            self._doubt = self.m.clock.after_ms(250, self._check_rate, "rtc-check")
         return super().read32(off)
+
+    def _check_rate(self) -> None:
+        """The calendar was read some time ago; a firmware may look at it before it sets the RTC up."""
+        self._doubt = None
+        if not self.hz:
+            self._report("the RTC's calendar is read, but it stands still: no clock (RCC_BDCTRL)")
+        elif self._wrong_rate:
+            self._report(self._wrong_rate)
 
     def write32(self, off, v):
         if self.m.strict and not self.m.bus.get("PWR").backup_open():
@@ -2740,7 +2763,16 @@ class RtcN32(Rtc):
                 return
             if off == self.INITSTS and v & 0x80 and not self.hz:
                 self._report("the RTC is set up without a clock (RCC_BDCTRL)")
+        if off in (self.CTRL_, self.WKUPT):
+            old = self.regs.get(off, 0)
+            if self.regs.get(self.CTRL_, 0) & (v if off == self.CTRL_ else 0x400) & 0x400:
+                # the wake-up timer runs on: a new period counts from the next wake-up
+                if off == self.CTRL_ and (old ^ v) & 7 and self.m.strict:
+                    self._report("RTC WKUPSEL changed while the wake-up timer is on")
+                    v = v & ~7 | old & 7
+                self._keep_wkup = True
         super().write32(off, v)
+        self._keep_wkup = False
         if off == self.PRE:
             on, nominal = self._clock
             self._prescale(self.hz, on, nominal)

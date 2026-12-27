@@ -160,7 +160,8 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   pin that `SW_JTAG_CFG` leaves to the debug port.
 * *rtc*: the backup domain needs `PWR_CTRL.DBKP`; the RTC needs its keys and init mode, and
   stands still without a clock; it starts at 2000-01-01 instead of the host's date, and
-  its interrupts need EXTI lines 17 and 20. A second that is more than 3 % off is listed.
+  its interrupts need EXTI lines 17 and 20. Listed is a calendar that is read and 0.25 s later
+  still has no clock, or seconds that are more than 3 % off.
 * *watchdog*: prescaler and reload value need the key 0x5555 and the last write to be done.
 * *power*: WFI or WFE with SLEEPDEEP set (it only sleeps here).
 * *serial ports*: sending needs the transmitter on; a baud rate that is 4 % or more off

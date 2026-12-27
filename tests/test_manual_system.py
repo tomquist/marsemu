@@ -213,6 +213,35 @@ def test_clock_settings_in_use_cannot_be_changed():
     assert rcc.regs[CTRL] == 0x83 and len(texts(m)) == 3
 
 
+def test_the_pll_needs_its_source_all_the_time():
+    m = chip()
+    rcc = m.bus.get("RCC")
+    rcc.write32(CFG, PLL144)                                # on the HSI again
+    rcc.write32(CTRL, 0x01000083)                           # the HSE goes first, then the PLL
+    assert not rcc.regs[CTRL] & 1 << 25 and texts(m) == []
+    rcc.write32(CFG, PLL144 | 2)
+    assert rcc.regs[CFG] & 0xC == 0
+    # HSI and PLL turned on in one write, while running from the HSE
+    m = chip(clocks=False)
+    rcc = m.bus.get("RCC")
+    rcc.regs.update({CTRL: 0x30080, CFG: 5})
+    rcc.write32(CTRL, 0x01010081)
+    m.advance(0.01)
+    assert rcc.regs[CTRL] & 1 << 25 and texts(m) == []
+
+
+def test_the_time_to_settle_starts_anew():
+    m = chip()
+    rcc = m.bus.get("RCC")
+    for cfg, ms in (PLL144, 200), (PLL144 | 2, 1), (PLL144, 100), (PLL144 | 2, 1):
+        rcc.write32(CFG, cfg)
+        m.advance(ms / 1000)
+    assert texts(m) == []
+    rcc.write32(CFG, PLL144)
+    m.advance(0.3)
+    assert "HCLK is 8 MHz" in texts(m)[0]
+
+
 def test_ready_interrupt():
     m = chip(False, clocks=False)
     rcc = m.bus.get("RCC")
@@ -339,7 +368,41 @@ def test_a_wrong_prescaler_is_listed():
     m.running = True
     rtc.read32(0x00)
     m.running = False
+    m.advance(0.3)
     assert len(texts(m)) == 1 and "wrong prescaler" in texts(m)[0]
+
+
+def test_the_calendar_may_be_read_before_it_is_set_up():
+    for set_up_later in True, False:
+        m = chip()
+        rtc = m.bus.get("RTC")
+        m.running = True
+        rtc.read32(0x04)                                    # no clock yet
+        m.running = False
+        if set_up_later:
+            rtc_on(m)
+        m.advance(0.3)
+        assert ("stands still" in "".join(texts(m))) is not set_up_later
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_running_wake_up_timer_is_not_restarted(strict):
+    m = chip(strict)
+    rtc = rtc_on(m, source=1, divs=0xFF)
+    rtc.write32(0x14, 1)
+    rtc.write32(0x08, 0x404)                                # every 2 s
+    m.advance(1.5)
+    rtc.write32(0x08, 0x504)                                # alarm A on
+    rtc.write32(0x14, 4)                                    # counts from the next wake-up
+    m.advance(0.6)
+    assert rtc.regs[0x0C] & 0x400
+    rtc.write32(0x0C, 0x20)
+    m.advance(4.3)
+    assert not rtc.regs[0x0C] & 0x400
+    m.advance(0.7)
+    assert rtc.regs[0x0C] & 0x400 and texts(m) == []
+    rtc.write32(0x08, 0x503)
+    assert (rtc.regs[0x08] & 7, len(texts(m))) == ((4, 1) if strict else (3, 0))
 
 
 @pytest.mark.parametrize("exti_on", [False, True])
@@ -390,6 +453,8 @@ def test_the_watchdog_settings_need_their_key():
     assert (w.regs[PREDIV], w.regs[RELV], w.read32(STS)) == (6, 100, 3) and len(texts(m)) == 2
     feed(w, (RELV, 200))                                    # the first one is still being taken over
     assert w.regs[RELV] == 100 and "taken over" in texts(m)[2]
+    feed(w, (RELV, 100))                                    # that changes nothing
+    assert m.violations()[2]["count"] == 1
     m.advance(0.001)
     assert w.read32(STS) == 0
 
@@ -526,3 +591,58 @@ def test_deep_sleep_is_listed():
 def test_power_register_reset_values():
     pwr = chip(False, clocks=False).bus.get("PWR")
     assert (pwr.regs[0x08], pwr.regs[0x0C]) == (0x6E4, 0x5B70)
+
+
+# -- rules that need one write only
+@pytest.mark.parametrize("name, off, value, left, text", [
+    ("RCC", CTRL, 0x03070083, 0x03030083, "HSE bypass"),
+    ("RCC", CFG, PLL144 | 3, PLL144 | 0xB, "SCLKSW set to 3"),
+    ("RTC", 0x1C, 5, 0, "while the alarm is on"),
+    ("RTC", 0x00, 0x120001, 0x120000, "outside init mode"),
+])
+def test_strict_mode_refuses(name, off, value, left, text):
+    m = chip()
+    if name == "RTC":
+        rtc_on(m).write32(0x08, 0x100)
+    p = m.bus.get(name)
+    p.write32(off, value)
+    assert p.regs.get(off, 0) == left and len(texts(m)) == 1 and text in texts(m)[0]
+
+
+def test_init_mode_needs_a_clock():
+    m = chip()
+    feed(m.bus.get("RTC"), (0x24, 0xCA), (0x24, 0x53), (0x0C, 0x80))
+    assert "without a clock" in texts(m)[0]
+
+
+def test_another_polarity_clears_the_request():
+    exti = chip(False).bus.get("EXTI")
+    feed(exti, (0x10, 3), (0x08, 1))
+    assert exti.regs[0x14] == 2
+
+
+def test_the_window_watchdogs_interrupt_stays_on_and_it_ends_a_lock_up():
+    m = chip(False)
+    w = m.bus.get("WWDG")
+    feed(w, (0x04, 0x27F), (0x04, 0x7F))
+    assert w.regs[0x04] == 0x27F and not m._watchdog_running()
+    w.write32(0x00, 0xFF)
+    assert m._watchdog_running()
+
+
+def test_the_running_watchdog_keeps_the_lsi_on():
+    m = chip()
+    rcc = m.bus.get("RCC")
+    rcc.write32(CTRLSTS, 0)
+    assert not rcc.regs[CTRLSTS] & 3
+    rcc.write32(CTRLSTS, 1)
+    m.advance(0.01)
+    m.bus.get("IWDG").write32(KEY, 0xCCCC)
+    rcc.write32(CTRLSTS, 0)
+    assert rcc.regs[CTRLSTS] & 3 == 3
+
+
+def test_bits_that_clear_flags_read_as_0():
+    pwr = chip(False).bus.get("PWR")
+    pwr.write32(0, 0x10C)
+    assert pwr.regs[0] == 0x100
