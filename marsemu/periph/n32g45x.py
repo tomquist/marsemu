@@ -751,7 +751,10 @@ class Dma(Base):
 
     def write32(self, off, v):
         if off == 0x04:  # INTCLR
-            self.regs[0x00] = self.regs.get(0x00, 0) & ~v
+            # a channel's global bit clears its other flags too, and the global flag
+            # follows them (from memory of the STM32 manuals, same INTCLR layout)
+            f = self.regs.get(0x00, 0) & ~(v | (v & 0x11111111) * 0xF) & 0xEEEEEEEE
+            self.regs[0x00] = f | (f >> 1 | f >> 2 | f >> 3) & 0x11111111
             return
         if off == 0x00:
             return
