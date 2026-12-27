@@ -248,7 +248,7 @@ def test_n32_adc_converts_on_timer_events():
 
     def start(tim, *regs):
         t = m.bus.get(tim)
-        for off, v in ((0x28, 9), (0x2C, 99)) + regs + ((0x00, 1),):
+        for off, v in ((0x28, 9), (0x2C, 99)) + regs + ((0x14, 1), (0x00, 1)):       # UDGN loads the prescaler
             t.write32(off, v)
         return t, m.clock.cycles
     adc.write32(0x34, 5)
@@ -376,7 +376,7 @@ def test_n32_adc_trigger_follows_a_change_while_the_timer_runs():
 
 
 def test_n32_adc_compare_trigger_takes_a_preloaded_value_at_the_update():
-    m, t, at = _conversions("TIM2", 3, (0x18, 0x08 << 8), (0x38, 500))
+    m, t, at = _conversions("TIM2", 3, (0x18, 0x08 << 8), (0x38, 500), (0x14, 1))
     pass_time(m, 2600)
     t.write32(0x38, 700)                                   # this period's match has passed
     pass_time(m, 2400)

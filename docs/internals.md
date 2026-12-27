@@ -46,9 +46,10 @@ implement what firmware observes: ready flags, level-triggered interrupts, UART
 byte timing with IDLE detection and DMA, DMA routed by peripheral address,
 timers with input capture and compare matches (a counter that can be read, written
 and stopped at any time; flags and interrupts at the compare value, in channel
-order; prescaler and preloaded values taken over at the update; always counting
-up, no slave modes; on the N32G45x counting at their APB clock, doubled
-when the APB is divided, as on the chip; the UARTs' baud rates follow the same
+order; prescaler and preloaded values taken over at the update; no slave modes;
+on the N32G45x, after its manual, also down and centre-aligned counting, the
+repetition counter, DMA requests and events by software, all at the APB clock, doubled
+when the APB is divided; on the STM32 always counting up; the UARTs' baud rates follow the same
 APB clocks), timer-triggered ADC sequences (HRTIM too on the STM32G4), I2C state
 machines with pluggable slaves (a transfer costs its bus time), CAN/FDCAN,
 CORDIC, flash with persistence, IWDG resets, an RTC on virtual time with alarms and wake-up timer (24-hour
@@ -153,12 +154,14 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   address at which it knows no peripheral is a note.
 * *power stage* (B2500): an enable pin counts only as an output of the port, and
   a PV converter only while the timer that makes its references runs with its
-  channels and outputs on.
+  channels and outputs on, in a PWM mode, at 1 kHz or more (assumed limit; the firmware uses 36 kHz).
+* *timers*: bits that `BKDT.LCKCFG` locks, and a channel's direction while it is on, keep
+  their values. Input capture, a slave mode or a break input is a note: nothing drives them.
 
 An empty list is no proof that a firmware works on a device. Not covered: the time
 instructions take, alignment and
 division faults, DMA to a peripheral without a clock, the clocks and set-up of the external memory
-and the QSPI window, pin multiplexing, timer modes, the clock tree, the
+and the QSPI window, pin multiplexing, the clock tree, the
 front end's EEPROM, and everything the plant models simplify. The
 4 % are from memory of similar chips' manuals. On
 a whole device with several MCUs only the control board is strict.
@@ -305,6 +308,10 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
 
 ## Limits
 
+* N32G45x timers: no external inputs (capture, slave modes, break), no channels 5 and 6, no preload of
+  the channel control bits (`CCPCTL`), no DMA requests on trigger and COM events, dead time ignored;
+  locked bits are only kept in strict mode. In down-counting the manual's exception for a compare
+  value at or above the reload is not modelled. TIM1/TIM8 on SYSCLK assume an undivided AHB.
 * The N32 ROM (ISP loader, crypto library) is not emulated; the profiles seed
   the factory records so firmware never needs it.
 * The CH395 Ethernet controller is modelled for the Venus D only (`ch395=True`,

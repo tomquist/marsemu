@@ -22,7 +22,10 @@ Read from the firmware (HMA V232):
 * The PV converters are analog controllers whose references are filtered
   PWM (36 kHz): the PV voltage setpoint (MPPT) ``CCR = 4374 - 0.062 * mV``
   (TIM8 CH3 / TIM2 CH4) and a current limit ``CCR = 4224 - 0.2793 * mA``
-  (TIM8 CH4 / TIM2 CH3).
+  (TIM8 CH4 / TIM2 CH3).  Those lines hold for the firmware's auto-reload value
+  of 3999 (PWM mode 1, active high); what the controllers see is the duty cycle.
+  It ends at 100 %: a CCR above 4000, as the firmware writes for a limit of 0 A
+  (4224), leaves 0.8 A.
 * The outputs are current sources whose reference is the DAC, in the units of
   the current-sense ADC: ``DAC = zero + (mA - 5) / 5.9``; 0xFFA switches the
   output off.  The firmware either steps that current to reach a power target
@@ -157,7 +160,8 @@ class PvConverter:
         self.i_lim = 0.0
         self.enabled = False
 
-    def set_refs(self, ccr_v: int, ccr_i: int) -> None:
+    def set_refs(self, ccr_v: float, ccr_i: float) -> None:
+        """The references as duty cycles in counts of 4000."""
         self.v_ref = max(0.0, (4374 - ccr_v) * 500 / 31 / 1000)
         self.i_lim = max(0.0, (4224 - ccr_i) / 0.2793 / 1000)
 
@@ -704,17 +708,37 @@ class B2500Plant:
         log.info("B2500 ADC layout: %s; PV current %s mA/count",
                  ", ".join(f"{k}={a}:{c}" for k, (a, c) in sorted(layout.items())), self.pv_i_ma)
 
+    #: full scale of the references: the counts per PWM period the firmware uses (auto-reload 3999)
+    PWM_COUNTS = 4000
+    #: slowest PWM that the references' filters are taken to smooth, Hz (assumed; the firmware uses 36 kHz)
+    PWM_MIN_HZ = 1000
+
+    def _no_pwm(self, tim, outputs: int) -> Optional[str]:
+        """Why channels 3 and 4 of ``tim`` give no references, or None."""
+        r = tim.regs
+        if not self.m.bus.gate.enabled(tim.name):
+            return "no clock"
+        if not r.get(0x00, 0) & 1:
+            return "counter off"
+        if outputs and not tim.read32(0x44) & outputs:
+            return "outputs off"
+        if r.get(0x20, 0) >> 8 & 0x11 != 0x11:
+            return "channels off"
+        mode = r.get(0x1C, 0)
+        if mode & 0x303:
+            return "channels are inputs"
+        if not mode & 0x40 or not mode & 0x4000:        # OCxMD 0-3; 4 and 5 force a level
+            return "no PWM mode"
+        if not tim._top():
+            return "auto-reload is 0"
+        hz = self.m.clock.hz / (tim.period() * (1 + tim.centre))
+        return f"a PWM of {hz:.3g} Hz" if hz < self.PWM_MIN_HZ else None
+
     def _check_pins(self) -> None:
         """Strict mode: a converter gets its enable and its references only from pins and
         blocks that are set up; the registers behind them are not enough."""
-        gate, gb = self.m.bus.gate, self.gpiob
-        pwm = []
-        for tim, name, outputs in ((self.tim8, "TIM8", 0x8000), (self.tim2, "TIM2", 0)):
-            r = tim.regs
-            why = ("no clock" if not gate.enabled(name) else "counter off" if not r.get(0x00, 0) & 1 else
-                   "outputs off" if outputs and not r.get(0x44, 0) & outputs else
-                   "channels off" if r.get(0x20, 0) >> 8 & 0x11 != 0x11 else None)
-            pwm.append((name, why))
+        gb = self.gpiob
+        pwm = [("TIM8", self._no_pwm(self.tim8, 0x8000)), ("TIM2", self._no_pwm(self.tim2, 0))]
         for k, c in enumerate(self.pv):
             if c.enabled and pwm[k][1]:
                 self.m.violation("power stage", f"pv{k}", f"PV converter {k + 1} is on, but {pwm[k][0]} gives it no "
@@ -733,9 +757,9 @@ class B2500Plant:
         return bool(gb.pin_out(pin))
 
     def _read_refs(self) -> None:
-        t8, t2 = self.tim8.regs, self.tim2.regs
-        self.pv[0].set_refs(t8.get(0x3C, 4374), t8.get(0x40, 4224))
-        self.pv[1].set_refs(t2.get(0x40, 4374), t2.get(0x3C, 4224))
+        t8, t2, full = self.tim8.pwm_duty, self.tim2.pwm_duty, self.PWM_COUNTS
+        self.pv[0].set_refs(t8(3) * full, t8(4) * full)
+        self.pv[1].set_refs(t2(4) * full, t2(3) * full)
         d = self.dac.regs
         en = d.get(0x00, 0)
         self.out[0].set_dac(d.get(0x08, 0) if en & 1 else 0)
