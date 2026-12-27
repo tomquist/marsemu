@@ -563,7 +563,8 @@ def test_systick_keeps_its_count():
     w, r = m.bus.write, m.bus.read
     w(0xE000E014, 999)
     w(0xE000E010, 5)
-    m.clock.advance(400)
+    assert r(0xE000E018) == 0                               # it loads at its first tick
+    m.clock.advance(401)
     w(0xE000E010, 7)                                        # only the interrupt is turned on
     assert r(0xE000E018) == 599
     w(0xE000E014, 4999)                                     # from the next period on
@@ -572,13 +573,30 @@ def test_systick_keeps_its_count():
     m.advance(0.001)
     assert r(0xE000E018) == 599
     w(0xE000E010, 7)
-    m.advance(599 / m.clock.hz + 1e-12)
-    assert r(0xE000E018) == 0 and not m.nvic.pending[15]
+    m.advance(598 / m.clock.hz + 1e-12)
+    assert r(0xE000E018) == 1 and not m.nvic.pending[15]
     m.advance(1 / m.clock.hz + 1e-12)
-    assert r(0xE000E018) == 4999 and m.nvic.pending[15]
+    assert r(0xE000E018) == 0 and m.nvic.pending[15]        # it interrupts at 0, not at the reload
+    m.advance(1 / m.clock.hz + 1e-12)
+    assert r(0xE000E018) == 4999
     w(0xE000E018, 0)
+    assert r(0xE000E018) == 0
     m.clock.advance(10)
-    assert r(0xE000E018) == 4989
+    assert r(0xE000E018) == 4990
+    m.nvic.pending[15] = False
+    m.advance(4990 / m.clock.hz + 1e-12)
+    assert m.nvic.pending[15]
+    m.nvic.pending[15] = False
+    m.advance(4999 / m.clock.hz + 1e-12)
+    assert not m.nvic.pending[15]
+    m.advance(1 / m.clock.hz + 1e-12)
+    assert m.nvic.pending[15]                               # the period is LOAD + 1
+
+
+def test_the_bus_fault_address_can_be_written():
+    m = chip(False)
+    m.bus.write(0xE000ED38, 0x20000100)
+    assert m.bus.read(0xE000ED38) == 0x20000100
 
 
 def test_deep_sleep_is_listed():

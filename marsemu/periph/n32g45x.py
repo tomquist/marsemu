@@ -832,7 +832,9 @@ class Usart(Base):
         #: transmit side: the event that ends the frame on the line, the bytes behind it, a DMA block
         self._tx_ev = None
         self._tx_hold: deque = deque()
-        self._tx_dma = self._tx_prev = None
+        self._tx_first = 0          # how many of them go before the DMA block
+        self._tx_dma = None
+        self._tx_prev: list = []    # the blocks before it that have not left yet
         #: the channel that sends, and whether the byte on the line is lost (the transmitter went off)
         self.dma_tx = None
         self._cut = False
@@ -849,11 +851,12 @@ class Usart(Base):
         super().reset()
         self.regs[self.O_STS] = self.STS_RESET
         for ev in (self.rx_event, self.idle_event, self._tx_ev, self._tx_dma and self._tx_dma[0],
-                   self._tx_prev and self._tx_prev[0]):
+                   *(rec[0] for rec in self._tx_prev)):
             if ev:
                 ev.cancel()
         self.rx_event = self.idle_event = None
-        self._tx_ev = self._tx_dma = self._tx_prev = self.dma_tx = None
+        self._tx_ev = self._tx_dma = self.dma_tx = None
+        self._tx_prev, self._tx_first = [], 0
         self._cut, self._seen = False, 0
         self._tx_hold.clear()
         self._polled = (0, None, 0, None, 0)
@@ -987,6 +990,7 @@ class Usart(Base):
         elif self._tx_ev is None:
             return
         self._tx_hold.clear()
+        self._tx_first = 0
         self._cut = bool(txen)
         if txen or lost:
             self.m.violation("uart", self.name + " cut", f"{self.name} is switched off while it still sends")
@@ -1055,11 +1059,14 @@ class Usart(Base):
     def _tx_frame(self, b: int, start: int) -> None:
         def end():
             self._tx_ev = None
-            if self._tx_hold:
+            if self._tx_first or self._tx_hold and not self._tx_dma:
+                self._tx_first = max(0, self._tx_first - 1)
                 self._tx_frame(self._tx_hold.popleft(), self.m.clock.cycles)
                 self._set(self.TXE)
-            else:
-                self._set(self.TXE if self._tx_dma else self.TXE | self.TC)
+            elif not self._tx_dma:
+                self._set(self.TXE | self.TC)
+            elif len(self._tx_hold) < self.tx_depth():      # else a byte waits behind the block
+                self._set(self.TXE)
             self._tx(self._garble_last(bytes((b,))) if self._cut else bytes((b,)))
             self.update_irq()
         self._tx_ev = self.m.clock.at(start + self.byte_cycles(), end, self.name + "-tx")
@@ -1159,18 +1166,19 @@ class Usart(Base):
             return None
         clock, bc, start = self.m.clock, self.byte_cycles(), self.m.now()
         if self._tx_dma is not None:                # what is left of the block before goes first
-            self._tx_prev = self._tx_dma
+            self._tx_prev.append(self._tx_dma)
             start = max(start, self._tx_dma[0].when)
         self._clear_tc()
         if self._tx_off():
             data = b""
         if self._tx_ev is not None:                 # behind the bytes the CPU wrote
-            start = self._tx_ev.when + bc * len(self._tx_hold)
+            self._tx_first = self._tx_first if self._tx_prev else len(self._tx_hold)
+            start = max(start, self._tx_ev.when + bc * self._tx_first)
 
         def done():
             block = self._garble_last(rec[2])
             if self._tx_dma is not rec:             # another block follows without a gap
-                self._tx_prev = None
+                self._tx_prev.remove(rec)
                 self._tx(block)
                 return
             self._tx_dma = None

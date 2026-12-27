@@ -718,8 +718,6 @@ class B2500Plant:
         r = tim.regs
         if not self.m.bus.gate.enabled(tim.name):
             return "no clock"
-        if not r.get(0x00, 0) & 1:
-            return "counter off"
         if outputs and not tim.read32(0x44) & outputs:
             return "outputs off"
         if r.get(0x20, 0) >> 8 & 0x11 != 0x11:
@@ -731,6 +729,8 @@ class B2500Plant:
             return "no PWM mode"
         if not mode & 0x2020:                           # both forced: the counter does not matter
             return None
+        if not r.get(0x00, 0) & 1:
+            return "counter off"
         if not tim._top():
             return "auto-reload is 0"
         hz = self.m.clock.hz / (tim.period() * (1 + tim.centre))

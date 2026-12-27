@@ -675,6 +675,7 @@ class Fc41dFirmware(Fc41d):
                 delivered = True
         if delivered:
             self._mqtt_recv_next_ms = at
+            self.emit("mqtt_message", topic, payload)
         else:
             log.info("MQTT message for %s dropped (not subscribed/connected)", topic)
         return delivered

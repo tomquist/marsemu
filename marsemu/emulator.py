@@ -278,7 +278,7 @@ class Emulator:
 
     def bind_fc41d(self, uart: str, pending: bytes = b"") -> None:
         u = self.machine.bus.get(uart)
-        u.line_baud = 115200
+        u.line_baud = 115200 if self.external is None else self.external.baud
         if self.external is not None:
             u.device = self.external
             self.external.attach(u)

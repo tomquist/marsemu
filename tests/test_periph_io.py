@@ -517,6 +517,8 @@ def test_a_skipped_wait_leaves_what_the_loop_would_have_left(op, reg, skips, tic
         bc = u.byte_cycles()
         m.run(cycles=50 * bc)
         n = m.clock.cycles // bc
+        if m._skip:                                         # the end came during a wait
+            m._end_skip()
         assert abs(len(out) - n) <= 1
         gaps = {b - a for (a, _), (b, _) in zip(out[1:], out[2:])}
         assert max(gaps) - min(gaps) < 100 and min(gaps) >= bc
@@ -583,6 +585,71 @@ def test_a_byte_written_during_a_dma_block_goes_behind_it():
     assert not u.read32(0) & u.TC
     pass_time(m, bc)
     assert out == [(t0 + 6 * bc, b"abcdef"), (t0 + 7 * bc, b"!")] and u.read32(0) & u.TC
+
+
+def test_a_byte_written_before_a_queued_dma_block_starts_goes_behind_it_too():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"bcd")
+    u.write32(u.O_TDR, 0x41)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 3, u.addr_dat, RAM)
+    u.write32(u.O_TDR, 0x58)
+    pass_time(m, 3 * bc // 2)
+    assert not u.read32(0) & u.TXE                         # it still waits
+    pass_time(m, 9 * bc // 2)
+    assert out == [(t0 + bc, b"A"), (t0 + 4 * bc, b"bcd"), (t0 + 5 * bc, b"X")] and u.read32(0) & u.TC
+
+
+def test_bytes_written_before_a_dma_block_go_first():
+    m = n32()
+    u, out = _sent(m)
+    bc = u.byte_cycles()
+    m.write(RAM, b"cd")
+    u.write32(u.O_TDR, 0x41)
+    u.write32(u.O_TDR, 0x42)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, 5 * bc)
+    assert b"".join(x for _, x in out) == b"ABcd"
+
+
+def test_a_reset_ends_every_dma_block_that_waits():
+    def queue():
+        m = n32()
+        u, out = _sent(m)
+        for i in range(3):                                  # one-byte blocks: each is handed over at once
+            m.write(RAM + i, bytes((0x61 + i,)))
+            dma_setup(m, 4, 0x80 | 0x10 | 1, 1, u.addr_dat, RAM + i)
+            pass_time(m, 2)
+        return m, u, out
+    m, u, out = queue()
+    assert len(u._tx_prev) == 2
+    pass_time(m, 5 * u.byte_cycles())
+    assert [x for _, x in out] == [b"a", b"b", b"c"] and not u._tx_prev
+    m, u, out = queue()
+    u.reset()
+    pass_time(m, 5 * u.byte_cycles())
+    assert out == []
+
+
+def test_a_skipped_wait_ends_when_the_loop_would():
+    def run(skip):
+        # 600 nops first, so that the wait starts late in the CPU's slice
+        m = n32({}, {0x400: struct.pack("<600H", *[0xBF00] * 600) + _sender(0x3D01)})
+        u, out = _sent(m)
+        ends = []
+        if skip:
+            end = m._stall_end
+            m._stall_end = lambda: (ends.append((m.clock.cycles, u._tx_ev and u._tx_ev.when)), end())
+        else:
+            u._wait_polled = lambda sts: None
+        m.run(cycles=600 + u.byte_cycles() + 2000)
+        if m._skip:
+            m._end_skip()
+        return ends, -m.reg("r5") & 0xFFFFFFFF
+    ends, turns = run(True)
+    assert ends and 0 <= ends[0][1] - ends[0][0] < 30       # a few turns at most are left
+    assert abs(turns - run(False)[1]) <= 2
 
 
 def test_a_stopped_dma_block_ends_with_the_byte_on_the_line():

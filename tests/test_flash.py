@@ -161,3 +161,17 @@ def test_bytes_lost_during_a_flash_operation_are_a_note():
         u.inject(b"12345")
         m.run(seconds=0.11e-3)
         assert u.rx_overruns and [(v["kind"], v["note"]) for v in m.violations()] == [("uart", flash)]
+
+
+def test_a_flash_operation_is_no_excuse_for_code_in_ram():
+    m, f = chip(strict=True)
+    m.write(RAM + 0x100, m.read(0x08000200, 0x1C))
+    m.set_reg("pc", RAM + 0x101)
+    m.bus.get("RCC").write32(0x18, 1 << 14)
+    u = m.bus.get("USART1")
+    u.write32(u.O_BRR, u.pclk() // 1_000_000)
+    u.write32(u.O_CR1, 0x2004)
+    u.inject(b"12345")
+    m.run(seconds=0.11e-3)
+    assert m.clock.cycles < m._flash_until
+    assert u.rx_overruns and [(v["kind"], v["note"]) for v in m.violations()] == [("uart", False)]

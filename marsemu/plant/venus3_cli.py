@@ -386,6 +386,12 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     status.clear()
                     status.update(f)
             e.on("mqtt_publish", published)
+            chosen: List[bytes] = []                        # mode commands from anyone
+            e.on("mqtt_message", lambda _t, p: bytes(p).startswith(b"cd=18,") and chosen.append(bytes(p)))
+
+            def restart() -> None:
+                if not chosen:                              # else a later choice counts
+                    e.mqtt_inject(t, "cd=18,md=1")
 
             def send(left: int) -> None:
                 if status and all(status.get(k, v) == v for k, v in (("md", "1"), ("cs", "0"), ("ct_t", "3"))):
@@ -416,7 +422,8 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                         "(cd=18,md=0, then cd=18,md=1), as a user would have to")
                     status.clear()
                     e.mqtt_inject(t, "cd=18,md=0")
-                    device.sim.after(8.0, lambda: e.mqtt_inject(t, "cd=18,md=1"))
+                    chosen.clear()
+                    device.sim.after(8.0, restart)
                     device.sim.after(48.0, lambda: watch(8, again - 1))
                     return
                 e.mqtt_inject(t, "cd=1")

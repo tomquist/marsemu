@@ -58,9 +58,23 @@ def test_mqtt_flow_and_inline_publish():
     f.on_tx(b'AT+QMTPUB=0,0,0,0,"x/device/1/ctrl",%d,"' % len(payload) + payload + b'"\r\n')
     assert pubs == [("x/device/1/ctrl", payload)]
     u.rx.clear()
-    assert f.mqtt_deliver("x/App/1/ctrl", b"cd=1")
+    commands = []
+    f.on("mqtt_message", lambda t, p: commands.append((t, p)))
+    assert f.mqtt_deliver("x/App/1/ctrl", b"cd=1") and not f.mqtt_deliver("other", b"x")
     m.advance(0.1)
-    assert b'+QMTRECV: 0,0,"x/App/1/ctrl",4,"cd=1"' in u.rx
+    assert b'+QMTRECV: 0,0,"x/App/1/ctrl",4,"cd=1"' in u.rx and commands == [("x/App/1/ctrl", b"cd=1")]
+
+
+def test_output_that_a_reset_discards_holds_nothing_up():
+    m = Machine()
+    n32g45x.build(m)
+    f, u = Fc41d(m, Network(), Fc41dConfig()), FakeUart()
+    f.attach(u)
+    f.send(b"x" * 65536)
+    f.reset_state()
+    f.on_tx(b"AT\r\n")
+    m.advance(0.5)
+    assert b"OK" in u.rx and b"x" not in u.rx
 
 
 

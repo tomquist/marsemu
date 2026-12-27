@@ -167,7 +167,7 @@ class Machine:
         self._stall_sp = 0
         self._stall_resume = False
         #: until when (cycles) which offsets of the flash cannot be read (see flash_busy)
-        self._flash_until = 0
+        self._flash_until = self._held_until = 0
         self._flash_range = (0, 0)
         self._skip: Optional[tuple] = None
         self._stall_ev = None
@@ -195,9 +195,10 @@ class Machine:
         """Strict mode: the firmware did something that does not work on the chip;
         ``note``: shipped firmware does it too, with no harm."""
         v = self._violations.get((kind, key))
-        if v is not None:
+        if v is not None and (note or not v["note"]):
             v["count"] += 1
             return
+        # (a violation takes the place of a note)
         self._violations[kind, key] = {"kind": kind, "text": text, "note": note, "count": 1, "pc": self.pc,
                                        "t": round(self.clock.seconds, 6)}
         log.log(logging.INFO if note else logging.WARNING, "strict: %s (pc=0x%08x)", text, self.pc)
@@ -489,7 +490,7 @@ class Machine:
         self._sleeping = False
         self._stall_until = 0
         self._stalled = False
-        self._flash_until = 0
+        self._flash_until = self._held_until = 0
         self._skip = None                   # a wait ends here, its counter is gone
         if self._stall_ev:
             self._stall_ev.cancel()
@@ -763,14 +764,17 @@ class Machine:
 
     def flash_held(self, cycles: int) -> bool:
         """Whether a flash operation held the CPU within the last ``cycles``."""
-        return 0 < self._flash_until and self.clock.cycles - self._flash_until < cycles
+        return 0 < self._held_until and self.clock.cycles - self._held_until < cycles
 
     def _held_by_flash(self) -> bool:
         if self.clock.cycles >= self._flash_until:
             return False
         off, (lo, hi) = self.pc, self._flash_range
         off -= self.flash_base if off >= self.flash_base else 0
-        return lo <= off < hi
+        if not lo <= off < hi:
+            return False
+        self._held_until = self._flash_until
+        return True
 
     def skip_loop(self, period: int, turns: int, counter=None, words: tuple = ()) -> None:
         """The running code, at the load of a register without read side
@@ -782,7 +786,7 @@ class Machine:
         if turns > 0 and self.running and not self._early:
             self.stall(turns * period, load=True)
             regs = counter if isinstance(counter, tuple) else () if counter is None else (counter,)
-            self._skip = (self.clock.cycles, period, turns, regs, words)
+            self._skip = (self.now(), period, turns, regs, words)
 
     def _end_skip(self) -> None:
         (start, period, turns, regs, words), self._skip = self._skip, None
@@ -810,9 +814,9 @@ class Machine:
         self._early_pc = (pc, size)
         self._stall_req = True
         # interrupts run during the wait; returning to this context waits on
-        self._stall_until = 0 if load else self.clock.cycles + cycles
+        self._stall_until = 0 if load else self.now() + cycles
         self._stall_sp = self.rr(A.UC_ARM_REG_SP)
-        self._stall_ev = self.clock.after(cycles, self._stall_end, "stall")
+        self._stall_ev = self.clock.at(self.now() + cycles, self._stall_end, "stall")
         self.uc.emu_stop()
 
     def _stall_end(self) -> None:

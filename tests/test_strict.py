@@ -142,6 +142,24 @@ def test_both_ends_of_a_serial_line_need_the_same_baud_rate(line, ok):
     assert (b"".join(map(bytes, got)) == b"AT") is ok and (m.violations() == []) is ok
 
 
+def test_an_external_module_has_the_baud_rate_it_was_given(b2500_image):
+    from types import SimpleNamespace
+
+    from marsemu.emulator import Emulator
+    e = Emulator(b2500_image, profile="b2500-v3", strict=True)
+    e.external = SimpleNamespace(baud=9600, port="p", attach=lambda u: None)
+    e.bind_fc41d("USART1")
+    assert e.machine.bus.get("USART1").line_baud == 9600
+
+
+def test_a_violation_takes_the_place_of_a_note():
+    m = chip()
+    m.violation("adc", "k", "odd", note=True)
+    m.violation("adc", "k", "wrong")
+    m.violation("adc", "k", "odd", note=True)
+    assert [(v["text"], v["note"], v["count"]) for v in m.violations()] == [("wrong", False, 2)]
+
+
 def test_strict_mode_is_for_the_n32g45x():
     from marsemu.emulator import Emulator
     for profile in ("venus", "hmi"):
@@ -339,6 +357,18 @@ def test_each_part_of_the_reference_timer_counts(b2500_bench, reg, value):
     plant.tim8.regs[reg] = value
     plant._read_refs()
     assert not plant.pv[0].enabled and plant.pv[1].enabled
+
+
+@pytest.mark.parametrize("mode, ok", [(0x5050, True), (0x6060, False), (0x5060, False)])
+def test_references_forced_to_a_level_need_no_running_counter(b2500_bench, mode, ok):
+    plant = b2500_bench().plant
+    m = plant.m
+    enable(m)
+    m.bus.get("RCC").regs.update({APB2EN: 1 << 3 | 1 << 13, APB1EN: 1})
+    m.bus.get("GPIOB").regs.update({0x00: 0x11444444, 0x0C: 0xC0})
+    plant.tim8.regs.update({0x00: 0, 0x1C: mode, 0x20: 0x1100, 0x44: 0x8000})
+    plant._read_refs()
+    assert plant.pv[0].enabled is ok
 
 
 def test_the_wifi_modules_chip_shares_the_bus_code():

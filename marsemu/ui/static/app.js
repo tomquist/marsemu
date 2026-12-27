@@ -935,10 +935,10 @@ function renderB2500() {
   m[1].textContent = `PC   ${hex(SN.mcu.pc, 8)}`;
   m[2].textContent = `IRQ  ${Math.round(irq)}/s  ${(SN.mcu.hz / 1e6).toFixed(0)} MHz`;
   m[3].textContent = `TIM8_CCR3 ${r.TIM8_CCR3}  CCR4 ${r.TIM8_CCR4}`;
-  m[4].textContent = `DAC1 ${dacTxt(r.DAC_DHR12R1)}  DAC2 ${dacTxt(r.DAC_DHR12R2)}`;
+  m[4].textContent = `DAC1 ${dacTxt(r.DAC_DATO1)}  DAC2 ${dacTxt(r.DAC_DATO2)}`;
   m[5].textContent = `I2C2 ${SN.afe.reads} reads`;
   const ccr = [[r.TIM8_CCR3, r.TIM8_CCR4], [r.TIM2_CCR4, r.TIM2_CCR3]];
-  const dac = [r.DAC_DHR12R1, r.DAC_DHR12R2];
+  const dac = [r.DAC_DATO1, r.DAC_DATO2];
   for (let i = 0; i < 2; i++) {
     const s = SIL["pv" + (i + 1)], pv = SN.pv[i];
     s[1].textContent = `CCR ${ccr[i][0]} → Vref ${pv.v_ref.toFixed(2)} V`;
@@ -1148,7 +1148,7 @@ function inspector() {
     h += regs([
       ["TIM8_CCR3", r.TIM8_CCR3, `PV1 Vref ${SN.pv[0].v_ref.toFixed(2)} V`], ["TIM8_CCR4", r.TIM8_CCR4, `PV1 I limit ${SN.pv[0].i_lim.toFixed(2)} A`],
       ["TIM2_CCR4", r.TIM2_CCR4, `PV2 Vref ${SN.pv[1].v_ref.toFixed(2)} V`], ["TIM2_CCR3", r.TIM2_CCR3, `PV2 I limit ${SN.pv[1].i_lim.toFixed(2)} A`],
-      ["DAC_DHR12R1", dac(r.DAC_DHR12R1), `OUT1 ${SN.out[0].i_lim.toFixed(3)} A`], ["DAC_DHR12R2", dac(r.DAC_DHR12R2), `OUT2 ${SN.out[1].i_lim.toFixed(3)} A`],
+      ["DAC_DATO1", dac(r.DAC_DATO1), `OUT1 ${SN.out[0].i_lim.toFixed(3)} A`], ["DAC_DATO2", dac(r.DAC_DATO2), `OUT2 ${SN.out[1].i_lim.toFixed(3)} A`],
     ], "Peripheral registers", "what the firmware wrote");
     h += `<div class="formula">Vref = (4374 − CCR) · 500/31 mV · DAC = zero + (mA − 5) / 5.9</div>`;
     h += regs((SN.mcu.irqs || []).map(([n, rt]) => [n, rt.toFixed(0) + " /s", ""]), "Interrupts", "per emulated second");
@@ -1175,9 +1175,9 @@ function inspector() {
       ["Voltage reference", pv.v_ref.toFixed(2) + " V"], ["Current limit", pv.i_lim.toFixed(2) + " A"], ["Converter", pv.on ? "on" : "off"]]);
     h += regs([[i ? "TIM2_CCR4" : "TIM8_CCR3", i ? r.TIM2_CCR4 : r.TIM8_CCR3, "voltage reference"], [i ? "TIM2_CCR3" : "TIM8_CCR4", i ? r.TIM2_CCR3 : r.TIM8_CCR4, "current limit"]], "What the firmware sets", "");
   } else if (sel === "out1" || sel === "out2") {
-    const i = sel === "out1" ? 0 : 1, o = SN.out[i], dac = i ? r.DAC_DHR12R2 : r.DAC_DHR12R1;
+    const i = sel === "out1" ? 0 : 1, o = SN.out[i], dac = i ? r.DAC_DATO2 : r.DAC_DATO1;
     h += kv([["Power", Math.round(o.w) + " W"], ["Voltage · current", o.on ? `${o.v.toFixed(2)} V · ${o.a.toFixed(3)} A` : "off"], ["Current reference", o.i_lim.toFixed(3) + " A"], ["Heatsink", S.hs.toFixed(1) + " °C"]]);
-    h += regs([[`DAC_DHR12R${i + 1}`, dac == null ? "off" : hex(dac, 3), "current reference"]], "What the firmware sets", "");
+    h += regs([[`DAC_DATO${i + 1}`, dac == null ? "off" : hex(dac, 3), "current reference"]], "What the firmware sets", "");
   } else if (sel === "inv") {
     h += kv([["AC out", Math.round(S.ac) + " W"], ...SN.inv.map((x, i) => [`Input ${i + 1}`, `${Math.round(S.out[i])} W · tracker at ${x.v_set} V`])]);
   } else if (sel === "ct") {
@@ -1667,7 +1667,7 @@ const TRACE = [
   { h: "The firmware asks the meter", p: () => `The MCU sends AT+QISEND to the Wi‑Fi module, which sends a UDP poll to the meter. ${SN.ct.polls} polls so far.`, hl: ["m-mcu", "usart", "m-fc41d", "ant", "rfct", "m-ct"], sel: "fc41d", go: () => capsule("usart", 1, "QISEND") },
   { h: "The meter answers over Wi‑Fi", p: () => `The last answer said ${SN.ct.last_grid == null ? "nothing yet" : sgn(SN.ct.last_grid) + " W on phase A"}. The module hands it to the MCU on USART1.`, hl: ["m-ct", "rfct", "ant", "m-fc41d", "usart", "m-mcu"], sel: "fc41d", go: () => capsule("rfct", -1, SN.ct.last_grid == null ? "reply" : `A ${sgn(SN.ct.last_grid)} W`) },
   { h: "The firmware decides", p: () => `This is the real firmware, not a model. Its answer right now: an output reference of ${Math.round(S.target)} W, split over both outputs.`, hl: ["m-mcu"], sel: "mcu" },
-  { h: "It sets the output currents", p: () => `It writes the DAC: ${SN.mcu.regs.DAC_DHR12R1 == null ? "off" : hex(SN.mcu.regs.DAC_DHR12R1, 3)} and ${SN.mcu.regs.DAC_DHR12R2 == null ? "off" : hex(SN.mcu.regs.DAC_DHR12R2, 3)}, the current references of the two output stages. The ADC reads back voltage and current.`, hl: ["m-mcu", "dac1", "dac2", "m-out1", "m-out2"], sel: "out1" },
+  { h: "It sets the output currents", p: () => `It writes the DAC: ${SN.mcu.regs.DAC_DATO1 == null ? "off" : hex(SN.mcu.regs.DAC_DATO1, 3)} and ${SN.mcu.regs.DAC_DATO2 == null ? "off" : hex(SN.mcu.regs.DAC_DATO2, 3)}, the current references of the two output stages. The ADC reads back voltage and current.`, hl: ["m-mcu", "dac1", "dac2", "m-out1", "m-out2"], sel: "out1" },
   { h: "The microinverter follows", p: () => "Each output looks like a PV panel to the microinverter, whose own MPP tracker settles where the firmware wants it.", hl: ["m-out1", "m-out2", "o1inv", "o2inv", "m-inv"], sel: "inv" },
   { h: "AC reaches the house", p: () => `${Math.round(S.ac)} W AC flows to the house, and the grid at the meter moves toward 0 W (now ${sgn(S.grid)} W).`, hl: ["m-inv", "acl", "m-house", "gridl", "m-ct"], sel: "house" },
   { h: "The battery makes up the difference", p: () => `PV gives ${Math.round(sum(S.pv))} W and the outputs take ${Math.round(sum(S.out))} W, so the pack ${S.pbat >= 0 ? "charges with" : "gives"} ${Math.abs(Math.round(S.pbat))} W through the FETs. The front end measures every cell on I2C2.`, hl: ["m-pv1", "m-pv2", "pv1bus", "pv2bus", "busL", "busR", "bat", "m-fets", "m-afe", "i2c", "sense", "cells"], sel: "pack" },

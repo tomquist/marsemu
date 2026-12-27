@@ -184,7 +184,6 @@ class Fc41d(UartDevice):
         self.m = machine
         self.cfg = config or Fc41dConfig()
         self._extra_ms = 0.0
-        self._out_end_ms = 0.0
         self._latency = random.Random(self.cfg.latency_seed)
         self.net = network or Network()
         self.net.attach(self)
@@ -215,6 +214,7 @@ class Fc41d(UartDevice):
 
     def reset_state(self) -> None:
         self.epoch = getattr(self, "epoch", 0) + 1
+        self._out_end_ms = 0.0      # when the output so far has left; what was queued is discarded
         self.wifi_up = False
         self.got_ip = False
         self.ble_init = 0
@@ -247,7 +247,8 @@ class Fc41d(UartDevice):
         """Subscribe to module events.
 
         Events: ``at`` (line), ``mqtt_publish`` (topic, payload), ``mqtt_subscribe``
-        (topic), ``mqtt_connect`` (session), ``ble_notify`` (uuid, data),
+        (topic), ``mqtt_message`` (topic, payload; one for the MCU),
+        ``mqtt_connect`` (session), ``ble_notify`` (uuid, data),
         ``ble_name`` (name), ``http`` (method, url, body), ``tcp_send`` (sid, data),
         ``ota`` (url), ``wifi_config`` (args)."""
         self.listeners.setdefault(event, []).append(fn)
@@ -1131,7 +1132,8 @@ class Fc41d(UartDevice):
                 delivered = True
         if delivered:
             self._mqtt_recv_next_ms = at_ms
-        if not delivered:
+            self.emit("mqtt_message", topic, payload)
+        else:
             log.info("MQTT message for %s dropped (not subscribed/connected)", topic)
         return delivered
 

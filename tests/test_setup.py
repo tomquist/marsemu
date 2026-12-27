@@ -34,14 +34,18 @@ def test_mode_is_sent_again_until_the_device_answers():
     assert _device(1e9) == ["cd=2,md=0"] * 4
 
 
-def _b2500(answer):
-    """Set up a stand-in B2500 whose status is ``answer(commands so far)``; the commands and messages."""
+def _b2500(answer, user=None):
+    """Set up a stand-in B2500 whose status is ``answer(commands so far)``; the commands and messages.
+    ``user(command, send)`` sees every command of the setup and may send its own."""
     from marsemu.plant.b2500 import B2500
     from marsemu.plant.cosim import CoSim
     sim, handlers, sent, said = CoSim(), {}, [], []
 
     def inject(topic, cmd):
         sent.append(cmd)
+        handlers["mqtt_message"](topic, cmd.encode())
+        if user and not topic == "user":
+            user(cmd, lambda c, dt: sim.after(dt, lambda: inject("user", c)))
         if cmd == "cd=1":
             handlers["mqtt_publish"]("dev", answer(sent).encode())
     dev = B2500.__new__(B2500)
@@ -65,6 +69,16 @@ def test_a_failed_b2500_phase_detection_is_reported_and_started_again():
     assert sent.count("cd=18,md=0") == 1 and any("phase detection failed" in x for x in said)
     sent, said = _b2500(lambda s: "cs=0,md=1,c1=11")
     assert sent.count("cd=18,md=0") == 2 and "again: the outputs stay off" in said[-1]
+
+
+def test_a_mode_chosen_during_the_restart_of_the_detection_counts():
+    def user(cmd, send):
+        if cmd == "cd=18,md=0":
+            send(chosen, 3.0)
+    for chosen, starts in (("cd=18,md=0,x=1", 1), ("cd=1", 2)):         # a mode; a mere status request
+        sent, _ = _b2500(lambda s: f"cs=0,md={0 if chosen in s and starts == 1 else 1},c1="
+                                   f"{4 if 'cd=18,md=0' in s else 11}", user)
+        assert sent.count("cd=18,md=1") == starts and sent.count("cd=18,md=0") == 1
 
 
 def test_a_b2500_without_a_detection_state_is_left_alone():

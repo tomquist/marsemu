@@ -55,8 +55,7 @@ class Nvic(Peripheral):
             self.st_event.cancel()  # else the old tick chain runs on after a reset
         self.st_ctrl = 0
         self.st_load = 0
-        self.st_val_base = 0      # cycle at which counter was (re)loaded
-        self.st_top = 0           # with this value, LOAD at that time
+        self.st_top = 0           # what it last started from
         self.st_held = 0          # the count while it is off
         self.st_event = None
         self.st_countflag = False
@@ -121,23 +120,20 @@ class Nvic(Peripheral):
         return bool(self.pend_set)
 
     # --------------------------------------------------------------- SysTick
-    def _st_period(self) -> int:
-        return (self.st_top + 1) * self._st_div()
-
     def _st_div(self) -> int:
         return 1 if self.st_ctrl & 4 else 8     # external reference clock = HCLK/8
 
     def _st_restart(self, count: int = 0) -> None:
-        """Go on from ``count`` (0: from LOAD), or hold it if the counter is off.  From
-        memory (ARMv7-M): LOAD is taken over at 0 and by a write to VAL only."""
+        """Go on from ``count`` (0: from LOAD, at the next tick), or hold it if the counter is
+        off.  LOAD is taken over at the tick after 0 only, and reaching 0 raises the
+        interrupt (ARMv7-M manual, SysTick operation; from memory)."""
         if self.st_event:
             self.st_event.cancel()
             self.st_event = None
         self.st_held = count
         if self.st_ctrl & 1 and (self.st_load or count):
-            self.st_top = self.st_load
-            self.st_val_base = self.m.clock.cycles + ((count - self.st_top) * self._st_div() if count else 0)
-            self.st_event = self.m.clock.at(self.st_val_base + self._st_period(), self._st_fire, "systick")
+            self.st_top = count or self.st_load
+            self.st_event = self.m.clock.after((count or self.st_load + 1) * self._st_div(), self._st_fire, "systick")
 
     def _st_fire(self) -> None:
         ev = self.st_event
@@ -146,14 +142,15 @@ class Nvic(Peripheral):
         self.st_countflag = True
         if self.st_ctrl & 2:
             self.set_pending(SYSTICK)
-        self.st_val_base, self.st_top = self.m.clock.cycles, self.st_load
-        self.st_event = self.m.clock.after(self._st_period(), self._st_fire, "systick") if self.st_load else None
+        self.st_top = self.st_load
+        self.st_event = self.m.clock.after((self.st_load + 1) * self._st_div(), self._st_fire,
+                                           "systick") if self.st_load else None
 
     def _st_val(self) -> int:
         if self.st_event is None:
             return self.st_held if not self.st_ctrl & 1 else 0
-        elapsed = (self.m.clock.cycles - self.st_val_base) // self._st_div()
-        return self.st_top - (elapsed % (self.st_top + 1) if elapsed > 0 else elapsed)
+        left = -((self.m.clock.cycles - self.st_event.when) // self._st_div())      # ticks until 0
+        return left if 0 < left <= self.st_top else 0       # one more: at 0, before the reload
 
     # -------------------------------------------------------------- registers
     def read32(self, off: int) -> int:
@@ -293,6 +290,8 @@ class Nvic(Peripheral):
             self.cfsr &= ~v
         elif a == 0xE000ED2C:
             self.hfsr &= ~v
+        elif a == 0xE000ED38:
+            self.bfar = v
         elif a == 0xE000ED88:
             self.cpacr = v
         elif a == 0xE000EDFC:
