@@ -1183,12 +1183,12 @@ class Usart(Base):
             block = self._garble_last(rec[2])
             if self._tx_dma is not rec:             # another block follows without a gap
                 self._tx_prev.remove(rec)
-                self._tx(block)
                 if rec[4]:                          # but these bytes go before it
                     self._tx_first = rec[4] - 1
                     self._tx_frame(self._tx_hold.popleft(), clock.cycles)
                     self._set(self.TXE)
                     self.update_irq()
+                self._tx(block)                     # last: who gets it may reset the USART
                 return
             self._tx_dma = None
             # a circular channel goes on without a gap: no TC between its passes

@@ -291,7 +291,8 @@ class Fc41d(UartDevice):
             d = self.cfg.reply_ms + self._extra_ms
             if self.cfg.reply_ms:                   # commands are answered one after the other
                 d = max(d, self._out_end_ms - now_ms)
-            self._out_end_ms = now_ms + d + length  # an unsolicited result waits for it (send_after_reply)
+            # an unsolicited result waits for it (send_after_reply)
+            self._out_end_ms = max(self._out_end_ms, now_ms + d) + length
         if self.keep_transcript:
             self.transcript.append((self.m.clock.seconds, "<", bytes(data)))
 
@@ -300,7 +301,7 @@ class Fc41d(UartDevice):
         def go():
             if epoch == self.epoch:  # a module reset discards queued output
                 self._sent_end_ms = max(self._sent_end_ms, self.m.clock.seconds * 1000.0) + length
-                self._out_end_ms = max(self._out_end_ms, self.m.clock.seconds * 1000.0 + length)
+                self._out_end_ms = max(self._out_end_ms, self._sent_end_ms)
                 self.uart.inject(data)
         if d <= 0:
             go()

@@ -93,6 +93,16 @@ def test_a_mode_chosen_before_the_failure_is_noticed_counts():
     assert "cd=18,md=0,x=1" in sent and "cd=18,md=0" not in sent and sent.count("cd=18,md=1") == 1
 
 
+def test_a_mode_chosen_while_the_setup_repeats_its_commands_counts():
+    def user(cmd, send):
+        if cmd == "cd=18,md=1" and not user.done:
+            user.done = True
+            send("cd=18,md=0", 1.0)
+    user.done = False
+    sent, said = _b2500(lambda s: "cs=1,md=0", user)
+    assert sent.count("cd=18,md=1") == sent.count("cd=3,md=0") == 1 and "someone else" in said[-1]
+
+
 def test_a_b2500_without_a_detection_state_is_left_alone():
     sent, _ = _b2500(lambda s: "cs=0,md=1")
     assert "cd=18,md=0" not in sent and sent.count("cd=1") <= 16

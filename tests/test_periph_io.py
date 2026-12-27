@@ -613,6 +613,20 @@ def test_bytes_written_before_a_dma_block_go_first():
     assert b"".join(x for _, x in out) == b"ABcd"
 
 
+def test_a_receiver_may_reset_the_usart():
+    m = n32()
+    u, out = _sent(m)
+    u.tx_listeners.append(lambda d: d == b"ab" and u.reset())
+    bc = u.byte_cycles()
+    m.write(RAM, b"abcdef")
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, bc + 2)
+    u.write32(u.O_TDR, 0x58)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 4, u.addr_dat, RAM + 2)
+    pass_time(m, 10 * bc)
+    assert [x for _, x in out] == [b"ab"] and not u._tx_hold and u._tx_ev is None
+
+
 @pytest.mark.parametrize("chip, fifo", [(n32, False), (g4, True)])
 def test_a_byte_written_between_two_dma_blocks_goes_between_them(chip, fifo):
     m = chip()

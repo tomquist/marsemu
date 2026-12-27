@@ -286,6 +286,22 @@ def test_mqtt_message_waits_for_a_command_reply_to_leave_the_uart():
     assert t_recv >= reply_end + f.cfg.urc_gap_ms - 0.01
 
 
+def test_a_message_waits_for_a_long_answer_without_a_reply_delay_too():
+    m = Machine()
+    n32g45x.build(m)
+    f, u = Fc41d(m, Network(), Fc41dConfig(reply_ms=0)), FakeUart()
+    f.attach(u)
+    f.send(b"x" * 2000)
+    f.send(b"OK")
+    assert len(u.rx) == 2002
+    f.send_after_reply(b"message", 0)
+    line = 2002 * 10_000 / 115200
+    m.advance((line + f.cfg.urc_gap_ms - 1) / 1000)
+    assert len(u.rx) == 2002
+    m.advance(0.002)
+    assert u.rx.endswith(b"message")
+
+
 class _Broker:
     """A minimal MQTT 3.1.1 broker on localhost: CONNACKs every CONNECT and,
     like mosquitto, closes an older connection that has the same client ID."""

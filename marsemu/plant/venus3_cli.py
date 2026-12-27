@@ -386,19 +386,28 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     status.clear()
                     status.update(f)
             e.on("mqtt_publish", published)
-            chosen: List[bytes] = []                        # mode commands of others, once the setup is through
-            e.on("mqtt_message", lambda _t, p: bytes(p).startswith(b"cd=18,") and chosen.append(bytes(p)))
+            chosen: List[bytes] = []                        # mode commands of others: a later choice counts
+            own: List[bytes] = []
 
-            def restart() -> None:
-                if not chosen:                              # else a later choice counts
-                    e.mqtt_inject(t, "cd=18,md=1")
-                    chosen.clear()
+            def message(_t, p) -> None:
+                if bytes(p) in own:
+                    own.remove(bytes(p))
+                elif bytes(p).startswith(b"cd=18,"):
+                    chosen.append(bytes(p))
+            e.on("mqtt_message", message)
+
+            def mode(md: int) -> None:
+                if not chosen:
+                    own[:] = [b"cd=18,md=%d" % md]
+                    e.mqtt_inject(t, f"cd=18,md={md}")
 
             def send(left: int) -> None:
+                if chosen:
+                    say("someone else chose a mode: the setup leaves the B2500 alone")
+                    return
                 if status and all(status.get(k, v) == v for k, v in (("md", "1"), ("cs", "0"), ("ct_t", "3"))):
                     # leave it alone meanwhile: after a status it polls the meter late
                     status.clear()
-                    chosen.clear()
                     device.sim.after(40.0, lambda: watch(8, 2))
                     return
                 if not left:
@@ -406,7 +415,7 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     return
                 e.mqtt_inject(t, "cd=3,md=0")
                 device.sim.after(2.0, lambda: e.mqtt_inject(t, f"cd=27,meter=3,mac={ct_mac}"))
-                device.sim.after(4.0, lambda: e.mqtt_inject(t, "cd=18,md=1"))
+                device.sim.after(4.0, lambda: mode(1))
                 device.sim.after(6.0, lambda: e.mqtt_inject(t, "cd=1"))
                 device.sim.after(8.0, lambda: send(left - 1))
 
@@ -423,9 +432,8 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     say("the phase detection failed and the outputs stay off; selecting the mode again "
                         "(cd=18,md=0, then cd=18,md=1), as a user would have to")
                     status.clear()
-                    e.mqtt_inject(t, "cd=18,md=0")
-                    chosen.clear()
-                    device.sim.after(8.0, restart)
+                    mode(0)
+                    device.sim.after(8.0, lambda: mode(1))
                     device.sim.after(48.0, lambda: watch(8, again - 1))
                     return
                 e.mqtt_inject(t, "cd=1")

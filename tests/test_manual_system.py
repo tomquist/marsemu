@@ -593,6 +593,40 @@ def test_systick_keeps_its_count():
     assert m.nvic.pending[15]                               # the period is LOAD + 1
 
 
+def test_systick_takes_the_load_value_of_the_reload():
+    m = chip(False)
+    w, r = m.bus.write, m.bus.read
+    w(0xE000E014, 4)
+    w(0xE000E010, 3)                                        # HCLK / 8
+    m.clock.advance(3)
+    w(0xE000E014, 9)                                        # before its first tick
+    assert r(0xE000E018) == 0
+    m.advance(5 / m.clock.hz + 1e-12)
+    assert r(0xE000E018) == 9
+    m.advance(71 / m.clock.hz + 1e-12)
+    assert r(0xE000E018) == 1 and not m.nvic.pending[15]
+    m.advance(1 / m.clock.hz + 1e-12)
+    assert r(0xE000E018) == 0 and m.nvic.pending[15]
+    m.nvic.pending[15] = False
+    w(0xE000E014, 5)                                        # between 0 and the reload
+    m.advance(8 / m.clock.hz + 1e-12)
+    assert r(0xE000E018) == 5
+    m.advance(40 / m.clock.hz + 1e-12)
+    assert r(0xE000E018) == 0 and m.nvic.pending[15]
+    m.nvic.pending[15] = False
+    m.clock.advance(48)                                     # at 0 again, but the event has not run yet
+    w(0xE000E014, 3)
+    m.clock.run_due()
+    assert m.nvic.pending[15]
+    w(0xE000E014, 0)                                        # stops there
+    m.nvic.pending[15] = False
+    m.advance(0.001)
+    assert r(0xE000E018) == 0 and not m.nvic.pending[15]
+    w(0xE000E014, 7)
+    m.advance(8 / m.clock.hz + 1e-12)
+    assert r(0xE000E018) == 7
+
+
 def test_a_delay_that_reads_systick_right_after_its_start():
     # r0 = 0xE000E010 ; r1 = 0xFFFFFF ; LOAD = r1 ; VAL = 0 ; CTRL = 5 ; r3 = 100000 ; r5 = VAL ;
     # loop: r6 = VAL ; r7 = r5 - r6 ; cmp r7, r3 ; bcc loop ; r4 = 1 ; b .
@@ -609,6 +643,9 @@ def test_the_bus_fault_address_can_be_written():
     m = chip(False)
     m.bus.write(0xE000ED38, 0x20000100)
     assert m.bus.read(0xE000ED38) == 0x20000100
+    m.bus.write(0xE000ED38, 0x42, 1)
+    m.bus.write(0xE000ED3A, 0x2001, 2)
+    assert m.bus.read(0xE000ED38) == 0x20010142
 
 
 def test_deep_sleep_is_listed():

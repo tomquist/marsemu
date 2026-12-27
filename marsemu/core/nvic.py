@@ -147,10 +147,14 @@ class Nvic(Peripheral):
         self.st_event = self.m.clock.after((self.st_load + 1) * self._st_div(), self._st_fire,
                                            "systick") if self.st_load else None
 
+    def _st_left(self) -> int:
+        """Ticks until the running counter reaches 0; more than ``st_top`` while it is at 0, before the reload."""
+        return -((self.m.now() - self.st_event.when) // self._st_div())
+
     def _st_val(self) -> int:
         if self.st_event is None:
             return self.st_held if not self.st_ctrl & 1 else 0
-        left = -((self.m.now() - self.st_event.when) // self._st_div())      # ticks until 0
+        left = self._st_left()
         return left if 0 < left <= self.st_top else 0       # one more: at 0, before the reload
 
     # -------------------------------------------------------------- registers
@@ -230,8 +234,15 @@ class Nvic(Peripheral):
                 self._st_restart(count)
             self.st_ctrl = v & 7
         elif a == 0xE000E014:
+            at_0 = self.st_event is not None and self._st_left() > self.st_top
             self.st_load = v & 0xFFFFFF
-            if self.st_ctrl & 1 and self.st_event is None:
+            if at_0:                                # the coming tick takes the new value
+                reload = self.st_event.when - self.st_top * self._st_div()
+                self.st_event.cancel()
+                self.st_top = self.st_load
+                self.st_event = self.m.clock.at(reload + self.st_top * self._st_div(), self._st_fire,
+                                                "systick") if self.st_load else None
+            elif self.st_ctrl & 1 and self.st_event is None:
                 self._st_restart()
         elif a == 0xE000E018:
             self.st_countflag = False
@@ -318,6 +329,10 @@ class Nvic(Peripheral):
             return
         if 0xE0000000 <= a < 0xE0000080:
             self._itm(value & 0xFF)
+            return
+        if size < 4 and a & ~3 == 0xE000ED38:       # BFAR: the rest of the word stays
+            shift, mask = (off & 3) * 8, (1 << size * 8) - 1
+            self.bfar = self.bfar & ~(mask << shift) | (value & mask) << shift
             return
         super().write(off, size, value)
 
