@@ -562,6 +562,7 @@ class Usart(Base):
         self.rx_event = self.idle_event = None
         self._tx_ev = self._tx_dma = None
         self._tx_hold.clear()
+        self._polled = (0, None, 0, None, 0)
         self.rx.clear()
         self.dma_rx = None
 

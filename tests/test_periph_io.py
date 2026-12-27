@@ -534,6 +534,24 @@ def test_a_wait_times_out_after_as_many_turns_as_on_the_chip():
     assert m.reg("r5") == 0 and m.reg("r6") == 1
 
 
+def test_a_reset_during_a_skipped_wait_leaves_nothing_of_it():
+    def wait(m):
+        while not m._skip:
+            m.run(cycles=100)
+
+    def machine():
+        return n32({}, {0x400: _sender(0x3D01)})
+    m, new = machine(), machine()
+    wait(m)
+    m.request_reset("SYSRESETREQ")
+    r5 = {m: [], new: []}
+    for x in r5:
+        for _ in range(300):
+            x.run(cycles=100)
+            r5[x].append(x.reg("r5"))
+    assert r5[m] == r5[new]
+
+
 def test_a_masked_interrupt_does_not_stop_a_loop_that_polls_the_uart():
     # cpsid i, nop, then the sender
     m = n32({}, {0x400: struct.pack("<2H", 0xB672, 0xBF00) + _sender()})

@@ -117,8 +117,8 @@ def test_a_whole_b2500_passes_strict_mode(version):
         b.run(20)
         for _ in range(2):
             n = len(sent)
-            while len(sent) == n:
-                b.run(0.02)
+            b.run(5, until=lambda: len(sent) > n)
+            assert len(sent) > n, "the control does not talk to its pack"
             m.request_reset("SYSRESETREQ")          # the pack answers 20 ms after a request
             b.run(8)
         assert m.reset_count == 3 and sent
@@ -270,8 +270,14 @@ def test_venus_mini_with_its_inverter_and_dcdc_firmware():
         v.run(35, until=lambda: all(st()["relays"]))
         assert st()["relays"] == [1, 1, 1], "should connect after its relay test"
         assert v.dcdc.version == 269 and v.inverter.version == 276
-        v.run(15, until=lambda: v.ac_power > 750)
-        assert 750 < v.ac_power < 900, "the phase detection's 800 W"
+        # the 800 W come up over 3 s; the control takes the first meter reading that
+        # shows them, on the way up or at the top, depending on when it polls
+        probe = []
+        v.inverter.on_reference.append(lambda want, ref: v.inverter.mode == 2 and probe.append(ref))
+        v.run(15, until=lambda: v.inverter.mode == 2)
+        assert (v.inverter.mode, v.inverter.mode_power) == (2, 800), "the phase detection's 800 W"
+        v.run(15, until=lambda: v.inverter.mode == 0)
+        assert v.inverter.mode == 0 and 500 < max(probe) < 900, "should see its power on the meter and end the probe"
         v.run(40, until=lambda: v.inverter.mode == 0 and abs(house.grid()["A"]) < 100)
         assert v.inverter.mode == 0 and abs(house.grid()["A"]) < 100, f"grid {house.grid()}"
         assert v.power.inverter.dc_power < -1.03 * v.ac_power, "the battery also covers the losses"
