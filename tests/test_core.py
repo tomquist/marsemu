@@ -126,6 +126,8 @@ def test_dma_push_many_matches_single_pushes():
     from marsemu.periph.n32g45x import DmaChannel
 
     class Mem:
+        strict = False
+
         def __init__(self):
             self.bytes = {}
 

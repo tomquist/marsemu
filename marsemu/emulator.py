@@ -96,11 +96,12 @@ class Emulator:
         p = self.profile
         #: device type the board is "factory programmed" as (e.g. HMA-1)
         self.device_type = device_type
+        if strict and p.soc != "n32g45x":
+            from .core.strict import NotSupported
+            raise NotSupported(f"strict mode is for the N32G45x boards, not {p.name} ({p.soc})")
         if p.soc == "f2803x":
             self._init_c28x(network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip)
             return
-        if strict and p.soc != "n32g45x":
-            raise ValueError(f"strict mode is for the N32G45x boards, not {p.name} ({p.soc})")
         self.machine = m = Machine(hz=p.hz, flash_size=p.flash_kb * 1024,
                                    sram_size=(p.sram_kb if strict else max(p.sram_kb, 256)) * 1024,
                                    cpi=cpi or p.cpi)
@@ -117,6 +118,7 @@ class Emulator:
             from .core.strict import enable
             if not p.name.startswith("venus3"):         # the only boards with external RAM
                 m.uc.mem_unmap(n32g45x.EXT_RAM_BASE, n32g45x.EXT_RAM_SIZE)
+                m.ext_ram = None
             enable(m, strict_seed)
         self.state_dir = state_dir
         #: devices with a save() method that keep state across runs (EEPROMs, ...)

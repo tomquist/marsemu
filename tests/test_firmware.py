@@ -75,6 +75,32 @@ def test_shipped_firmware_passes_strict_mode(name, pattern, seed):
 
 
 @pytest.mark.firmware
+@pytest.mark.parametrize("version", ["V110", "V116"])
+def test_a_whole_b2500_passes_strict_mode(version):
+    """With sun, an extension pack, and resets while it answers."""
+    from marsemu import B2500
+    files = sorted(glob.glob(f"{FW}/HMJ-2/{version}/*.bin"))
+    if not files:
+        pytest.skip(f"B2500 HMJ-2 {version} not available")
+    b = B2500(files[0], pv=(300, 300), extension_packs=1, control_kwargs=dict(strict=True))
+    m = b.control.machine
+    sent = []
+    m.bus.get("UART5").tx_listeners.append(lambda d: sent.append(d))
+    try:
+        b.run(20)
+        for _ in range(2):
+            n = len(sent)
+            while len(sent) == n:
+                b.run(0.02)
+            m.request_reset("SYSRESETREQ")          # the pack answers 20 ms after a request
+            b.run(8)
+        assert m.reset_count == 3 and sent
+        assert [v for v in m.violations() if not v["note"]] == []
+    finally:
+        b.close()
+
+
+@pytest.mark.firmware
 def test_venus_mini_answers_a_two_digit_command():
     """The Venus E Mini control (an OTA image with a header, uC/OS-III) reports
     its state on ``cd=01``; it ignores ``cd=1``, which the other devices take."""

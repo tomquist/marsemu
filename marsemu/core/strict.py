@@ -26,11 +26,15 @@ from unicorn import UC_PROT_EXEC, UC_PROT_READ
 
 from .bus import Peripheral
 
+class NotSupported(ValueError):
+    """Strict mode was asked for on a chip it does not know."""
+
+
 AHBEN, APB2EN, APB1EN = 0x14, 0x18, 0x1C
 #: enable register -> its reset register (AHB: only some blocks have a bit there)
 RESET_OF = {AHBEN: 0x28, APB2EN: 0x0C, APB1EN: 0x10}
 
-#: peripheral -> (enable register, bit): from memory of the vendor's n32g45x_rcc.h
+#: peripheral -> (enable register, bit): bits as in the vendor's n32g45x.h
 CLOCKS: Dict[str, Tuple[int, int]] = {
     **{n: (AHBEN, b) for n, b in dict(DMA1=0, DMA2=1, CRC=6, SDIO=10, ADC1=12, ADC2=13, ADC3=14, ADC4=15,
                                       ETH=16, QSPI=17).items()},
@@ -42,6 +46,10 @@ CLOCKS: Dict[str, Tuple[int, int]] = {
                                        I2C2=22, USB=23, CAN1=25, CAN2=26, BKP=27, PWR=28, DAC=29,
                                        OPAMP=31).items()},
 }
+
+
+#: blocks for which the vendor's header defines no reset bit
+NO_RESET = {"DMA1", "DMA2", "CRC", "SDIO", "COMP", "OPAMP"}
 
 
 class _ClockOff(Peripheral):
@@ -99,7 +107,8 @@ class ClockGate:
             if off == rst:
                 for name, (reg, bit) in CLOCKS.items():
                     # the reset bits sit where the enable bits do
-                    if reg == en and new & ~old & 1 << bit and name in self.m.bus.peripherals:
+                    if reg == en and new & ~old & 1 << bit and name in self.m.bus.peripherals \
+                            and name not in NO_RESET:
                         self.m.bus.get(name).reset()
 
 
@@ -110,6 +119,10 @@ def enable(machine, seed: int = 0) -> None:
     m.write(m.sram_base, random.Random(seed).randbytes(m.sram_size))
     m.uc.mem_protect(0x1FFF0000, 0x10000, UC_PROT_READ | UC_PROT_EXEC)
     m.bus.gate = ClockGate(m)
+    flash = m.bus.get("FLASH")
+    # option bytes (0x1FFFF800), with OPTPG and OPTWRE set (vendor's n32g45x.h)
+    m.option_store = lambda addr: (0x1FFFF800 <= addr < 0x1FFFF820 and
+                                   flash.regs.get(0x10, 0) & 0x210 == 0x210)
     m.bus.forget_routes()
     for p in m.bus.peripherals.values():
         if hasattr(p, "strict_rx"):

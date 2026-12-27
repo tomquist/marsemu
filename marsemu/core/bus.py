@@ -169,11 +169,17 @@ class UnknownPeripheral(Peripheral):
         super().__init__(machine, name, base)
         self.poll = PollResolver()
 
+    def _hole(self, off: int) -> None:
+        if self.m.strict and self.m.running:
+            self.m.violation("unmodelled", self.name, f"{self.name} used: marsemu knows no peripheral there", note=True)
+
     def read32(self, off):
+        self._hole(off)
         self.m.bus.note(self, off, "read", self.regs.get(off, 0))
         return self.poll.read(self, off, self.regs.get(off, 0))
 
     def write32(self, off, value):
+        self._hole(off)
         self.m.bus.note(self, off, "write", value)
         self.poll.note_write()
         self.regs[off] = value

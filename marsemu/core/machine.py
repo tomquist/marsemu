@@ -29,6 +29,8 @@ FRAME_REGS = (A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3
 FP_REGS = tuple(getattr(A, f"UC_ARM_REG_S{i}") for i in range(16))
 FP_FRAME_REGS = FP_REGS + (A.UC_ARM_REG_FPSCR,)
 ENTRY_REGS = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_CONTROL, A.UC_ARM_REG_SP) + FRAME_REGS + (A.UC_ARM_REG_XPSR,)
+#: ICI/IT in the xPSR
+IT_BITS = 0x0600FC00
 IPSR_LR = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_LR)
 MASK_REGS = (A.UC_ARM_REG_PRIMASK, A.UC_ARM_REG_BASEPRI, A.UC_ARM_REG_FAULTMASK)
 
@@ -132,6 +134,11 @@ class Machine:
         self.strict = False
         self._violations: Dict[tuple, dict] = {}
         self._bus_error: Optional[int] = None       # address of an access that found nothing
+        self._fetch_error: Optional[int] = None     # and of an instruction fetch
+        #: RAM besides the SRAM: (base, size), or None
+        self.ext_ram: Optional[tuple] = None
+        #: strict mode: called with the address of a store to system memory; True lets it through
+        self.option_store: Callable[[int], bool] = lambda addr: False
         #: resets, faults, lock-ups, halts and first accesses to unmapped memory,
         #: oldest first: dicts with t, kind, reason, pc, lr, sp and, for a fault, cfsr and regs
         self.events: deque = deque(maxlen=200)
@@ -182,6 +189,11 @@ class Machine:
         self._violations[kind, key] = {"kind": kind, "text": text, "note": note, "count": 1, "pc": self.pc,
                                        "t": round(self.clock.seconds, 6)}
         log.log(logging.INFO if note else logging.WARNING, "strict: %s (pc=0x%08x)", text, self.pc)
+
+    def is_ram(self, addr: int, size: int) -> bool:
+        """Whether ``size`` bytes from ``addr`` are RAM that the board has."""
+        return any(b <= addr and addr + size <= b + n
+                   for b, n in ((self.sram_base, self.sram_size), self.ext_ram or (0, 0)))
 
     def violations(self) -> List[dict]:
         """What strict mode found (see :mod:`marsemu.core.strict`), oldest first: dicts with
@@ -309,6 +321,9 @@ class Machine:
         def store(uc, _access, addr, size, value, _ud):
             off = addr - self.flash_base if addr >= self.flash_base else addr
             if off >= self.flash_size:
+                if self.option_store(addr):
+                    self.write(addr, (value & ((1 << 8 * size) - 1)).to_bytes(size, "little"))
+                    return True
                 self.violation("memory", f"rom {addr:x}", f"write to read-only memory at 0x{addr:08x}")
                 return True
             value &= (1 << 8 * size) - 1
@@ -486,12 +501,19 @@ class Machine:
         if fpca:
             fp = self.rr_many(FP_FRAME_REGS) + [0]
             data += struct.pack("<18I", *fp)
+        if self.strict and not self.is_ram(sp, len(data)):
+            self.violation("memory", "stack", f"the stack pointer 0x{sp:08x} is outside the RAM while entering "
+                           f"{nv.name_of(exc)}")
+            self._lockup(f"stack fault: no RAM at sp=0x{sp:08x} while entering {nv.name_of(exc)}")
+            return
         try:
             uc.mem_write(sp, data)
         except UcError:
             self._lockup(f"stack fault: no memory at sp=0x{sp:08x} while entering {nv.name_of(exc)}")
             return
         self.rw(A.UC_ARM_REG_SP, sp)
+        if r[9] & IT_BITS:                  # the handler does not start inside the IT block it interrupted
+            self.rw(A.UC_ARM_REG_XPSR, r[9] & ~IT_BITS | 1 << 24)
         # handler mode always uses MSP; clear FPCA/SPSEL like the hardware does
         if control & 6:
             self.rw(A.UC_ARM_REG_CONTROL, control & ~6)
@@ -587,15 +609,21 @@ class Machine:
         pc = self.pc
         msg = f"{kind} at pc=0x{pc:08x} lr=0x{self.reg('LR'):08x} sp=0x{self.reg('SP'):08x}"
         self.fault = msg
+        if self.strict and exc != BUSFAULT:         # bus errors are listed where they happen
+            self.violation("fault", f"{kind} {pc:x}", f"{kind} at 0x{pc:08x}")
         self.nvic.cfsr |= cfsr
         self._event("fault", msg, cfsr=self.nvic.cfsr, regs={
             n: self.reg(n) for n in ("r0", "r1", "r2", "r3", "r12", "xpsr")})
         if self.fault_policy == "stop" or HARDFAULT in self.nvic.active or NMI in self.nvic.active:
             self._lockup("fault: " + msg)
             return
-        exc = exc if self.nvic.enabled[exc] else HARDFAULT
-        log.warning("fault: %s -> %s", msg, self.nvic.name_of(exc))
-        self.nvic.hfsr |= hfsr
+        nv = self.nvic
+        if exc != HARDFAULT and nv.enabled[exc] and nv.group_prio(nv.prio[exc]) < self._exec_priority():
+            hfsr = 0
+        else:                               # not enabled, or cannot preempt what runs: escalates
+            exc = HARDFAULT
+        log.warning("fault: %s -> %s", msg, nv.name_of(exc))
+        nv.hfsr |= hfsr
         self._take(exc, pc)
 
     def _on_intr(self, uc, intno, _ud):
@@ -651,8 +679,11 @@ class Machine:
             # bx lr with EXC_RETURN while unicorn did not see handler mode
             self._exception_return(addr | 1)
             return True
-        self._fault(f"instruction fetch from unmapped 0x{addr:08x}")
-        return True
+        if self.strict:
+            self.violation("memory", f"fetch {addr:x}", f"instruction fetch from 0x{addr:08x}, where there is no "
+                           f"memory (lr=0x{self.reg('LR'):08x})")
+        self._fetch_error = addr
+        return False
 
     # -------------------------------------------------------------- run loop
     def preempt_check(self, exc: Optional[int]) -> None:
@@ -994,6 +1025,9 @@ class Machine:
                         break
                     if e.errno == UC_ERR_INSN_INVALID:
                         self._fault("undefined instruction", USAGEFAULT, 1 << 16)
+                    elif self._fetch_error is not None:
+                        addr, self._fetch_error = self._fetch_error, None
+                        self._fault(f"instruction fetch from unmapped 0x{addr:08x}", BUSFAULT, 1 << 8)   # IBUSERR
                     elif self._bus_error is not None:
                         # CFSR (from memory, ARMv7-M): BFARVALID and PRECISERR; stores that go through
                         # the write buffer are reported late on the chip, without an address

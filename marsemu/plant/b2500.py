@@ -722,12 +722,15 @@ class B2500Plant:
                 c.enabled = False
         pins = [(6, "PV converter 1"), (7, "PV converter 2"), (14, "output"), (15, "output")]
         for pin, what in pins + ([(12, "pass-through")] if self.v1 else []):
-            if gb.pin_out(pin) and not (gb.mode(pin) & 3 and gate.enabled("GPIOB")):
+            if gb.pin_out(pin) and not self._pin(pin):
                 self.m.violation("power stage", f"pb{pin}", f"PB{pin} ({what}) is set, but is no output")
 
     def _pin(self, pin: int) -> bool:
         """Whether the MCU switches on what hangs on PB``pin``."""
-        return bool(self.gpiob.driven(pin) if self.m.strict else self.gpiob.pin_out(pin))
+        gb = self.gpiob
+        if self.m.strict and (not gb.mode(pin) & 3 or gb.mode(pin) & 8):      # an input, or driven by a peripheral
+            return False
+        return bool(gb.pin_out(pin))
 
     def _read_refs(self) -> None:
         t8, t2 = self.tim8.regs, self.tim2.regs

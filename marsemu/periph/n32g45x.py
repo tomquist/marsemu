@@ -16,6 +16,8 @@ import os
 from collections import deque
 from typing import Callable, Dict, List, Optional, Tuple
 
+from unicorn import UcError
+
 from ..core.bus import Peripheral
 
 log = logging.getLogger("emu.periph")
@@ -175,6 +177,9 @@ class FlashChecks(Base):
         super().reset()
         self.locked = True
 
+    #: status register and its programming and write protection error flags (vendor's n32g45x.h)
+    SR, PGERR, WRPERR = 0x0C, 0x04, 0x10
+
     def _refused(self, what: str, off: int) -> None:
         if self.m.strict:
             self.m.violation("flash", what, f"flash 0x{self.m.flash_base + off:08x} {what}")
@@ -186,16 +191,22 @@ class FlashChecks(Base):
 
     def _check_store(self, off: int, size: int, value: int) -> bool:
         """Whether the chip refuses the store."""
-        refused = True
+        refused, flag = True, self.PGERR
         if self.locked:
             self._refused("written while locked", off)
+            flag = self.WRPERR
         elif not self.regs.get(self.CR, 0) & self.PG:
             self._refused("written without the program bit", off)
         else:
             refused = False
-        if value & ~int.from_bytes(self.m.flash[off:off + size], "little"):
+        old = int.from_bytes(self.m.flash[off:off + size], "little")
+        # from memory of the STM32F1, whose controller this is like: only an erased
+        # location can be written, except with 0; the other modes only want no bit set
+        if value & ~old or self.m.strict and value and old != (1 << 8 * size) - 1:
             self._refused("written without an erase", off)
             refused = True
+        if refused and self.m.strict:
+            self.regs[self.SR] = self.regs.get(self.SR, 0) | flag
         return refused
 
     def _check_erase(self, off: int) -> bool:
@@ -229,6 +240,8 @@ class FlashCtl(FlashChecks):
             self.regs[0x0C] = self.regs.get(0x0C, 0) & ~v
             return
         if off == 0x10:  # CTRL
+            if self.locked and self.m.strict and not v & 0x40:
+                return                      # ignored until the keys unlock it
             if v & 0x40:  # START
                 if v & 0x4:
                     self._erase(self.m.flash_base, self.m.flash_size)
@@ -239,6 +252,9 @@ class FlashCtl(FlashChecks):
                         a += self.m.flash_base
                     self._erase(a, self.PAGE)
                 v &= ~0x40
+                if self.locked and self.m.strict:
+                    self.regs[0x0C] = self.regs.get(0x0C, 0) | self.WRPERR
+                    return
                 self.regs[0x0C] = (self.regs.get(0x0C, 0) | 0x20) & ~1  # EOP
             self.regs[0x10] = v
             self.locked = self.locked or bool(v & 0x80)
@@ -518,10 +534,13 @@ class Usart(Base):
 
     def _line(self, data: bytes) -> bytes:
         """``data`` as it arrives over a line whose ends may have different baud rates."""
-        if not self.m.strict or not self.line_baud or abs(self.baud() / self.line_baud - 1) < 0.04:
+        if not self.m.strict or not self.line_baud:
             return data
-        self.m.violation("uart", self.name + " baud", f"{self.name} runs at {self.baud()} baud, what is "
-                         f"connected to it at {self.line_baud}")
+        baud = self.baud() if self.regs.get(self.O_BRR, 0) else 0
+        if abs(baud / self.line_baud - 1) < 0.04:
+            return data
+        self.m.violation("uart", self.name + " baud", f"{self.name} runs at {baud} baud, what is connected to it at "
+                         f"{self.line_baud}" if baud else f"{self.name} is used without a baud rate")
         return bytes(b ^ 0xA5 for b in data)        # some garbage
 
     def _tx(self, data: bytes) -> None:
@@ -539,10 +558,16 @@ class Usart(Base):
     # -- receive side ----------------------------------------------------
     def inject(self, data: bytes) -> None:
         """Queue bytes to be received by the MCU at line speed."""
+        if self.m.strict and not self._listening():
+            return                          # nobody hears them
         if not self.rx:
             self._held = False
         self.rx.extend(self._line(data))
         self._schedule_rx()
+
+    def _listening(self) -> bool:
+        gate = self.m.bus.gate
+        return self.rx_enabled() and (gate is None or gate.enabled(self.name))
 
     def rx_enabled(self) -> bool:
         c1 = self.regs.get(self.O_CR1, 0)
@@ -558,6 +583,8 @@ class Usart(Base):
 
     def _rx_byte(self) -> None:
         self.rx_event = None
+        if self.m.strict and not self._listening():
+            self.rx.clear()
         if not self.rx or not self.rx_enabled():
             return
         dma = self.dma_rx if (self.regs.get(self.O_CR3, 0) & self.CR3_DMAR) else None
@@ -671,6 +698,29 @@ class DmaChannel:
         if regs.get(self.off, 0) & 0xE:     # only an enabled flag can raise the interrupt
             self.dma.update_irq(self.idx)
 
+    def _bad_memory(self, addr: int) -> bool:
+        """An access to memory that is not there; whether that ends the transfer (strict mode, transfer error)."""
+        m = self.dma.m
+        if not m.strict:
+            log.warning("%s ch%d bad memory address 0x%08x", self.dma.name, self.idx, addr)
+            return False
+        m.violation("memory", f"{self.dma.name}.{self.idx}", f"{self.dma.name} channel {self.idx} uses 0x{addr:08x}, "
+                    "where there is no memory it can use")
+        self.dma.regs[self.off] = self.cfg() & ~1
+        self.stop()
+        self.flag(0x8)
+        return True
+
+    def _write(self, addr: int, data: bytes) -> bool:
+        """Store ``data``; False if the transfer ends here."""
+        try:
+            if self.dma.m.strict and not self.dma.m.is_ram(addr, len(data)):
+                raise ValueError(addr)
+            self.dma.m.write(addr, data)
+        except Exception:                                       # noqa: BLE001 - UcError, or ours
+            return not self._bad_memory(addr)
+        return True
+
     def push(self, value: int) -> None:
         """Peripheral -> memory transfer of one item (USART RX, ADC, ...)."""
         if not self.active():
@@ -681,10 +731,8 @@ class DmaChannel:
         size = self.msize()
         step = size if self.cfg() & 0x80 else 0
         addr = self.maddr + self.pos * step
-        try:
-            self.dma.m.write(addr, (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little"))
-        except Exception:
-            log.warning("%s ch%d bad memory address 0x%08x", self.dma.name, self.idx, addr)
+        if not self._write(addr, (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")):
+            return
         self.pos += 1
         n -= 1
         self.dma.regs[self.off + 4] = n
@@ -722,10 +770,8 @@ class DmaChannel:
             chunk = values if k == len(values) else values[i:i + k]
             addr = regs.get(self.off + 12, 0) + self.pos * size
             data = struct.pack(_PACK[size] % len(chunk), *[v & mask for v in chunk])
-            try:
-                self.dma.m.write(addr, data)
-            except Exception:
-                log.warning("%s ch%d bad memory address 0x%08x", self.dma.name, self.idx, addr)
+            if not self._write(addr, data):
+                return
             self.pos += k
             n -= k
             i += k
@@ -750,7 +796,14 @@ class DmaChannel:
         if cfg & 0x4000:  # mem2mem
             n = self.ndtx * self.msize()
             src, dst = (self.maddr, self.paddr) if cfg & 0x10 else (self.paddr, self.maddr)
-            self.dma.m.write(dst, self.dma.m.read(src, n))
+            try:
+                data = self.dma.m.read(src, n)
+            except UcError:
+                if self._bad_memory(src):
+                    return
+                raise
+            if not self._write(dst, data):
+                return
             self.dma.regs[self.off + 4] = 0
             self.flag(0x2)
             return
@@ -787,10 +840,15 @@ class DmaChannel:
         circular = cfg & 0x20
         end = n - n // 2 if circular and first == 0 else n
         step = size if cfg & 0x80 else 0
-        if step == 1:
-            data = self.dma.m.read(self.maddr + first, end - first)
-        else:
-            data = bytes(self.dma.m.read(self.maddr + i * step, 1)[0] for i in range(first, end))
+        try:
+            if step == 1:
+                data = self.dma.m.read(self.maddr + first, end - first)
+            else:
+                data = bytes(self.dma.m.read(self.maddr + i * step, 1)[0] for i in range(first, end))
+        except UcError:
+            if self._bad_memory(self.maddr):
+                return
+            raise
         delay = self._sink(self, data)
         self._waiting, self._first = delay is None, first
         if delay is None:
@@ -2279,6 +2337,7 @@ def build(machine, uid: bytes = bytes.fromhex("4d5354454d55303132333435"), flash
     # external SRAM of the Venus E 3.0/A/D control boards (XMC bank 1): their
     # firmware uses it up to the last bytes of 4 MB
     machine.map_ram(EXT_RAM_BASE, EXT_RAM_SIZE)
+    machine.ext_ram = EXT_RAM_BASE, EXT_RAM_SIZE
     # system memory: UID (0x1FFFF7F0) and flash size (0x1FFFF7E0)
     machine.map_ram(0x1FFF0000, 0x10000)
     machine.write(0x1FFFF7E0, (flash_kb).to_bytes(2, "little"))

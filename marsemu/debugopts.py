@@ -39,10 +39,11 @@ def add_debug_options(p) -> None:
                    help="list at exit what the firmware used that is not modelled (also with -v; Cortex-M images only)")
 
 
-    g.add_argument("--strict", nargs="?", type=int, const=0, metavar="SEED",
+    g.add_argument("--strict", action="store_true",
                    help="refuse what the chip refuses (accesses to missing memory, peripherals without a clock, wrong "
-                        "baud rates, ...), list it at exit and exit with 3 (N32G45x boards; SEED: another random "
-                        "content of the RAM at power-on)")
+                        "baud rates, ...), list it at exit and exit with 3 (N32G45x boards)")
+    g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",
+                   help="with --strict: another random content of the RAM at power-on")
 
 
 def emulator_options(args) -> dict:
@@ -52,8 +53,8 @@ def emulator_options(args) -> dict:
         out["uid"] = bytes.fromhex(args.uid)
     if args.device_type:
         out["device_type"] = args.device_type
-    if args.strict is not None:
-        out.update(strict=True, strict_seed=args.strict)
+    if args.strict:
+        out.update(strict=True, strict_seed=args.strict_seed)
     return out
 
 
@@ -204,7 +205,7 @@ class DebugTools:
             print("not modelled, but used by the firmware:" if lines else "nothing unmodelled was used")
             for line in lines:
                 print("  " + line, flush=True)
-        if self.args.strict is None:
+        if not self.args.strict:
             return 0
         all_ = self.emu.machine.violations()
         found = [v for v in all_ if not v["note"]]

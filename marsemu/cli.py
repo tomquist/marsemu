@@ -13,6 +13,7 @@ import threading
 import time
 
 from . import __version__
+from .core.strict import NotSupported
 from .debugopts import DebugTools, EventPrinter, add_debug_options, emulator_options, redact_wifi  # noqa: F401
 from .emulator import Emulator
 from .fc41d.module import Fc41dConfig
@@ -579,6 +580,8 @@ def main(argv=None) -> int:
         if not e.filename:
             raise
         parser.exit(2, f"marsemu: error: {e.strerror}: {e.filename}\n")
+    except NotSupported as e:
+        parser.exit(2, f"marsemu: error: {e}\n")
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
