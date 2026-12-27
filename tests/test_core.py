@@ -1,6 +1,8 @@
 """Unit tests of the CPU/exception model with small hand-assembled programs."""
 import struct
 
+import pytest
+
 from marsemu.core.machine import Machine
 from marsemu.core.ucount import counter_offset
 from marsemu.periph import n32g45x
@@ -73,6 +75,33 @@ def test_pendsv_is_taken_right_after_the_store():
     # r2 = r6 copied *after* the store: PendSV must already have run
     assert m.reg("r2") == 7
     assert m.nvic.irq_count[14] == 1
+
+
+@pytest.mark.parametrize("reg, value", [(0xE000E200, 1 << 5), (0xE000EF00, 5)], ids=["ISPR", "STIR"])
+@pytest.mark.parametrize("masked", [False, True])
+def test_software_interrupt_is_taken_right_after_the_store(reg, value, masked):
+    """NVIC_SetPendingIRQ() writes ISPR: the handler runs before the next
+    instruction, or right after the BASEPRI unmask."""
+    # ldr r0,=reg ; ldr r1,=value ; str r1,[r0] ; movs r2,r6 ; movs r3,#0 ; msr basepri,r3 ; movs r4,r6 ; b .
+    main = thumb(0x4804, 0x4905, 0x6001, 0x0032, 0x2300, 0xF383, 0x8811, 0x0034, 0xE7FE, 0xBF00) \
+        + struct.pack("<II", reg, value)
+    m, img = make(main, {16 + 5: BASE + 0x500})
+    img[0x500:0x504] = thumb(0x2607, 0x4770)            # movs r6,#7 ; bx lr
+    boot(m, img)
+    m.install_unmask_exits(bytes(img[0x400:0x500]), BASE + 0x400)
+    m.bus.write(0xE000E405, 0x80, 1)
+    m.bus.write(0xE000E100, 1 << 5)
+    m.set_reg("basepri", 0x50 if masked else 0)
+    m.run(cycles=10_000)
+    assert (m.reg("r2"), m.reg("r4")) == ((0, 7) if masked else (7, 7))
+    assert m.nvic.irq_count[16 + 5] == 1
+
+
+def test_pending_a_disabled_interrupt_does_not_stop_the_slice():
+    m, img = make(thumb(0x4801, 0x4902, 0x6001, 0xE7FE) + struct.pack("<II", 0xE000E200, 1 << 5))
+    boot(m, img)
+    m.run(cycles=2000)
+    assert m.bus.read(0xE000E200) == 1 << 5 and m.early_stops == 0
 
 
 def test_basepri_unmask_takes_pending_interrupt_immediately():

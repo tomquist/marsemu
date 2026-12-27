@@ -232,6 +232,8 @@ class Nvic(Peripheral):
         elif 0xE000E200 <= a < 0xE000E280:
             self._setbits(self.pending, (a - 0xE000E200) // 4, v, True)
             self.m.wake()
+            if self.m.running and self.pend_set:
+                self.m.preempt_check(None)
         elif 0xE000E280 <= a < 0xE000E300:
             self._setbits(self.pending, (a - 0xE000E280) // 4, v, False)
         elif 0xE000E400 <= a < 0xE000E500:

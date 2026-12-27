@@ -12,10 +12,11 @@ in `core/machine.py`: basic and FPU frames, MSP/PSP, EXC_RETURN, tail-chaining,
 priorities with PRIGROUP/BASEPRI/PRIMASK, SVC, faults. FreeRTOS, CMSIS-RTOS2,
 uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matter:
 
-* **Preemption is immediate.** `PENDSVSET` or unmasking BASEPRI/PRIMASK enters
-  the pending handler before the next instruction, or FreeRTOS corrupts its
-  lists. Such writes stop emulation right after the store, and
-  `msr basepri/primask`/`cpsie i` are Unicorn exits (free until hit).
+* **Preemption is immediate.** `PENDSVSET`, setting an interrupt pending
+  (`ISPR`, `STIR`) or unmasking BASEPRI/PRIMASK enters the pending
+  handler before the next instruction, or FreeRTOS corrupts its lists. Such
+  writes stop emulation right after the store, and `msr basepri/primask`/`cpsie i`
+  are Unicorn exits (free until hit).
 * **Virtual time is exact.** Time is executed instructions × CPI (2 by default,
   1 on the Venus E 3.0/A/D control, as on its cached flash). `core/ucount.py`
   finds Unicorn's instruction counter with a self-calibrating probe. WFI and the
