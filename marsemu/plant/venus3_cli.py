@@ -430,8 +430,9 @@ def _add(sub, cmd: str, model: str) -> None:
                        help="extension battery packs on the bus (same SOC as --soc)")
     v.add_argument("-t", "--seconds", type=float, default=None, help="virtual seconds to run (default: forever)")
     v.add_argument("--state-dir", help="persist control flash/EEPROM and module state here")
-    v.add_argument("--soc", type=float, default=50.0, help="initial state of charge, %%")
-    v.add_argument("--temp", type=float, default=25.0, help="pack and ambient temperature, degC")
+    resumed = "; a B2500 with --state-dir goes on from the last run" if cmd == "b2500" else ""
+    v.add_argument("--soc", type=float, help=f"initial state of charge, %% (default 50{resumed})")
+    v.add_argument("--temp", type=float, help="pack and ambient temperature, degC (default 25)")
     v.add_argument("--load", default="400", metavar="A[,B,C]", help="house load per phase, W")
     v.add_argument("--phase", default="A", choices=list(PHASES), help="phase the battery is connected to")
     v.add_argument("--meter", default="local", metavar="local|HOST:PORT",
@@ -497,6 +498,9 @@ def cmd_venus3(args) -> int:
     logging.basicConfig(level=logging.WARNING - 10 * min(args.verbose, 2),
                         format="%(levelname)-7s %(name)s: %(message)s")
     logging.getLogger("emu.cpu").setLevel(logging.ERROR)
+    soc_given, temp_given = args.soc is not None, args.temp is not None
+    args.soc = args.soc if soc_given else 50.0
+    args.temp = args.temp if temp_given else 25.0
     loads = [float(x) for x in args.load.split(",")]
     house = House(dict(zip(PHASES, loads)), args.phase)
     host, _, port = args.broker.rpartition(":")
@@ -539,6 +543,7 @@ def cmd_venus3(args) -> int:
     if args.cmd == "b2500":
         extra["inverter_w"] = [float(x) for x in args.inverter_w.split(",")]
         extra["extension_packs"] = args.extension_packs
+        extra["resume"] = not soc_given
     images = (args.control,) if args.cmd in ("b2500", "venusmini") or (args.cmd == "jupiter" and not args.bms) \
         else (args.control, args.bms)
     v = cls(*images, pack=pack, stage=stage, realtime=args.realtime,
@@ -547,6 +552,9 @@ def cmd_venus3(args) -> int:
                             "fc41d": Fc41dConfig(ble_mac=args.ble_mac, wifi_mac=args.wifi_mac,
                                                  **network_config(args))},
             parallel=not args.serial, **extra)
+    if args.cmd == "b2500" and temp_given:           # also when the rest is resumed
+        for q in [v.pack] + v.plant.ext_packs:
+            q.temp_c = args.temp
     mppt = getattr(v, "mppt", None)
     set_pv = v.set_pv if hasattr(v, "set_pv") else (mppt.set_pv if mppt else None)
     e = v.control

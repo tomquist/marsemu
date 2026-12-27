@@ -426,3 +426,85 @@ def test_an_extension_pack_reports_what_it_allows(b2500_bench):
     x._link(bytes.fromhex("73000a3600010111005e"))
     assert decode_stream(sent[0])[0]["pack"] == 1 and sent[0][84] == 0x02, "charge only"
     assert sent[1][6] == 0x02 and link_reply(bytes.fromhex("73000a3600010111005e"), 0)[6] == 0x03
+
+
+# -- a second run on the same state directory
+@pytest.mark.parametrize("complement", [False, True])
+@pytest.mark.parametrize("profile", ["b2500-v1", "b2500-v3"])
+def test_soc_goes_into_the_record_a_firmware_left(profile, complement):
+    import struct
+    from types import SimpleNamespace
+
+    from marsemu.core.machine import Machine
+    from marsemu.periph import n32g45x
+    from marsemu.profiles import set_b2500_soc
+    size, marker = (0x3C, 0x5A) if profile == "b2500-v1" else (0x58, 0x68)
+    rec = bytearray(range(1, size + 1))
+    rec[:2], rec[0x12], rec[0x14] = bytes([marker, 0]), 0x40, 80
+
+    def checksum(data):
+        total = sum(struct.unpack("<%dH" % (size // 2), data[:size]))
+        return struct.pack("<I", (~total if complement else total) & 0xFFFFFFFF)
+    m = Machine()
+    n32g45x.build(m, uid=b"\0" * 12, flash_kb=256)
+    emu = SimpleNamespace(machine=m, profile=SimpleNamespace(name=profile))
+    assert not set_b2500_soc(emu, 30), "erased page"
+    m.load_flash(bytes(rec) + checksum(rec), 0x3F000)
+    assert set_b2500_soc(emu, 30)
+    got = bytes(m.read(0x0803F000, size + 4))
+    assert got[0x14] == 30 and got[0x12] == (1 if profile == "b2500-v1" else 0x41) and got[size:] == checksum(got)
+    assert [k for k in range(size) if got[k] != rec[k]] == [0x12, 0x14]
+    m.load_flash(bytes(rec) + b"\1\2\3\4", 0x3F000)
+    assert not set_b2500_soc(emu, 30), "a record with a wrong sum is left alone"
+
+
+def test_a_second_run_goes_on_with_the_packs_of_the_first(b2500_image, tmp_path):
+    from marsemu.plant.b2500 import B2500
+    kw = {"control_kwargs": {"profile": "b2500-v3", "state_dir": str(tmp_path)}}
+    soc_byte = lambda d: d.control.machine.read(0x0803F000 + 0x14, 1)[0]
+    d = B2500(b2500_image, pack=pack(0.8, spread=0.02, temp_c=33.0), extension_packs=[pack(0.6)], **kw)
+    assert soc_byte(d) == 80
+    d.pack.step(3600.0, -25.0)                        # half the capacity, while the record stays as it is
+    d.close()
+    cells = [(c.soc, c.v_rc) for c in d.pack.cells]
+    d = B2500(b2500_image, extension_packs=1, **kw)
+    assert [(c.soc, c.v_rc) for c in d.pack.cells] == cells and d.pack.temp_c == pytest.approx(33, abs=1)
+    assert d.pack.soc == pytest.approx(0.3) and soc_byte(d) == 30, "firmware and pack agree"
+    assert d.plant.ext_packs[0].soc == pytest.approx(0.6) and d.pack.discharged_ah == pytest.approx(25)
+    d.close()
+    d = B2500(b2500_image, pack=pack(0.9), **kw)      # a pack of one's own counts
+    assert d.pack.soc == pytest.approx(0.9) and soc_byte(d) == 90
+    d.close()
+    (tmp_path / "packs.json").write_text('{"packs": [{"cells": []}]}')
+    d = B2500(b2500_image, **kw)                      # damaged: as without one
+    assert d.pack.soc == 0.5 and soc_byte(d) == 50
+
+
+def test_cli_and_dashboard_resume_unless_a_soc_is_given(b2500_file, monkeypatch, tmp_path):
+    from marsemu.ui.session import B2500Session
+    state = str(tmp_path / "state")
+    cli = lambda *a: run_cli(monkeypatch, b2500_file, "--state-dir", state, "-t", "0.1", *a).pack
+    assert cli("--soc", "80").soc == pytest.approx(0.8, abs=1e-3)
+    assert cli().soc == pytest.approx(0.8, abs=1e-3)
+    assert cli("--temp", "-5").temp_c == pytest.approx(-5, abs=0.1)
+    assert cli("--soc", "30").soc == pytest.approx(0.3, abs=1e-3)
+    for kw, soc in (({}, 0.3), ({"soc": 70}, 0.7), ({"soc": 20, "resume": True}, 0.7)):
+        s = B2500Session(b2500_file, state_dir=state, **kw)
+        s.stop()
+        assert s.pack.soc == pytest.approx(soc, abs=1e-3), kw
+
+
+def test_dashboard_server_resumes_by_default(monkeypatch, tmp_path):
+    from marsemu.ui import server
+    made = []
+
+    class Fake:
+        def __init__(self, path, **kw):
+            made.append(kw)
+        start = stop = lambda self: None
+    monkeypatch.setitem(server.SESSION_TYPES, "b2500-v3", Fake)
+    app = server.UiApp(str(tmp_path), defaults={"soc": 60.0})
+    monkeypatch.setattr(app, "images", lambda: [{"name": "x.bin", "supported": True, "profile": "b2500-v3"}])
+    app.start({"image": "x.bin"})
+    app.start({"image": "x.bin", "soc": 20})
+    assert [(k["soc"], k["resume"]) for k in made] == [(60.0, True), (20.0, False)]

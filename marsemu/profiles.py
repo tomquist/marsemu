@@ -218,7 +218,13 @@ def seed_hma_record(emu) -> None:
     kept settings hold the firmware's defaults."""
     m = emu.machine
     page = HMA_RECORD_PAGE
-    if page + 0x100 > m.flash_base + m.flash_size or m.read(page, 0x100) != b"\xff" * 0x100:
+    if page + 0x100 > m.flash_base + m.flash_size:
+        return
+    cur = bytes(m.read(page, 0x100))
+    if cur[:2] == b"\xff\xff" and cur[2:4] == b"\x64\x00" and cur[HMA_RECORD_FLAGS] < 2 and cur[0x58:] == b"\xff" * 0xA8:
+        emu.hma_record = page       # seeded by an earlier run that ended before the firmware got to it
+        return
+    if cur != b"\xff" * 0x100:
         return
     rec = bytearray(b"\xff" * 0x58)
     rec[2:4] = (100).to_bytes(2, "little")
@@ -231,9 +237,10 @@ def seed_hma_record(emu) -> None:
     log.info("seeded an invalid settings record at 0x%08x (the firmware writes its defaults)", page)
 
 
-def write_v1_record(emu, cfg: bytearray) -> None:
-    """Write a legacy config record (see :func:`seed_b2500_v1_config`) with its checksum."""
-    page, size, complement = emu.v1_record
+def write_v1_record(emu, cfg: bytearray, record: Optional[tuple] = None) -> None:
+    """Write a legacy config record (see :func:`seed_b2500_v1_config`) with its
+    checksum.  ``record``: its (page, size, complemented sum), default ``emu.v1_record``."""
+    page, size, complement = record or emu.v1_record
     total = sum(struct.unpack_from("<%dH" % (size // 2), cfg, 0))
     if complement:
         total = ~total
@@ -241,9 +248,31 @@ def write_v1_record(emu, cfg: bytearray) -> None:
     emu.machine.load_flash(bytes(cfg), page - emu.machine.flash_base)
 
 
+#: marker of a valid B2500 v2 settings record, and its size without the sum
+HMA_RECORD_MARKER, HMA_RECORD_SIZE = 0x68, 0x58
+
+
+def stored_b2500_record(emu) -> Optional[tuple]:
+    """The settings record a firmware left in a restored flash, as (page, size,
+    complemented sum), or None if there is none whose sum is right.  HMJ-2 116
+    stores the complement; which one a record uses is read from the record."""
+    m = emu.machine
+    page, size = HMA_RECORD_PAGE, HMB_RECORD_SIZE if emu.profile.name == "b2500-v1" else HMA_RECORD_SIZE
+    if page + size + 4 > m.flash_base + m.flash_size:
+        return None
+    rec = bytes(m.read(page, size + 4))
+    marker = struct.unpack_from("<H", rec)[0]
+    if not 0x40 <= marker < 0x100 or size == HMA_RECORD_SIZE and marker != HMA_RECORD_MARKER:
+        return None
+    total, stored = sum(struct.unpack_from("<%dH" % (size // 2), rec)), struct.unpack_from("<I", rec, size)[0]
+    return (page, size, stored != total) if stored in (total, ~total & 0xFFFFFFFF) else None
+
+
 def set_b2500_soc(emu, soc_pct: float) -> bool:
-    """Store a state of charge in a seeded settings record (before the
-    firmware runs), so the firmware starts from the pack's real SOC.
+    """Store a state of charge in the settings record (before the firmware
+    runs), so the firmware starts from the pack's real SOC: in the record the
+    profile seeded, or in the one a firmware left in a restored flash.
+    False if there is neither.
 
     * HMB: byte 0x12 is the SOC estimator's state: 0 = never calibrated (the
       firmware starts at 0 % and only calibrates at full charge), 1 = the
@@ -257,13 +286,21 @@ def set_b2500_soc(emu, soc_pct: float) -> bool:
         emu.machine.load_flash(bytes([1, 0, soc]), page + HMA_RECORD_FLAGS - emu.machine.flash_base)
         return True
     rec = getattr(emu, "v1_record", None)
-    if rec is None or rec[1] != HMB_RECORD_SIZE:
+    if rec is None:
+        rec = stored_b2500_record(emu)
+    elif rec[1] != HMB_RECORD_SIZE:
+        return False
+    if rec is None:
         return False
     page, size, _ = rec
     cfg = bytearray(emu.machine.read(page, size + 4))
-    cfg[HMB_RECORD_SOC - 2] = 1
-    cfg[HMB_RECORD_SOC] = soc
-    write_v1_record(emu, cfg)
+    if size == HMA_RECORD_SIZE:
+        cfg[HMA_RECORD_FLAGS] |= 1
+        cfg[HMA_RECORD_SOC] = soc
+    else:
+        cfg[HMB_RECORD_SOC - 2] = 1
+        cfg[HMB_RECORD_SOC] = soc
+    write_v1_record(emu, cfg, rec)
     return True
 
 

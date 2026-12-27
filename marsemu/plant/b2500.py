@@ -39,8 +39,10 @@ whatever the FETs do; how the real board feeds it then is not known.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 from typing import List, Optional, Sequence, Tuple, Union
 
 from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, Sh367309
@@ -490,26 +492,73 @@ class ExtensionPack:
         self.answered += 1
 
 
+class PackStore:
+    """Keeps the packs (charge and polarisation per cell, temperature, counters)
+    in the state directory, next to the flash the firmware's settings are in."""
+
+    def __init__(self, path: str, packs: Sequence[LfpPack]):
+        self.path, self.packs = path, packs
+
+    def load(self) -> bool:
+        """Put the saved state into the packs; False if there is none for the main pack."""
+        try:
+            with open(self.path) as f:
+                saved = json.load(f)["packs"]
+            fits = [len(s["cells"]) == len(p.cells) for p, s in zip(self.packs, saved)]
+            if not fits or not all(fits):
+                raise ValueError("saved with other packs")
+            values = [([[float(c[k]) for k in ("soc", "over", "v_rc")] for c in s["cells"]],
+                       [float(s[k]) for k in ("temp_c", "charged_ah", "discharged_ah")]) for s in saved]
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.warning("ignoring %s: %s", self.path, e)
+            return False
+        for p, (cells, totals) in zip(self.packs, values):
+            for c, state in zip(p.cells, cells):
+                c.soc, c.over, c.v_rc = state
+            p.temp_c, p.charged_ah, p.discharged_ah = totals
+            p.soc = p.mean_soc
+        return True
+
+    def save(self) -> None:
+        packs = [{"temp_c": p.temp_c, "charged_ah": p.charged_ah, "discharged_ah": p.discharged_ah,
+                  "cells": [{"soc": c.soc, "over": c.over, "v_rc": c.v_rc} for c in p.cells]} for p in self.packs]
+        with open(self.path, "w") as f:
+            json.dump({"packs": packs}, f, indent=1)
+
+
 class B2500Plant:
-    """Everything around the MCU: battery + AFE, two PV inputs, two outputs."""
+    """Everything around the MCU: battery + AFE, two PV inputs, two outputs.
+
+    With a state directory the packs are saved with the flash; ``resume`` starts
+    from the saved ones instead of the state ``pack`` and ``extension_packs`` have."""
 
     STANDBY_W = 4.0
 
     def __init__(self, emu, pack: Optional[LfpPack] = None, pv: Sequence[float] = (0.0, 0.0),
                  inverter_w: Sequence[float] = (400.0, 400.0), heatsink_c: Union[float, Sequence[float], None] = None,
-                 extension_packs: Sequence[LfpPack] = (), afe_protection: bool = True):
+                 extension_packs: Sequence[LfpPack] = (), afe_protection: bool = True, resume: bool = False):
         self.emu = emu
         m = emu.machine
         self.m = m
         self.pack = pack or LfpPack(cells_n=14, capacity_ah=50.0, soc=0.5)
-        # the firmware keeps its SOC in the settings record the profile seeded
-        from ..profiles import set_b2500_soc
-        set_b2500_soc(emu, self.pack.soc * 100)
         #: extension packs on UART5, in parallel with the main pack on the battery bus
         self.ext_packs = list(extension_packs)[:2]
         for q in [self.pack] + self.ext_packs:
             if q.runaway is None:
                 q.runaway = True
+        if getattr(emu, "state_dir", None):
+            store = PackStore(os.path.join(emu.state_dir, "packs.json"), [self.pack] + self.ext_packs)
+            if resume and store.load():
+                log.info("packs resumed from %s at %.1f %%", store.path, self.pack.soc * 100)
+            emu.persist.append(store)
+        # the firmware keeps its SOC in its settings record.  A restored one is set too: HMJ-2 116
+        # does not store the SOC while it runs (seen over 400 s and 4 %), so the record lags the pack
+        from ..profiles import set_b2500_soc
+        if not set_b2500_soc(emu, self.pack.soc * 100):
+            log.warning("no settings record to put the pack's SOC in: the firmware starts from its own idea of it, "
+                        "not from %.0f %%", self.pack.soc * 100)
         self.ext = [ExtensionPack(emu, k + 1, p) for k, p in enumerate(self.ext_packs)]
         self.afe = Sh367309(protection=afe_protection)
         self._afe_t = 0.0
@@ -765,10 +814,12 @@ class B2500:
                  inverter_w: Sequence[float] = (400.0, 400.0), control_kwargs: Optional[dict] = None,
                  slice_s: float = 0.02, realtime: bool = False, extension_packs: Sequence = (),
                  afe_protection: bool = True, heatsink_c: Union[float, Sequence[float], None] = None,
-                 stage=None, parallel: bool = True):
+                 resume: Optional[bool] = None, stage=None, parallel: bool = True):
         """``extension_packs``: up to two :class:`LfpPack`, or a number (packs like the main one, same SOC).
         ``afe_protection``: the front end trips on its own thresholds (see :mod:`marsemu.periph.sh367309`).
         ``heatsink_c``: heatsink temperature, one or (side 1, side 2); default: the pack's ``ambient_c``.
+        ``resume``: with a ``state_dir``, take the packs' charge and temperature from the run before
+        (default: only if no ``pack`` is given).
         ``stage`` and ``parallel`` belong to the Venus boards and do nothing here."""
         from ..emulator import Emulator
         from .cosim import CoSim
@@ -781,7 +832,8 @@ class B2500:
             extension_packs = [LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH, soc=soc)
                                for _ in range(extension_packs)]
         self.plant = B2500Plant(self.control, pack, list(pv) + [0.0] * (2 - len(pv)), inverter_w,
-                                heatsink_c=heatsink_c, extension_packs=extension_packs, afe_protection=afe_protection)
+                                heatsink_c=heatsink_c, extension_packs=extension_packs, afe_protection=afe_protection,
+                                resume=pack is None if resume is None else resume)
         self.pack = self.plant.pack
         from ..b2500bus import BusMonitor
         #: the battery status the firmware broadcasts on its extension-pack bus (UART5)

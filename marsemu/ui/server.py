@@ -106,7 +106,8 @@ class UiApp:
         if not info["supported"]:
             raise ValueError(f"{name}: {info['profile']} is not in the dashboard yet")
         o = {**self.defaults, **{k: v for k, v in opts.items() if k not in ("image", "bms", "mppt", "fc41d") and v is not None}}
-        common = dict(load=float(o.get("load", 400.0)), soc=float(o.get("soc", 50.0)),
+        # a default SOC is for a device's first start; one asked for now replaces what it had
+        common = dict(load=float(o.get("load", 400.0)), soc=float(o.get("soc", 50.0)), resume=opts.get("soc") is None,
                       ambient_c=float(o.get("ambient", 22.0)), network=self.network() if self.network else None,
                       meter=self.meter, speed=float(o.get("speed", 1.0)), device_type=o.get("device_type") or None,
                       setup=bool(o.get("setup", True)), module=self.module,

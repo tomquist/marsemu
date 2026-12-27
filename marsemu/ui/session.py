@@ -52,7 +52,10 @@ class DeviceSession:
     ``network``: a :class:`~marsemu.fc41d.net.Network` (default: offline).
     ``meter``: ``"local"`` (built-in CT002) or ``"HOST:PORT"`` (forward the
     polls, e.g. to AstraMeter).  ``speed``: emulated seconds per wall-clock
-    second at most; 0 runs as fast as the host allows."""
+    second at most; 0 runs as fast as the host allows.  ``soc``: the pack's
+    charge at the start, % (default 50).  ``resume``: a B2500 with a
+    ``state_dir`` goes on with the packs of its last run and ``soc`` only
+    counts if there are none (default: if no ``soc`` is given)."""
 
     MODEL = "?"
     #: console channels this device has, in display order
@@ -65,8 +68,8 @@ class DeviceSession:
     HIST_LEN = 600
     EVENTS_LEN = 600
 
-    def __init__(self, firmware: str, *, load: float = 400.0, soc: float = 50.0, ambient_c: float = 22.0,
-                 state_dir: Optional[str] = None, network=None, meter: str = "local", ct_mac: Optional[str] = None,
+    def __init__(self, firmware: str, *, load: float = 400.0, soc: Optional[float] = None, ambient_c: float = 22.0,
+                 resume: Optional[bool] = None, state_dir: Optional[str] = None, network=None, meter: str = "local", ct_mac: Optional[str] = None,
                  setup: bool = True, speed: float = 1.0, device_type: Optional[str] = None,
                  uid: Optional[bytes] = None, poll_s: float = 30.0, fc41d_firmware: Optional[str] = None, module: Optional[dict] = None, module_ports=(),
                  **device_opts):
@@ -94,6 +97,8 @@ class DeviceSession:
         self._thread: Optional[threading.Thread] = None
         self._wall_rate = 0.0
         self.ambient_c = float(ambient_c)
+        self.resume = soc is None if resume is None else resume
+        soc = 50.0 if soc is None else soc
 
         kwargs = {"network": network or Network()}
         if state_dir:
@@ -533,7 +538,7 @@ class B2500Session(DeviceSession):
         pack = LfpPack(cells_n=B2500.CELLS, capacity_ah=B2500.CAPACITY_AH, soc=soc / 100.0,
                        temp_c=self.ambient_c, ambient_c=self.ambient_c, spread=0.015)
         dev = B2500(self.firmware, pack=pack, pv=list(self.sun), control_kwargs=control_kwargs,
-                    extension_packs=extension_packs)
+                    extension_packs=extension_packs, resume=self.resume)
         self.plant = dev.plant
         self._set_ambient(self.ambient_c)
         return dev

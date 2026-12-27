@@ -119,7 +119,7 @@ prefix (Home Assistant's ingress).
 | `GET api/stream` | Server-sent events: `hello` (the state) once, then `tick` four times a second with the snapshot, new bus messages and new chart samples |
 | `POST api/control` | A command for the running device, e.g. `{"op": "load", "w": 800}`, `{"op": "pv", "w": [300, 200]}`, `{"op": "fault", "name": "wifi", "on": true}`, `{"op": "mqtt", "payload": "cd=1"}`, `{"op": "speed", "x": 0}`, `{"op": "pause", "on": true}`, `{"op": "step", "s": 1}`, `{"op": "scenario", "name": "cloud"}`; for the CT `{"op": "batteries", "n": 2}` and `{"op": "battery_w", "w": 300}` |
 | `POST api/firmware?name=FILE` | Save the request body as a firmware image |
-| `POST api/start` | `{"image": "FILE", "pv": [W, W], "load": W, "soc": %}`; devices with a BMS image take `"bms": "FILE"`, the Venus D and A `"packs": N`, the CT `"batteries": N` |
+| `POST api/start` | `{"image": "FILE", "pv": [W, W], "load": W, "soc": %}` (a B2500 with a state directory goes on from its last run without `soc`); devices with a BMS image take `"bms": "FILE"`, the Venus D and A `"packs": N`, the CT `"batteries": N` |
 | `POST api/stop` | Stop the device |
 | `GET api/ble` | WebSocket: the running device's Bluetooth, one message per write and notification ([interfaces](interfaces.md#over-websocket)) |
 

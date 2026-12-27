@@ -438,8 +438,14 @@ panel's power once (`passthrough` says so). Whether the board's PV2 current
 sensor sees that power is not known; it reads 0 here.
 
 All of them start from the pack's state of charge: the profiles seed the
-settings record at 0x0803F000 the way the factory does, and the plant keeps
-the SOC there. Which ADC channel carries which signal depends on the build;
+settings record at 0x0803F000 the way the factory does, and the plant puts
+the SOC there. With `--state-dir` the packs' charge and temperature are kept in
+`packs.json` next to the flash, and the next run goes on from there unless
+`--soc` (or `--temp`) is given; the firmware's record is set to the same SOC.
+That is not quite a power cut: HMJ-2 116 does not store its SOC while it runs
+(none in 400 s and 4 %), so a real unit may come back with an older value.
+From Python, `B2500(pack=…)` starts from that pack and
+`B2500(…, resume=True)` prefers the saved one. Which ADC channel carries which signal depends on the build;
 `analysis/b2500.py` finds out from the image.
 
 **Commands right after the subscription.** For 3 s after it subscribes to

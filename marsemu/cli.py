@@ -132,7 +132,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="who answers the CT002 polls: the built-in meter, or a CT002 emulator such as AstraMeter")
     u.add_argument("--pv", default="300,300", metavar="W,W", help="available PV power per input")
     u.add_argument("--load", type=float, default=400.0, help="house load, W")
-    u.add_argument("--soc", type=float, default=50.0, help="state of charge at start, %%")
+    u.add_argument("--soc", type=float, help="state of charge at start, %% (default 50; a B2500 with --state-dir "
+                                             "goes on from its last run)")
     u.add_argument("--speed", type=float, default=1.0, help="emulated seconds per second at most (0: as fast as possible)")
     add_network_options(u)
     u.add_argument("--no-upload", action="store_true", help="don't accept firmware uploads in the dashboard")
@@ -625,7 +626,7 @@ def cmd_ui(args) -> int:
     auth = tuple(args.broker_auth.split(":", 1)) if args.broker_auth else None
     app = UiApp(fw_dir, state_dir=args.state_dir, meter=args.meter, allow_upload=not args.no_upload,
                 network=lambda: Network(mqtt=args.mqtt, broker=broker, broker_auth=auth),
-                defaults={"pv": [float(x) for x in args.pv.split(",")], "load": args.load, "soc": args.soc,
+                defaults={"pv": [float(x) for x in args.pv.split(",")], "load": args.load, "soc": 50.0 if args.soc is None else args.soc,
                           "speed": args.speed},
                 module=network_config(args), module_ports=args.module_port)
     serve(app, args.host, args.port)
@@ -633,7 +634,7 @@ def cmd_ui(args) -> int:
     print(f"marsemu dashboard at http://{shown}:{args.port}/  (firmware folder: {fw_dir})", flush=True)
     if args.image:
         try:
-            app.start({"image": os.path.basename(args.image)})
+            app.start({"image": os.path.basename(args.image), "soc": args.soc})
         except (OSError, ValueError) as exc:
             print(f"marsemu: {exc}", file=sys.stderr)
     try:
