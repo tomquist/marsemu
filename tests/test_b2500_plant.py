@@ -32,7 +32,8 @@ def test_references_reach_their_own_side(b2500_bench):
     p = b.plant
     p.tim8.regs.update({0x3C: 4374 - 62 * 30, 0x40: 4224 - 2793})
     p.tim2.regs.update({0x40: 4374 - 62 * 40, 0x3C: 4224 - 1396})
-    p.dac.regs.update({0x00: 0x10001, 0x08: 610 + 339, 0x14: 610 + 678})
+    for off, v in ((0x00, 0x10001), (0x08, 610 + 339), (0x14, 610 + 678)):
+        p.dac.write32(off, v)
     b.pins(6, 14)
     b.run(1)
     assert [c.v_ref for c in p.pv] == [pytest.approx(30, abs=0.01), pytest.approx(40, abs=0.01)]

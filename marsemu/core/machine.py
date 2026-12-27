@@ -17,7 +17,7 @@ from unicorn.unicorn_py3.unicorn import uclib as _uclib
 
 from .bus import Bus
 from .clock import Clock
-from .nvic import HARDFAULT, NMI, SVCALL, USAGEFAULT, Nvic
+from .nvic import BUSFAULT, HARDFAULT, NMI, SVCALL, USAGEFAULT, Nvic
 from .ucount import Counter
 
 log = logging.getLogger("emu.cpu")
@@ -28,7 +28,11 @@ EXCP_NOCP, EXCP_INVSTATE, EXCP_UNALIGNED = 17, 18, 22
 FRAME_REGS = (A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3, A.UC_ARM_REG_R12, A.UC_ARM_REG_LR)
 FP_REGS = tuple(getattr(A, f"UC_ARM_REG_S{i}") for i in range(16))
 FP_FRAME_REGS = FP_REGS + (A.UC_ARM_REG_FPSCR,)
+ALL_REGS = tuple(getattr(A, f"UC_ARM_REG_R{i}") for i in range(13)) + (A.UC_ARM_REG_SP, A.UC_ARM_REG_LR,
+                                                                         A.UC_ARM_REG_PC)
 ENTRY_REGS = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_CONTROL, A.UC_ARM_REG_SP) + FRAME_REGS + (A.UC_ARM_REG_XPSR,)
+#: ICI/IT in the xPSR
+IT_BITS = 0x0600FC00
 IPSR_LR = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_LR)
 MASK_REGS = (A.UC_ARM_REG_PRIMASK, A.UC_ARM_REG_BASEPRI, A.UC_ARM_REG_FAULTMASK)
 
@@ -109,6 +113,8 @@ class Machine:
         self._vectors: dict = {}
         self.sram_base, self.sram_size = sram_base, sram_size
         self.idcode = 0x10036414
+        #: frequency of the low-speed oscillator that the independent watchdog runs from
+        self.lsi_hz = 40_000
         self.consoles: List[Callable[[str, str], None]] = []
         self.reset_hooks: List[Callable[[], None]] = []
         #: what caused the last system reset ("SYSRESETREQ", "IWDG", ...), None before one
@@ -128,6 +134,17 @@ class Machine:
         self.fault_policy = "hardfault"  # or "stop"
         #: a debugger is attached: BKPT stops the CPU instead of faulting
         self.debugger = False
+        #: refuse what the chip refuses (see core.strict)
+        self.strict = False
+        self._violations: Dict[tuple, dict] = {}
+        self._bus_error: Optional[int] = None       # address of an access that found nothing
+        self._fetch_error: Optional[int] = None     # and of an instruction fetch
+        #: RAM besides the SRAM: (base, size), or None
+        self.ext_ram: Optional[tuple] = None
+        #: second address of the SRAM's start: (base, size), or None
+        self.sram_alias: Optional[tuple] = None
+        #: strict mode: called with the address of a store to system memory; True lets it through
+        self.option_store: Callable[[int], bool] = lambda addr: False
         #: resets, faults, lock-ups, halts and first accesses to unmapped memory,
         #: oldest first: dicts with t, kind, reason, pc, lr, sp and, for a fault, cfsr and regs
         self.events: deque = deque(maxlen=200)
@@ -149,13 +166,19 @@ class Machine:
         self._stall_until = 0
         self._stall_sp = 0
         self._stall_resume = False
+        #: until when (cycles) which offsets of the flash cannot be read (see flash_busy)
+        self._flash_until = self._held_until = 0
+        self._flash_range = (0, 0)
+        self._skip: Optional[tuple] = None
+        self._stall_ev = None
 
         # --- memory -------------------------------------------------------
         self.flash = ctypes.create_string_buffer(b"\xff" * flash_size, flash_size)
         self.uc.mem_map_ptr(flash_base, flash_size, UC_PROT_ALL, ctypes.addressof(self.flash))
         # boot alias at 0x00000000 (BOOT0=0 maps main flash there)
         self.uc.mem_map_ptr(0, flash_size, UC_PROT_ALL, ctypes.addressof(self.flash))
-        self.uc.mem_map(sram_base, sram_size)
+        self.sram = ctypes.create_string_buffer(sram_size)
+        self.uc.mem_map_ptr(sram_base, sram_size, UC_PROT_ALL, ctypes.addressof(self.sram))
         #: pages of unmapped memory the firmware touched -> entry of Bus.unmodelled()
         self.auto_pages: Dict[int, dict] = {}
 
@@ -168,8 +191,34 @@ class Machine:
         self.uc.hook_add(UC_HOOK_MEM_FETCH_UNMAPPED, self._on_fetch_unmapped)
 
     # ------------------------------------------------------------- utilities
+    def violation(self, kind: str, key: str, text: str, note: bool = False) -> None:
+        """Strict mode: the firmware did something that does not work on the chip;
+        ``note``: shipped firmware does it too, with no harm."""
+        v = self._violations.get((kind, key))
+        if v is not None and (note or not v["note"]):
+            v["count"] += 1
+            return
+        # (a violation takes the place of a note)
+        self._violations[kind, key] = {"kind": kind, "text": text, "note": note, "count": 1, "pc": self.pc,
+                                       "t": round(self.clock.seconds, 6)}
+        log.log(logging.INFO if note else logging.WARNING, "strict: %s (pc=0x%08x)", text, self.pc)
+
+    def is_ram(self, addr: int, size: int) -> bool:
+        """Whether ``size`` bytes from ``addr`` are RAM that the board has."""
+        return any(b <= addr and addr + size <= b + n
+                   for b, n in ((self.sram_base, self.sram_size), self.ext_ram or (0, 0), self.sram_alias or (0, 0)))
+
+    def violations(self) -> List[dict]:
+        """What strict mode found (see :mod:`marsemu.core.strict`), oldest first: dicts with
+        ``kind``, ``text``, ``note``, ``count``, and the ``t`` and ``pc`` of the first time."""
+        return sorted(self._violations.values(), key=lambda v: v["t"])
+
     def map_ram(self, base: int, size: int) -> None:
         self.uc.mem_map(base, size)
+
+    def map_sram_alias(self, base: int, size: int) -> None:
+        self.uc.mem_map_ptr(base, size, UC_PROT_ALL, ctypes.addressof(self.sram))
+        self.sram_alias = base, size
 
     def load_flash(self, image: bytes, offset: int = 0) -> None:
         self._vectors.clear()
@@ -280,15 +329,28 @@ class Machine:
 
     def watch_flash_writes(self, fn: Callable[[int, int, int], None]) -> None:
         """Call ``fn(offset, size, value)`` before each store of the CPU to the
-        main flash (at its own address or at the alias at 0).  The flash is
+        main flash (at its own address or at the alias at 0); in strict mode
+        the store is dropped if it returns True, and is a bus error if it
+        returns None.  The flash is
         mapped read-only for this, so reading and running it costs nothing."""
         for base in (self.flash_base, 0):
             self.uc.mem_protect(base, self.flash_size, UC_PROT_READ | UC_PROT_EXEC)
 
         def store(uc, _access, addr, size, value, _ud):
             off = addr - self.flash_base if addr >= self.flash_base else addr
+            if off >= self.flash_size:
+                if self.option_store(addr):
+                    self.write(addr, (value & ((1 << 8 * size) - 1)).to_bytes(size, "little"))
+                    return True
+                self.violation("memory", f"rom {addr:x}", f"write to read-only memory at 0x{addr:08x}")
+                return True
             value &= (1 << 8 * size) - 1
-            fn(off, size, value)
+            refused = fn(off, size, value)
+            if refused is None and self.strict:
+                self._bus_error = addr
+                return False
+            if refused and self.strict:
+                return True
             ctypes.memmove(ctypes.addressof(self.flash) + off, value.to_bytes(size, "little"), size)
             for base in (self.flash_base, 0):
                 uc.ctl_remove_cache(base + off, base + off + size)
@@ -379,8 +441,8 @@ class Machine:
             h(ev)
 
     def _watchdog_running(self) -> bool:
-        w = self.bus.peripherals.get("IWDG")
-        return w is not None and w.started and w.enabled
+        return any(w is not None and w.started and w.enabled
+                   for w in map(self.bus.peripherals.get, ("IWDG", "WWDG")))
 
     def _lockup(self, reason: str) -> None:
         """The CPU cannot even enter its fault handler.  From memory (ARMv7-M):
@@ -428,6 +490,11 @@ class Machine:
         self._sleeping = False
         self._stall_until = 0
         self._stalled = False
+        self._flash_until = self._held_until = 0
+        self._skip = None                   # a wait ends here, its counter is gone
+        if self._stall_ev:
+            self._stall_ev.cancel()
+            self._stall_ev = None
         for h in self.reset_hooks:
             h()
         log.info("reset #%d: SP=0x%08x PC=0x%08x", self.reset_count, sp, entry)
@@ -440,6 +507,9 @@ class Machine:
     def _take(self, exc: int, return_pc: int) -> None:
         """Exception entry: stack a frame and branch to the vector."""
         self.exc_count += 1
+        if self._skip:                      # it interrupts a wait
+            self._end_skip()
+            self._stall_ev.cancel()         # else it ends the next one early
         uc = self.uc
         nv = self.nvic
         r = self.rr_many(ENTRY_REGS)
@@ -461,12 +531,19 @@ class Machine:
         if fpca:
             fp = self.rr_many(FP_FRAME_REGS) + [0]
             data += struct.pack("<18I", *fp)
+        if self.strict and not self.is_ram(sp, len(data)):
+            self.violation("memory", "stack", f"the stack pointer 0x{sp:08x} is outside the RAM while entering "
+                           f"{nv.name_of(exc)}")
+            self._lockup(f"stack fault: no RAM at sp=0x{sp:08x} while entering {nv.name_of(exc)}")
+            return
         try:
             uc.mem_write(sp, data)
         except UcError:
             self._lockup(f"stack fault: no memory at sp=0x{sp:08x} while entering {nv.name_of(exc)}")
             return
         self.rw(A.UC_ARM_REG_SP, sp)
+        if r[9] & IT_BITS:                  # the handler does not start inside the IT block it interrupted
+            self.rw(A.UC_ARM_REG_XPSR, r[9] & ~IT_BITS | 1 << 24)
         # handler mode always uses MSP; clear FPCA/SPSEL like the hardware does
         if control & 6:
             self.rw(A.UC_ARM_REG_CONTROL, control & ~6)
@@ -562,15 +639,21 @@ class Machine:
         pc = self.pc
         msg = f"{kind} at pc=0x{pc:08x} lr=0x{self.reg('LR'):08x} sp=0x{self.reg('SP'):08x}"
         self.fault = msg
+        if self.strict and exc != BUSFAULT:         # bus errors are listed where they happen
+            self.violation("fault", f"{kind} {pc:x}", f"{kind} at 0x{pc:08x}")
         self.nvic.cfsr |= cfsr
         self._event("fault", msg, cfsr=self.nvic.cfsr, regs={
             n: self.reg(n) for n in ("r0", "r1", "r2", "r3", "r12", "xpsr")})
         if self.fault_policy == "stop" or HARDFAULT in self.nvic.active or NMI in self.nvic.active:
             self._lockup("fault: " + msg)
             return
-        exc = exc if self.nvic.enabled[exc] else HARDFAULT
-        log.warning("fault: %s -> %s", msg, self.nvic.name_of(exc))
-        self.nvic.hfsr |= hfsr
+        nv = self.nvic
+        if exc != HARDFAULT and nv.enabled[exc] and nv.group_prio(nv.prio[exc]) < self._exec_priority():
+            hfsr = 0
+        else:                               # not enabled, or cannot preempt what runs: escalates
+            exc = HARDFAULT
+        log.warning("fault: %s -> %s", msg, nv.name_of(exc))
+        nv.hfsr |= hfsr
         self._take(exc, pc)
 
     def _on_intr(self, uc, intno, _ud):
@@ -599,6 +682,11 @@ class Machine:
 
     def _on_unmapped(self, uc, access, addr, size, value, _ud):
         page = addr & ~0xFFF
+        if self.strict:
+            self._bus_error = addr
+            what = "write to" if access == 20 else "read of"
+            self.violation("memory", f"{what} {addr:x}", f"{what} 0x{addr:08x}, where there is no memory")
+            return False
         if page in self.auto_pages:
             return True
         if not (0x20000000 <= addr < 0x40000000 or 0x60000000 <= addr < 0xA0000000 or addr < 0x20000000):
@@ -621,8 +709,11 @@ class Machine:
             # bx lr with EXC_RETURN while unicorn did not see handler mode
             self._exception_return(addr | 1)
             return True
-        self._fault(f"instruction fetch from unmapped 0x{addr:08x}")
-        return True
+        if self.strict:
+            self.violation("memory", f"fetch {addr:x}", f"instruction fetch from 0x{addr:08x}, where there is no "
+                           f"memory (lr=0x{self.reg('LR'):08x})")
+        self._fetch_error = addr
+        return False
 
     # -------------------------------------------------------------- run loop
     def preempt_check(self, exc: Optional[int]) -> None:
@@ -645,28 +736,94 @@ class Machine:
             self._early_pc = (pc, size)
             self.uc.emu_stop()
 
-    def stall(self, cycles: int) -> None:
+    def now(self) -> int:
+        """The clock's cycles, from inside a peripheral access including those
+        of the running slice, which :attr:`clock` gets at its end."""
+        done = self.counter.value() if self.running else 0
+        return self.clock.cycles + min(done or 0, self.slice_cycles // self.cpi) * self.cpi
+
+    def flash_busy(self, cycles: int, lo: int, hi: int) -> int:
+        """The flash from offset ``lo`` to ``hi`` cannot be read for ``cycles``
+        from now, so the CPU stands still while it runs from there: it takes no
+        interrupt either, everything else goes on.  Returns when that ends."""
+        start = max(self.now(), self._flash_until)
+        self._flash_until, self._flash_range = start + cycles, (lo, hi)
+        if self.running and not self._early:
+            # stop after the store that started this
+            pc = self.rr(A.UC_ARM_REG_PC)
+            self._early, self._early_pc = True, (pc, self._store_size(pc))
+            self.uc.emu_stop()
+        return self._flash_until
+
+    def power_cut(self, seed: int = 0) -> bool:
+        """The supply goes now.  A flash operation under way stays half done
+        (which bits had changed is random).  Returns whether there was one;
+        go on with a new machine, or emulator, on this one's flash."""
+        self.stop("power cut")
+        return self.bus.get("FLASH").tear(seed)
+
+    def flash_held(self, cycles: int) -> bool:
+        """Whether a flash operation held the CPU within the last ``cycles``."""
+        return 0 < self._held_until and self.clock.cycles - self._held_until < cycles
+
+    def _held_by_flash(self) -> bool:
+        if self.clock.cycles >= self._flash_until:
+            return False
+        off, (lo, hi) = self.pc, self._flash_range
+        off -= self.flash_base if off >= self.flash_base else 0
+        if not lo <= off < hi:
+            return False
+        self._held_until = self._flash_until
+        return True
+
+    def skip_loop(self, period: int, turns: int, counter=None, words: tuple = ()) -> None:
+        """The running code, at the load of a register without read side
+        effects, would do nothing for ``turns`` turns of ``period`` cycles but
+        count down register number ``counter`` (of :data:`ALL_REGS`; or several, a
+        tuple), if any, and the ``words`` of RAM at these addresses: the CPU
+        sleeps instead, and the counters get what the turns take off.  An interrupt
+        that is masked, or not urgent enough for the running handler, doesn't end that."""
+        if turns > 0 and self.running and not self._early:
+            self.stall(turns * period, load=True)
+            regs = counter if isinstance(counter, tuple) else () if counter is None else (counter,)
+            self._skip = (self.now(), period, turns, regs, words)
+
+    def _end_skip(self) -> None:
+        (start, period, turns, regs, words), self._skip = self._skip, None
+        turns = min(turns, max(0, self.clock.cycles - start) // period)
+        if turns:
+            for i in regs:
+                self.rw(ALL_REGS[i], self.rr(ALL_REGS[i]) - turns & 0xFFFFFFFF)
+            for a in words:
+                self.w32(a, self.r32(a) - turns & 0xFFFFFFFF)
+
+    def stall(self, cycles: int, load: bool = False) -> None:
         """The running code waits ``cycles`` for a peripheral (a polled bus
         transfer that the model completes at once).  Called from an MMIO store:
         the CPU sleeps until then, an interrupt wakes it early, so polling
-        loops cost neither wall time nor a distorted poll rate."""
+        loops cost neither wall time nor a distorted poll rate.  ``load``:
+        from the load of a register without read side effects instead, which
+        is executed again after the wait; an interrupt ends that wait for good."""
         if not self.running or self._early or cycles <= 0:
             return
         pc = self.rr(A.UC_ARM_REG_PC)
-        size = self._store_size(pc)
-        if not size:
+        size = 0 if load else self._store_size(pc)
+        if not size and not load:
             return
         self._early = True
         self._early_pc = (pc, size)
         self._stall_req = True
         # interrupts run during the wait; returning to this context waits on
-        self._stall_until = self.clock.cycles + cycles
+        self._stall_until = 0 if load else self.now() + cycles
         self._stall_sp = self.rr(A.UC_ARM_REG_SP)
-        self._stall_ev = self.clock.after(cycles, self._stall_end, "stall")
+        self._stall_ev = self.clock.at(self.now() + cycles, self._stall_end, "stall")
         self.uc.emu_stop()
 
     def _stall_end(self) -> None:
         self._stall_until = 0
+        if self._skip:
+            self._end_skip()
+            self._sleeping = False
         if self._stalled:
             self._stalled = False
             self._sleeping = False
@@ -798,6 +955,9 @@ class Machine:
                 self._early_pc = None
                 if self._stop or self._reset_req or self._sleeping or self._locked:
                     return True
+                if self._skip:
+                    self._stall_req = False
+                    return True
             self.clock.advance(self.cpi)
             nxt = self.nvic.best_pending(self._exec_priority()) if self.nvic.pend_set else None
             if nxt is not None:
@@ -880,12 +1040,22 @@ class Machine:
                     target = min(target, end)
                 clock.cycles = max(clock.cycles + 1, target)
                 continue
-            self._check_interrupts()
-            if self._stop:
-                break
-            if self._locked:
-                continue
+            held = self._flash_until and self._held_by_flash()
+            if not held:
+                self._check_interrupts()
+                if self._stop:
+                    break
+                if self._locked:
+                    continue
+                held = self._flash_until and self._held_by_flash()
             nd = clock.next_deadline()
+            if held:
+                target = min(self._flash_until, nd if nd is not None else self._flash_until)
+                clock.cycles = max(clock.cycles + 1, target if end is None else min(target, end))
+                continue
+            if self._skip:
+                self._sleeping = True       # also with an interrupt pending that can't be taken now
+                self._stall_req = False
             if self._sleeping:
                 # WFI: jump to the next timed event (or end of budget)
                 target = nd if nd is not None else end
@@ -964,6 +1134,14 @@ class Machine:
                         break
                     if e.errno == UC_ERR_INSN_INVALID:
                         self._fault("undefined instruction", USAGEFAULT, 1 << 16)
+                    elif self._fetch_error is not None:
+                        addr, self._fetch_error = self._fetch_error, None
+                        self._fault(f"instruction fetch from unmapped 0x{addr:08x}", BUSFAULT, 1 << 8)   # IBUSERR
+                    elif self._bus_error is not None:
+                        # CFSR (from memory, ARMv7-M): BFARVALID and PRECISERR; stores that go through
+                        # the write buffer are reported late on the chip, without an address
+                        self.nvic.bfar, self._bus_error = self._bus_error, None
+                        self._fault(f"bus error at 0x{self.nvic.bfar:08x}", BUSFAULT, 1 << 15 | 1 << 9)
                     else:
                         self._fault(str(e))
                     clock.advance(budget)
@@ -974,7 +1152,7 @@ class Machine:
                     done = insns if not self._early else self.early_stop_cycles // cpi
                 done = min(done, insns)
                 clock.advance(max(1, done) * cpi)
-                if done >= insns or self._locked:
+                if self._locked or done >= insns and not self._early:     # early: a store may have to be stepped over
                     break
                 # stopped early: find out why
                 npc = self.rr(PC)
@@ -986,7 +1164,7 @@ class Machine:
                     self._early_pc = None
                     if self._stall_req:
                         self._stall_req = False
-                        if not self.nvic.pend_set and not self._stop and not self._reset_req:
+                        if not self.nvic.pend_set and not self._stop and not self._reset_req and not self._skip:
                             self._sleeping = self._stalled = True
                     break
                 if npc in table:
@@ -1013,8 +1191,12 @@ class Machine:
                         prev = struct.unpack("<H", self.read(npc - 2, 2))[0]
                     except UcError:
                         prev = 0
-                    if prev in (0xBF30, 0xBF20) and not self.nvic.pend_set:
-                        self._sleeping = True
+                    if prev in (0xBF30, 0xBF20):
+                        if self.strict and self.nvic.scr & 4:
+                            self.violation("power", "deep sleep", "WFI or WFE with SLEEPDEEP set: marsemu knows no STOP "
+                                           "or STANDBY mode and only sleeps")
+                        if not self.nvic.pend_set:
+                            self._sleeping = True
                 break
         if is_halt(self.stop_reason):
             self._event("halt", self.stop_reason)

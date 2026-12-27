@@ -33,6 +33,8 @@ class PlantBench:
         p._schedule = lambda: None                    # run() ticks it, not the machine's clock
         p._layout_pending = False                     # no image to read the ADC layout from
         self.pack, self.afe = p.pack, p.afe
+        for t in (p.tim8, p.tim2):                    # as the firmware sets them up: 4000 counts, PWM mode 1
+            t.regs.update({0x2C: 3999, 0x1C: 0x6060})
         p.tim8.regs.update({0x3C: int(4374 - 62 * p.arrays[0].vmp), 0x40: 0})   # both PV inputs at the MPP,
         p.tim2.regs.update({0x40: int(4374 - 62 * p.arrays[1].vmp), 0x3C: 0})   # no current limit
 
@@ -41,9 +43,8 @@ class PlantBench:
         self.plant.gpiob.regs[0x0C] = sum(1 << k for k in high)
 
     def output_ma(self, ma: float) -> None:
-        d = self.plant.dac.regs
-        d[0x00], d[0x08] = 0x10001, int(610 + (ma - 5) / 5.9)
-        d[0x14] = d[0x08]
+        for off, v in ((0x00, 0x10001), (0x08, int(610 + (ma - 5) / 5.9)), (0x14, int(610 + (ma - 5) / 5.9))):
+            self.plant.dac.write32(off, v)
 
     def afe_write(self, reg: int, *values: int) -> None:
         """Write front-end registers over its I2C protocol."""

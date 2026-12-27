@@ -54,6 +54,79 @@ def test_reaches_mqtt(name, pattern, budget):
     assert "/App/" in topic and topic.endswith("/ctrl")
 
 
+STRICT = [("b2500-HMJ-V110", f"{FW}/HMJ-2/V110/*.bin"), ("b2500-HMJ-V116", f"{FW}/HMJ-2/V116/*.bin")]
+if EXTRA:
+    STRICT += [(n.replace("/", "-"), f"{EXTRA}/**/{n}/*.bin") for n in (
+        "VNSA-0/Control/147", "VNSE3-0/Control/401", "VNSEMINI-0/Control/309", "JPLS-8H/144", "VNSE3-0/BMS/115")]
+
+
+@pytest.mark.firmware
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize("name,pattern", STRICT, ids=[c[0] for c in STRICT])
+def test_shipped_firmware_passes_strict_mode(name, pattern, seed):
+    """What works on real devices must not be refused; whatever the RAM holds at power-on."""
+    files = sorted(glob.glob(pattern, recursive=True))
+    if not files:
+        pytest.skip(f"firmware not available: {pattern}")
+    emu = Emulator(files[0], strict=True, strict_seed=seed)
+    emu.run(seconds=20)
+    assert [v for v in emu.machine.violations() if not v["note"]] == []
+    assert emu.machine.fault is None and emu.machine.reset_count == 1
+
+
+@pytest.mark.firmware
+@pytest.mark.parametrize("nth", [17, 1625])
+@pytest.mark.parametrize("version", ["V110", "V116"])
+def test_a_b2500_starts_again_after_the_power_went_during_a_flash_write(version, nth, tmp_path):
+    files = sorted(glob.glob(f"{FW}/HMJ-2/{version}/*.bin"))
+    if not files:
+        pytest.skip(f"B2500 HMJ-2 {version} not available")
+    emu = Emulator(files[0], state_dir=str(tmp_path), worn_flash=nth == 17)
+    m, flash = emu.machine, emu.machine.bus.get("FLASH")
+    start, ops, torn = flash._start, [], []
+
+    def counted(*op):
+        start(*op)
+        ops.append(op[0])
+        if len(ops) == nth:
+            m.clock.after_ms(0.06, lambda: torn.append((m.power_cut(nth), m.flash_bytes())))
+    flash._start = counted
+    emu.run(seconds=10, until=lambda: bool(torn))
+    assert torn and torn[0][0]
+    emu.save_state()
+    (tmp_path / "flash.bin").write_bytes(torn[0][1])
+    again, subs = Emulator(files[0], state_dir=str(tmp_path)), []
+    again.on("mqtt_subscribe", subs.append)
+    again.run(seconds=40, until=lambda: bool(subs))
+    assert subs and again.machine.fault is None and again.machine.reset_count == 1
+
+
+@pytest.mark.firmware
+@pytest.mark.parametrize("version", ["V110", "V116"])
+def test_a_whole_b2500_passes_strict_mode(version):
+    """With sun, an extension pack, and resets while it answers."""
+    from marsemu import B2500
+    files = sorted(glob.glob(f"{FW}/HMJ-2/{version}/*.bin"))
+    if not files:
+        pytest.skip(f"B2500 HMJ-2 {version} not available")
+    b = B2500(files[0], pv=(300, 300), extension_packs=1, control_kwargs=dict(strict=True))
+    m = b.control.machine
+    sent = []
+    m.bus.get("UART5").tx_listeners.append(lambda d: sent.append(d))
+    try:
+        b.run(20)
+        for _ in range(2):
+            n = len(sent)
+            b.run(5, until=lambda: len(sent) > n)
+            assert len(sent) > n, "the control does not talk to its pack"
+            m.request_reset("SYSRESETREQ")          # the pack answers 20 ms after a request
+            b.run(8)
+        assert m.reset_count == 3 and sent
+        assert [v for v in m.violations() if not v["note"]] == []
+    finally:
+        b.close()
+
+
 @pytest.mark.firmware
 def test_venus_mini_answers_a_two_digit_command():
     """The Venus E Mini control (an OTA image with a header, uC/OS-III) reports
@@ -197,8 +270,14 @@ def test_venus_mini_with_its_inverter_and_dcdc_firmware():
         v.run(35, until=lambda: all(st()["relays"]))
         assert st()["relays"] == [1, 1, 1], "should connect after its relay test"
         assert v.dcdc.version == 269 and v.inverter.version == 276
-        v.run(15, until=lambda: v.ac_power > 750)
-        assert 750 < v.ac_power < 900, "the phase detection's 800 W"
+        # the 800 W come up over 3 s; the control takes the first meter reading that
+        # shows them, on the way up or at the top, depending on when it polls
+        probe = []
+        v.inverter.on_reference.append(lambda want, ref: v.inverter.mode == 2 and probe.append(ref))
+        v.run(15, until=lambda: v.inverter.mode == 2)
+        assert (v.inverter.mode, v.inverter.mode_power) == (2, 800), "the phase detection's 800 W"
+        v.run(15, until=lambda: v.inverter.mode == 0)
+        assert v.inverter.mode == 0 and 500 < max(probe) < 900, "should see its power on the meter and end the probe"
         v.run(40, until=lambda: v.inverter.mode == 0 and abs(house.grid()["A"]) < 100)
         assert v.inverter.mode == 0 and abs(house.grid()["A"]) < 100, f"grid {house.grid()}"
         assert v.power.inverter.dc_power < -1.03 * v.ac_power, "the battery also covers the losses"
@@ -1228,7 +1307,11 @@ def test_b2500_holds_its_output_while_a_detecting_battery_reports_discharge():
     connect_house(b, house, meter=meter)
     configure_self_consumption(b)
     try:
-        b.run(120)                  # well past its phase detection and settling
+        b.run(100)
+        settled = 0                 # past its phase detection, which may fail once and run again
+        while settled < 3 and b.time < 260:
+            b.run(10)
+            settled = settled + 1 if abs(house.grid()["A"]) < 15 else 0
         assert abs(house.grid()["A"]) < 15, f"never covered the load: {b.status()}"
         steady = b.ac_power
         # a reply that keeps asking for 100 W more, with a detecting battery discharging
@@ -1255,7 +1338,11 @@ def test_ui_session_b2500_steers_and_logs_every_bus():
     s.start()
     try:
         deadline = time.time() + 600
-        while s.read()["snapshot"]["t"] < 80 and time.time() < deadline:
+        # the phase detection may fail once (the firmware loses a module message and with it
+        # the meter for 15 s); the setup then selects the mode again
+        settled = 0
+        while (t := s.read()["snapshot"]["t"]) < 240 and settled < 10 and time.time() < deadline:
+            settled = settled + 1 if t > 80 and abs(s.read()["snapshot"]["grid"]) < 60 else 0
             time.sleep(0.5)
         r = s.read()
     finally:

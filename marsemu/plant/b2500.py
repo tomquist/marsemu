@@ -22,7 +22,10 @@ Read from the firmware (HMA V232):
 * The PV converters are analog controllers whose references are filtered
   PWM (36 kHz): the PV voltage setpoint (MPPT) ``CCR = 4374 - 0.062 * mV``
   (TIM8 CH3 / TIM2 CH4) and a current limit ``CCR = 4224 - 0.2793 * mA``
-  (TIM8 CH4 / TIM2 CH3).
+  (TIM8 CH4 / TIM2 CH3).  Those lines hold for the firmware's auto-reload value
+  of 3999 (PWM mode 1, active high); what the controllers see is the duty cycle.
+  It ends at 100 %: a CCR above 4000, as the firmware writes for a limit of 0 A
+  (4224), leaves 0.8 A.
 * The outputs are current sources whose reference is the DAC, in the units of
   the current-sense ADC: ``DAC = zero + (mA - 5) / 5.9``; 0xFFA switches the
   output off.  The firmware either steps that current to reach a power target
@@ -157,7 +160,8 @@ class PvConverter:
         self.i_lim = 0.0
         self.enabled = False
 
-    def set_refs(self, ccr_v: int, ccr_i: int) -> None:
+    def set_refs(self, ccr_v: float, ccr_i: float) -> None:
+        """The references as duty cycles in counts of 4000."""
         self.v_ref = max(0.0, (4374 - ccr_v) * 500 / 31 / 1000)
         self.i_lim = max(0.0, (4224 - ccr_i) / 0.2793 / 1000)
 
@@ -479,6 +483,7 @@ class ExtensionPack:
         from ..b2500bus import FrameParser
         self.emu, self.index, self.pack = emu, index, pack
         self.uart = emu.machine.bus.get(uart)
+        self.uart.line_baud = 9600
         self.parser = FrameParser()
         self.answered = 0
         #: False: unplugged; it neither answers nor carries current
@@ -592,6 +597,7 @@ class B2500Plant:
         if not set_b2500_soc(emu, self.pack.soc * 100):
             log.warning("no settings record to put the pack's SOC in: the firmware starts from its own idea of it, "
                         "not from %.0f %%", self.pack.soc * 100)
+        m.bus.get("UART5").line_baud = 9600             # the pack bus, on every version (see b2500bus)
         self.ext = [ExtensionPack(emu, k + 1, p) for k, p in enumerate(self.ext_packs)]
         self.afe = Sh367309(protection=afe_protection)
         self._afe_t = 0.0
@@ -627,7 +633,6 @@ class B2500Plant:
         self.tim8 = m.bus.get("TIM8")
         self.tim2 = m.bus.get("TIM2")
         self.dac = m.bus.get("DAC")
-        self.dac.handled = (0x00, 0x08, 0x14)       # CTRL and the two outputs, see _read_refs
         self.gpiob = m.bus.get("GPIOB")
         self.dt = 0.01
         self._schedule()
@@ -703,24 +708,75 @@ class B2500Plant:
         log.info("B2500 ADC layout: %s; PV current %s mA/count",
                  ", ".join(f"{k}={a}:{c}" for k, (a, c) in sorted(layout.items())), self.pv_i_ma)
 
+    #: full scale of the references: the counts per PWM period the firmware uses (auto-reload 3999)
+    PWM_COUNTS = 4000
+    #: slowest PWM that the references' filters are taken to smooth, Hz (assumed; the firmware uses 36 kHz)
+    PWM_MIN_HZ = 1000
+
+    def _no_pwm(self, tim, outputs: int) -> Optional[str]:
+        """Why channels 3 and 4 of ``tim`` give no references, or None."""
+        r = tim.regs
+        if not self.m.bus.gate.enabled(tim.name):
+            return "no clock"
+        if outputs and not tim.read32(0x44) & outputs:
+            return "outputs off"
+        if r.get(0x20, 0) >> 8 & 0x11 != 0x11:
+            return "channels off"
+        mode = r.get(0x1C, 0)
+        if mode & 0x303:
+            return "channels are inputs"
+        if not mode & 0x40 or not mode & 0x4000:        # OCxMD 0-3; 4 and 5 force a level
+            return "no PWM mode"
+        if not mode & 0x2020:                           # both forced: the counter does not matter
+            return None
+        if not r.get(0x00, 0) & 1:
+            return "counter off"
+        if not tim._top():
+            return "auto-reload is 0"
+        hz = self.m.clock.hz / (tim.period() * (1 + tim.centre))
+        return f"a PWM of {hz:.3g} Hz" if hz < self.PWM_MIN_HZ else None
+
+    def _check_pins(self) -> None:
+        """Strict mode: a converter gets its enable and its references only from pins and
+        blocks that are set up; the registers behind them are not enough."""
+        gb = self.gpiob
+        pwm = [("TIM8", self._no_pwm(self.tim8, 0x8000)), ("TIM2", self._no_pwm(self.tim2, 0))]
+        for k, c in enumerate(self.pv):
+            if c.enabled and pwm[k][1]:
+                self.m.violation("power stage", f"pv{k}", f"PV converter {k + 1} is on, but {pwm[k][0]} gives it no "
+                                 f"references ({pwm[k][1]})")
+                c.enabled = False
+        pins = [(6, "PV converter 1"), (7, "PV converter 2"), (14, "output"), (15, "output")]
+        for pin, what in pins + ([(12, "pass-through")] if self.v1 else []):
+            if gb.pin_out(pin) and not self._pin(pin):
+                self.m.violation("power stage", f"pb{pin}", f"PB{pin} ({what}) is set, but is no output")
+
+    def _pin(self, pin: int) -> bool:
+        """Whether the MCU switches on what hangs on PB``pin``."""
+        gb = self.gpiob
+        if self.m.strict and (not gb.mode(pin) & 3 or gb.mode(pin) & 8):      # an input, or driven by a peripheral
+            return False
+        return bool(gb.pin_out(pin))
+
     def _read_refs(self) -> None:
-        t8, t2 = self.tim8.regs, self.tim2.regs
-        self.pv[0].set_refs(t8.get(0x3C, 4374), t8.get(0x40, 4224))
-        self.pv[1].set_refs(t2.get(0x40, 4374), t2.get(0x3C, 4224))
+        t8, t2, full = self.tim8.pwm_duty, self.tim2.pwm_duty, self.PWM_COUNTS
+        self.pv[0].set_refs(t8(3) * full, t8(4) * full)
+        self.pv[1].set_refs(t2(4) * full, t2(3) * full)
         d = self.dac.regs
         en = d.get(0x00, 0)
-        self.out[0].set_dac(d.get(0x08, 0) if en & 1 else 0)
-        self.out[1].set_dac(d.get(0x14, 0) if en & 0x10000 else 0)
-        gb = self.gpiob
+        self.out[0].set_dac(d.get(0x2C, 0) if en & 1 else 0)         # DATO1, DATO2
+        self.out[1].set_dac(d.get(0x30, 0) if en & 0x10000 else 0)
         for k in range(2):
-            self.pv[k].enabled = bool(gb.pin_out(6 + k))       # PB6/PB7: PV converters
+            self.pv[k].enabled = self._pin(6 + k)       # PB6/PB7: PV converters
         if self.v1:
-            self.out[0].battery_on = bool(gb.pin_out(15))      # PB15: battery to output 1
-            self.out[1].battery_on = bool(gb.pin_out(14))      # PB14: battery to output 2
-            self.out[1].passthrough = self.arrays[1] if gb.pin_out(12) else None   # PB12: PV2 to output 2
+            self.out[0].battery_on = self._pin(15)      # PB15: battery to output 1
+            self.out[1].battery_on = self._pin(14)      # PB14: battery to output 2
+            self.out[1].passthrough = self.arrays[1] if self._pin(12) else None   # PB12: PV2 to output 2
         else:
             for k in range(2):
-                self.out[k].enabled = bool(gb.pin_out(14 + k))     # PB14/PB15: outputs
+                self.out[k].enabled = self._pin(14 + k)     # PB14/PB15: outputs
+        if self.m.strict:
+            self._check_pins()
 
     def _measure(self, afe: Sh367309) -> None:
         self._sense(afe)

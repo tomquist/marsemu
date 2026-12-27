@@ -58,9 +58,38 @@ def test_mqtt_flow_and_inline_publish():
     f.on_tx(b'AT+QMTPUB=0,0,0,0,"x/device/1/ctrl",%d,"' % len(payload) + payload + b'"\r\n')
     assert pubs == [("x/device/1/ctrl", payload)]
     u.rx.clear()
-    assert f.mqtt_deliver("x/App/1/ctrl", b"cd=1")
+    commands = []
+    f.on("mqtt_message", lambda t, p: commands.append((t, p)))
+    assert f.mqtt_deliver("x/App/1/ctrl", b"cd=1") and not f.mqtt_deliver("other", b"x")
     m.advance(0.1)
-    assert b'+QMTRECV: 0,0,"x/App/1/ctrl",4,"cd=1"' in u.rx
+    assert b'+QMTRECV: 0,0,"x/App/1/ctrl",4,"cd=1"' in u.rx and commands == [("x/App/1/ctrl", b"cd=1")]
+
+
+def test_after_a_reset_only_bytes_on_the_line_are_waited_for():
+    m = Machine()
+    n32g45x.build(m)
+    f, u = Fc41d(m, Network(), Fc41dConfig()), FakeUart()
+    f.attach(u)
+    f.send(b"x" * 2000, 0)                                  # 174 ms at 115200 baud
+    f._mqtt_recv_next_ms = 8000.0                           # messages waited, too
+    f.reset_state()
+    f.send_after_reply(b"URC", 0)
+    m.advance(0.170)
+    assert b"URC" not in u.rx
+    m.advance(0.02)
+    assert b"URC" in u.rx and f._mqtt_recv_next_ms == 0
+
+
+def test_output_that_a_reset_discards_holds_nothing_up():
+    m = Machine()
+    n32g45x.build(m)
+    f, u = Fc41d(m, Network(), Fc41dConfig()), FakeUart()
+    f.attach(u)
+    f.send(b"x" * 65536)
+    f.reset_state()
+    f.on_tx(b"AT\r\n")
+    m.advance(0.5)
+    assert b"OK" in u.rx and b"x" not in u.rx
 
 
 
@@ -255,6 +284,22 @@ def test_mqtt_message_waits_for_a_command_reply_to_leave_the_uart():
     reply_end = max(t + len(d) * 10_000 / 115200 for t, d in log if b"QMTRECV" not in d)
     (t_recv,) = [t for t, d in log if b"+QMTRECV" in d]
     assert t_recv >= reply_end + f.cfg.urc_gap_ms - 0.01
+
+
+def test_a_message_waits_for_a_long_answer_without_a_reply_delay_too():
+    m = Machine()
+    n32g45x.build(m)
+    f, u = Fc41d(m, Network(), Fc41dConfig(reply_ms=0)), FakeUart()
+    f.attach(u)
+    f.send(b"x" * 2000)
+    f.send(b"OK")
+    assert len(u.rx) == 2002
+    f.send_after_reply(b"message", 0)
+    line = 2002 * 10_000 / 115200
+    m.advance((line + f.cfg.urc_gap_ms - 1) / 1000)
+    assert len(u.rx) == 2002
+    m.advance(0.002)
+    assert u.rx.endswith(b"message")
 
 
 class _Broker:

@@ -25,7 +25,10 @@ def add_debug_options(p) -> None:
                    "HMJ-2 for builds for the HMJ board, else the profile's)")
     g.add_argument("--uid", help="MCU unique ID as 24 hex digits (default: derived from the image)")
     g.add_argument("--gdb", metavar="PORT", type=int, help="halt at reset and serve the GDB remote protocol")
-    g.add_argument("--no-watchdog", action="store_true", help="IWDG expiry does not reset (handy when debugging)")
+    g.add_argument("--no-watchdog", action="store_true", help="a watchdog that expires does not reset (handy when debugging)")
+    g.add_argument("--lsi-hz", type=int, metavar="HZ",
+                   help="frequency of the MCU's low-speed oscillator, which clocks the watchdog (default 40000; the "
+                        "N32G45x's datasheet allows 30000 to 60000; Cortex-M images only)")
     g.add_argument("--inject", action="append", default=[], metavar="T:TOPIC=PAYLOAD",
                    help="at virtual second T deliver an MQTT message, e.g. '30:+/App/+/ctrl=cd=1' "
                         "(+ in the topic is replaced by the firmware's subscription)")
@@ -37,6 +40,17 @@ def add_debug_options(p) -> None:
                         "value, e.g. 0x20001234:2 (LEN default 4; Cortex-M images only)")
     g.add_argument("--report-unmodelled", action="store_true",
                    help="list at exit what the firmware used that is not modelled (also with -v; Cortex-M images only)")
+    g.add_argument("--strict", action="store_true",
+                   help="refuse what the chip refuses (accesses to missing memory, peripherals without a clock, wrong "
+                        "baud rates, ...), list it at exit and exit with 3 (N32G45x boards)")
+    g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",
+                   help="with --strict: another random content of the RAM at power-on")
+    g.add_argument("--worn-flash", action="store_true",
+                   help="programming and erasing the MCU's flash takes the datasheet's longest time, as after 10000 "
+                        "erases, instead of the typical one (Cortex-M images only)")
+    g.add_argument("--latency-seed", type=int, metavar="SEED",
+                   help="vary the response times of the network's HTTP servers and of the built-in meter at random "
+                        "(default: always the same)")
 
 
 def emulator_options(args) -> dict:
@@ -46,6 +60,14 @@ def emulator_options(args) -> dict:
         out["uid"] = bytes.fromhex(args.uid)
     if args.device_type:
         out["device_type"] = args.device_type
+    if args.latency_seed is not None:
+        out["latency_seed"] = args.latency_seed
+    if args.lsi_hz is not None:
+        out["lsi_hz"] = args.lsi_hz
+    if args.worn_flash:
+        out["worn_flash"] = True
+    if args.strict:
+        out.update(strict=True, strict_seed=args.strict_seed)
     return out
 
 
@@ -181,7 +203,8 @@ class DebugTools:
         from .analysis.gdbstub import GdbServer
         GdbServer(self.emu, self.args.gdb, sim=sim).serve()
 
-    def finish(self) -> None:
+    def finish(self) -> int:
+        """Write and print the results; returns the exit code: 3 if strict mode found something."""
         if self.coverage:
             self.coverage.save(self.args.coverage)
         if self.tracer:
@@ -195,3 +218,13 @@ class DebugTools:
             print("not modelled, but used by the firmware:" if lines else "nothing unmodelled was used")
             for line in lines:
                 print("  " + line, flush=True)
+        if not self.args.strict:
+            return 0
+        all_ = self.emu.machine.violations()
+        found = [v for v in all_ if not v["note"]]
+        print("strict: would not work on the chip:" if found else "strict: nothing found (this is no proof that it "
+              "works on a device)")
+        for v in found + [v for v in all_ if v["note"]]:
+            print(f"  {'note' if v['note'] else v['kind']}: {v['text']}, first at t={v['t']:.3f} pc=0x{v['pc']:08x}"
+                  + (f", {v['count']} times" if v["count"] > 1 else ""), flush=True)
+        return 3 if found else 0

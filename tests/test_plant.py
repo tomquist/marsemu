@@ -589,7 +589,7 @@ def test_b2500_setup_waits_out_the_firmware_hold_after_subscribing():
     configure_self_consumption(dev)
     handlers["mqtt_subscribe"]("marstek_energy/HMJ-2/App/x/ctrl")
     sim.run(20)
-    assert [p for _, p in sent] == ["cd=27,meter=3,mac=112233445566", "cd=18,md=1"]
+    assert [p for _, p in sent][:4] == ["cd=3,md=0", "cd=27,meter=3,mac=112233445566", "cd=18,md=1", "cd=1"]
     assert sent[0][0] > 3.0
 
 

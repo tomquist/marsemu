@@ -99,6 +99,10 @@ def test_writes_and_notifications_travel_as_messages():
         assert kind == 1
         assert json.loads(info) == {"type": "device", "name": "MST_VNSE3_0002", "advertising": True,
                                     "mac": "c8:47:8c:00:00:02", "services": ["ff00"]}
+        for _ in range(50):                             # the device info goes out before that
+            if module.connected:
+                break
+            time.sleep(0.02)
         assert module.connected
         frame = bytes.fromhex("7305230356")
         c.send(frame)

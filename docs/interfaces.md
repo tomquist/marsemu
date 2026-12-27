@@ -228,7 +228,7 @@ models, so it can clear flags as on the chip; `monitor regs` changes nothing. Gh
 attach as GDB clients too.
 
 The whole-device commands except `hmi` take `--gdb` as well, along with
-`--trace-mmio`, `--trace-irq`, `--coverage`, `--watch`, `--inject`, `--no-watchdog`, `--uid`,
+`--trace-mmio`, `--trace-irq`, `--coverage`, `--watch`, `--inject`, `--no-watchdog`, `--lsi-hz`, `--uid`,
 `--device-type` and `--report-unmodelled`:
 
 ```bash

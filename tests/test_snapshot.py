@@ -47,6 +47,7 @@ def test_snapshot_changes_nothing(build):
 
 def test_snapshot_shows_what_the_cpu_would_read():
     m = n32()
+    m.bus.get("GPIOB").write32(0x04, 4 << 4 * 6)        # an input: analog after a reset, which reads 0
     m.bus.get("GPIOB").set_input(14, 1)
     tim = m.bus.get("TIM8")
     tim.write32(0x2C, 999)

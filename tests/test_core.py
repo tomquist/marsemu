@@ -126,6 +126,8 @@ def test_dma_push_many_matches_single_pushes():
     from marsemu.periph.n32g45x import DmaChannel
 
     class Mem:
+        strict = False
+
         def __init__(self):
             self.bytes = {}
 
@@ -134,7 +136,7 @@ def test_dma_push_many_matches_single_pushes():
                 self.bytes[a + i] = b
 
     class Dma:
-        name = "DMA"
+        name, N32 = "DMA", True
 
         def __init__(self):
             self.regs, self.m, self.irq_checks = {}, Mem(), []
@@ -198,6 +200,7 @@ def test_timers_run_at_their_apb_clock():
     for t in (t6, t1):
         t.write32(0x28, 1)
         t.write32(0x2C, 35999)
+        t.write32(0x14, 1)                    # UDGN: the prescaler takes effect
     assert t6.period() == 144_000 and t1.period() == 72_000
     m.bus.write(0x40021004, 0)                # undivided APBs: timers at HCLK
     assert t6.period() == 72_000

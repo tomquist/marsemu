@@ -32,3 +32,160 @@ def test_mode_is_sent_again_until_the_device_answers():
     assert _device(0.0) == ["cd=2,md=0"]
     assert _device(5.0) == ["cd=2,md=0"] * 2
     assert _device(1e9) == ["cd=2,md=0"] * 4
+
+
+def _b2500(answer, user=None, lost=lambda sent: False):
+    """Set up a stand-in B2500 whose status is ``answer(commands so far)``; the commands and messages.
+    ``user(command, send)`` sees every command of the setup and may send its own."""
+    from marsemu.plant.b2500 import B2500
+    from marsemu.plant.cosim import CoSim
+    sim, handlers, sent, said = CoSim(), {}, [], []
+
+    def inject(topic, cmd):
+        sent.append(cmd)
+        if lost(sent):
+            return
+        handlers["mqtt_message"](topic, cmd.encode())
+        if user and not topic == "user":
+            user(cmd, lambda c, dt: sim.after(dt, lambda: inject("user", c)))
+        if cmd == "cd=1":
+            handlers["mqtt_publish"]("dev", answer(sent).encode())
+    dev = B2500.__new__(B2500)
+    dev.sim, dev.plant = sim, SimpleNamespace(v1=False)
+    dev.control = SimpleNamespace(image=b"meter=", on=lambda k, fn: handlers.setdefault(k, fn), mqtt_inject=inject)
+    configure_self_consumption(dev, say=said.append)
+    handlers["mqtt_subscribe"]("ctrl")
+    sim.run(300)
+    return sent, said
+
+
+def test_b2500_commands_are_sent_again_until_the_status_shows_them():
+    sent, _ = _b2500(lambda s: "cs=0,md=1,c1=4" if s.count("cd=18,md=1") >= 3 else "cs=1,md=0,c1=0")
+    assert sent.count("cd=3,md=0") == sent.count("cd=18,md=1") == 3
+    sent, said = _b2500(lambda s: "cs=1,md=1,c1=4")             # still charges first
+    assert sent.count("cd=3,md=0") == 6 and "did not take" in said[-1]
+
+
+def test_a_failed_b2500_phase_detection_is_reported_and_started_again():
+    sent, said = _b2500(lambda s: f"cs=0,md=1,c1={4 if 'cd=18,md=0' in s else 11}")
+    assert sent.count("cd=18,md=0") == 1 and any("phase detection failed" in x for x in said)
+    sent, said = _b2500(lambda s: "cs=0,md=1,c1=11")
+    assert sent.count("cd=18,md=0") == 2 and "again: the outputs stay off" in said[-1]
+
+
+def test_a_mode_chosen_during_the_restart_of_the_detection_counts():
+    def user(cmd, send):
+        if cmd == "cd=18,md=0":
+            send(chosen, 3.0)
+    for chosen, starts in (("cd=18,md=0,x=1", 1), ("cd=1", 2)):         # a mode; a mere status request
+        sent, _ = _b2500(lambda s: f"cs=0,md={0 if chosen in s and starts == 1 else 1},c1="
+                                   f"{4 if 'cd=18,md=0' in s else 11}", user)
+        assert sent.count("cd=18,md=1") == starts and sent.count("cd=18,md=0") == 1
+
+
+def test_a_mode_chosen_before_the_failure_is_noticed_counts():
+    def user(cmd, send):
+        if cmd == "cd=1" and not user.done:
+            user.n += 1
+            if user.n == 2:                                 # the first status of the watch, c1=11
+                user.done = True
+                send("cd=18,md=0,x=1", 3.0)
+    user.n, user.done = 0, False
+    sent, _ = _b2500(lambda s: "cs=0,md=1,c1=11", user)
+    assert "cd=18,md=0,x=1" in sent and "cd=18,md=0" not in sent and sent.count("cd=18,md=1") == 1
+
+
+def test_a_mode_chosen_while_the_setup_repeats_its_commands_counts():
+    def user(cmd, send):
+        if cmd == "cd=18,md=1" and not user.done:
+            user.done = True
+            send("cd=18,md=0", 1.0)
+    user.done = False
+    sent, said = _b2500(lambda s: "cs=1,md=0", user)
+    assert sent.count("cd=18,md=1") == sent.count("cd=3,md=0") == 1 and "someone else" in said[-1]
+
+
+def test_the_meter_command_does_not_reset_a_mode_chosen_just_before():
+    def user(cmd, send):
+        if cmd == "cd=3,md=0":
+            send("cd=18,md=1", 1.0)
+    sent, _ = _b2500(lambda s: "cs=1,md=0", user)
+    assert sent == ["cd=3,md=0", "cd=18,md=1", "cd=1"]
+
+
+def test_a_lost_command_of_the_setup_does_not_hide_the_same_one_of_the_user():
+    def user(cmd, send):
+        if cmd == "cd=1" and not user.sent:
+            user.sent = True
+            send("cd=18,md=0", 59.0)                        # soon after the setup's own, which got lost
+    user.sent = False
+    sent, _ = _b2500(lambda s: "cs=0,md=1,c1=11", user, lambda s: s[-1] == "cd=18,md=0" and s.count(s[-1]) == 1)
+    assert sent.count("cd=18,md=0") == 2 and sent.count("cd=18,md=1") == 1
+
+
+def test_a_b2500_without_a_detection_state_is_left_alone():
+    sent, _ = _b2500(lambda s: "cs=0,md=1")
+    assert "cd=18,md=0" not in sent and sent.count("cd=1") <= 16
+
+
+def test_latency_varies_only_with_a_seed():
+    from marsemu.core.machine import Machine
+    from marsemu.fc41d.module import Fc41d, Fc41dConfig
+    from marsemu.fc41d.net import Network
+    from marsemu.periph import n32g45x
+    m = Machine()
+    n32g45x.build(m)
+
+    def trips(seed):
+        f = Fc41d(m, Network(), Fc41dConfig(latency_seed=seed))
+        return [f.round_trip_ms(300) for _ in range(5)]
+    assert trips(None) == [300] * 5
+    assert trips(1) == trips(1) != trips(2) and all(90 <= t <= 1200 for t in trips(1))
+
+
+def test_a_lost_meter_command_is_sent_again():
+    sent, _ = _b2500(lambda s: f"cs=0,md=1,ct_t={3 if s.count('cd=27,meter=3,mac=112233445566') > 1 else 7},c1=4")
+    assert sent.count("cd=27,meter=3,mac=112233445566") == 2
+
+
+def test_a_mode_someone_else_chose_is_left_alone():
+    def answer(s):
+        answer.n += 1
+        return "cs=0,md=1,c1=8" if answer.n < 3 else "cs=0,md=0,c1=11"
+    answer.n = 0
+    sent, _ = _b2500(answer)
+    assert "cd=18,md=0" not in sent and sent.count("cd=18,md=1") == 1
+
+
+def _module():
+    from marsemu.core.machine import Machine
+    from marsemu.fc41d.module import Fc41d, Fc41dConfig
+    from marsemu.fc41d.net import Network
+    from marsemu.periph import n32g45x
+    m = Machine()
+    n32g45x.build(m)
+    f, out = Fc41d(m, Network(), Fc41dConfig()), []
+    f.attach(SimpleNamespace(inject=lambda d: out.append((m.clock.ms, bytes(d)))))
+    f.powered = True
+
+    def wait(ms):
+        m.clock.advance(m.clock.ms_to_cycles(ms))
+        m.clock.run_due()
+    return f, out, wait
+
+
+def test_the_module_answers_a_publish_slowly_and_everything_else_after_it():
+    from marsemu.fc41d.module import Socket
+    f, out, wait = _module()
+    f.sockets[1] = Socket(1, "UDP SERVICE", "", 0, 5, 1)
+    with f._answering("QMTPUB"):
+        f.ok()
+    f.command("AT+QVERSION")
+    f.socket_received(1, b"data", ("192.168.1.2", 5))
+    f.socket_closed(1)
+    for _ in range(400):
+        wait(0.5)
+    text = [d for _, d in out]
+    assert abs(out[0][0] - 36) < 1 and text[0] == b"\r\nOK\r\n"
+    assert b"+QVERSION" in text[1] and text[2] == b"\r\nOK\r\n" and b'"recv"' in text[3] and b'"closed"' in text[4]
+    assert out[3][0] - out[2][0] >= 6

@@ -631,8 +631,8 @@ class B2500Session(DeviceSession):
         return {
             "TIM8_CCR3": t8.get(0x3C, 0), "TIM8_CCR4": t8.get(0x40, 0),
             "TIM2_CCR4": t2.get(0x40, 0), "TIM2_CCR3": t2.get(0x3C, 0),
-            "DAC_DHR12R1": dac.get(0x08, 0) if en & 1 else None,
-            "DAC_DHR12R2": dac.get(0x14, 0) if en & 0x10000 else None,
+            "DAC_DATO1": dac.get(0x2C, 0) if en & 1 else None,
+            "DAC_DATO2": dac.get(0x30, 0) if en & 0x10000 else None,
         }
 
     def _device_snapshot(self) -> dict:

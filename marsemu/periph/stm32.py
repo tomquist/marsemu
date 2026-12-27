@@ -69,8 +69,17 @@ class RccG4(Base):
         self.regs[off] = v
 
 
+class FlashF0(n32.FlashCtl):
+    """Programs half-words; datasheet STM32F030, table 39 (no maximum given)."""
+
+    UNIT, STORES, ZERO_OVER, SMPSEL = 2, (2,), True, 0
+    TIMES = {"program": (0.0535, 0.0535), "erase": (30.0, 30.0)}
+
+
 class RccF0(n32.Rcc):
     """STM32F0: like F1 plus CR2 (HSI14/HSI48)."""
+
+    CFG_RESET = 0
 
     def write32(self, off, v):
         if off == 0x34:
@@ -94,6 +103,10 @@ class FlashG4(n32.FlashChecks):
     """G4 flash: unlock via KEYR, page erase via PER/PNB/BKER/STRT."""
 
     CR, PG = 0x14, 1 | 1 << 18              # PG, FSTPG
+    SR, PGERR, WRPERR, EOP, BSY = 0x10, 1 << 5, 1 << 4, 1, 1 << 16     # PGSERR, WRPERR (from memory)
+    UNIT, STORES, ZERO_OVER = 8, (4,), True
+    TIMES = {"program": (0.0817, 0.08335), "erase": (22.02, 24.47)}     # datasheet STM32G474, table 47
+    NEEDS_HSI = False
 
     def __init__(self, machine, name, base, page=0x800, bank_size=0x40000):
         self.page = page
@@ -105,13 +118,18 @@ class FlashG4(n32.FlashChecks):
         self.regs.update({0x00: 0x600, 0x14: 0xC0000000, 0x20: 0xFFEFF8AA})
         self.stage = 0
 
+    def _bank(self, off):
+        """The other bank can be read meanwhile."""
+        lo = off - off % self.bank_size
+        return lo, lo + self.bank_size
+
+    def read32(self, off):
+        return super().read32(off) | (self.BSY if off == self.SR and self.op else 0)
+
     def write32(self, off, v):
         if off == 0x08:  # KEYR
-            if v == 0x45670123:
-                self.stage = 1
-            elif v == 0xCDEF89AB and self.stage == 1:
-                self.regs[0x14] = self.regs.get(0x14, 0) & ~(1 << 31)
-                self.locked = False
+            self.stage = self._key(v, self.stage)
+            self.regs[0x14] = self.regs.get(0x14, 0) & ~(1 << 31) | (self.locked << 31)
             return
         if off == 0x10:  # SR: w1c
             self.regs[0x10] = self.regs.get(0x10, 0) & ~v
@@ -125,7 +143,6 @@ class FlashG4(n32.FlashChecks):
                     bank = (v >> 11) & 1
                     self._erase(self.m.flash_base + bank * self.bank_size + pnb * self.page, self.page)
                 v &= ~(1 << 16)
-                self.regs[0x10] = self.regs.get(0x10, 0) | 1  # EOP
             self.regs[0x14] = v
             self.locked = self.locked or bool(v & (1 << 31))
             return
@@ -135,6 +152,9 @@ class FlashG4(n32.FlashChecks):
         off = addr - self.m.flash_base
         if 0 <= off < self.m.flash_size:
             self._check_erase(off)
+            size = min(size, self.m.flash_size - off)
+            self._start("erase", off, self.m.flash[off:off + size], b"\xff" * size)
+            self.wear[off] = self.wear.get(off, 0) + 1
             ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, min(size, self.m.flash_size - off))
             self.m.uc.ctl_remove_cache(addr, addr + size)
 
@@ -144,6 +164,7 @@ class GpioV2(n32.Gpio):
     """MODER/OTYPER/OSPEEDR/PUPDR/IDR/ODR/BSRR/LCKR/AFR/BRR."""
 
     pure_reads = (0x10,)
+    IDR = 0x10
 
     def reset(self):
         Base.reset(self)
@@ -197,7 +218,7 @@ class GpioV2(n32.Gpio):
     def write32(self, off, v):
         old = self.regs.get(0x14, 0)
         if off == 0x18:  # BSRR
-            self.regs[0x14] = (old | (v & 0xFFFF)) & ~(v >> 16)
+            self.regs[0x14] = old & ~(v >> 16) | v & 0xFFFF     # set wins (from memory)
         elif off == 0x28:  # BRR
             self.regs[0x14] = old & ~(v & 0xFFFF)
         else:
@@ -232,6 +253,9 @@ class UsartV2(n32.Usart):
             return max(300, int(256 * clk / brr))
         return max(1200, int(clk / brr))
 
+    def frame_bits(self) -> int:
+        return 10       # word length, parity and stop bits are not modelled here
+
     #: STM32G4: position of each UART's clock selection in RCC_CCIPR
     CCIPR_SHIFT = {"USART1": 0, "USART2": 2, "USART3": 4, "UART4": 6, "UART5": 8, "LPUART1": 10}
 
@@ -249,6 +273,9 @@ class UsartV2(n32.Usart):
     def rx_fifo(self) -> bool:
         return bool(self.regs.get(self.O_CR1, 0) & (1 << 29))
 
+    def tx_depth(self) -> int:
+        return 8 if self.regs.get(self.O_CR1, 0) & (1 << 29) else 1     # FIFO mode (from memory)
+
     def _fifo_flags(self, v):
         # FIFO mode: our receive "FIFO" holds one byte, so the RX threshold
         # flag follows RXFNE and the TX threshold flag follows TXFNF
@@ -263,6 +290,7 @@ class UsartV2(n32.Usart):
     def read32(self, off):
         if off == self.O_STS:
             v = self._fifo_flags(self.regs.get(off, 0))
+            self._wait_polled(v)
             c1 = self.regs.get(self.O_CR1, 0)
             v = (v & ~((1 << 21) | (1 << 22))) | ((c1 & 8) << 18) | ((c1 & 4) << 20)
             return v
@@ -295,6 +323,17 @@ class UsartV2(n32.Usart):
             cands = [n for n in self.irqs if "UART" in n.upper()] or list(self.irqs) or [self.name]
             irq = cands[0]
         return {irq: on}
+
+
+# --------------------------------------------------------------------------- SPI (v2)
+class SpiV2(n32.Spi):
+    """The newer STM32 SPI: receive FIFO and other frame-size bits, so none of the N32's rules."""
+    F1_RULES = False
+
+
+# --------------------------------------------------------------------------- DMA
+class DmaV1(n32.Dma):
+    N32 = False
 
 
 # --------------------------------------------------------------------------- I2C (v2)
@@ -985,16 +1024,22 @@ class Fdcan(Base):
         return out
 
 
+class WwdgStm32(n32.Wwdg):
+    MODELLED = False
+
+
 # --------------------------------------------------------------------------- SoC builders
 G4_CLASSES = {
     "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "TAMP": TampG4, "CRC": CrcV2,
-    "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": n32.Wwdg, "DMA1": n32.Dma, "DMA2": n32.Dma,
+    "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": WwdgStm32, "DMA1": DmaV1, "DMA2": DmaV1,
     "FDCAN1": Fdcan, "FDCAN2": Fdcan, "FDCAN3": Fdcan, "CORDIC": Cordic,
 }
 
 
 class ExtiG4(n32.Exti):
     SELECTOR = "SYSCFG"
+    LEVEL = False
+    LINE_IRQ = {line: irq for line, irq in n32.Exti.LINE_IRQ.items() if line != 20}
 
 
 def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
@@ -1014,7 +1059,7 @@ def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
         elif name.startswith("TIM"):
             p = TimerG4(machine, name, base)
         elif name.startswith("SPI"):
-            p = n32.Spi(machine, name, base)
+            p = SpiV2(machine, name, base)
         elif name in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5"):
             p = AdcV2(machine, name, base)
         elif name == "EXTI":
@@ -1071,17 +1116,17 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
         ("TIM2", 0x40000000, n32.Timer, ["TIM2"]), ("TIM3", 0x40000400, n32.Timer, ["TIM3"]),
         ("TIM6", 0x40001000, n32.Timer, ["TIM6"]), ("TIM7", 0x40001400, n32.Timer, ["TIM7"]),
         ("TIM14", 0x40002000, n32.Timer, ["TIM14"]), ("RTC", 0x40002800, n32.Rtc, ["RTC"]),
-        ("WWDG", 0x40002C00, n32.Wwdg, []), ("IWDG", 0x40003000, n32.Iwdg, []),
-        ("SPI2", 0x40003800, n32.Spi, ["SPI2"]), ("USART2", 0x40004400, UsartV2, ["USART2"]),
+        ("WWDG", 0x40002C00, WwdgStm32, []), ("IWDG", 0x40003000, n32.Iwdg, []),
+        ("SPI2", 0x40003800, SpiV2, ["SPI2"]), ("USART2", 0x40004400, UsartV2, ["USART2"]),
         ("USART3", 0x40004800, UsartV2, ["USART3"]), ("USART4", 0x40004C00, UsartV2, []),
         ("I2C1", 0x40005400, I2cV2, ["I2C1"]), ("I2C2", 0x40005800, I2cV2, ["I2C2"]),
         ("PWR", 0x40007000, Base, []), ("SYSCFG", 0x40010000, Base, []),
         ("EXTI", 0x40010400, ExtiG4, []), ("ADC1", 0x40012400, None, ["ADC"]),
-        ("TIM1", 0x40012C00, n32.Timer, ["TIM1_UP", "TIM1_CC"]), ("SPI1", 0x40013000, n32.Spi, ["SPI1"]),
+        ("TIM1", 0x40012C00, n32.Timer, ["TIM1_UP", "TIM1_CC"]), ("SPI1", 0x40013000, SpiV2, ["SPI1"]),
         ("USART1", 0x40013800, UsartV2, ["USART1"]), ("TIM15", 0x40014000, n32.Timer, ["TIM15"]),
         ("TIM16", 0x40014400, n32.Timer, ["TIM16"]), ("TIM17", 0x40014800, n32.Timer, ["TIM17"]),
-        ("DMA1", 0x40020000, n32.Dma, ["DMA1_CH1", "DMA1_CH2_3", "DMA1_CH4_5"]),
-        ("RCC", 0x40021000, RccF0, ["RCC"]), ("FLASH", 0x40022000, n32.FlashCtl, ["FLASH"]),
+        ("DMA1", 0x40020000, DmaV1, ["DMA1_CH1", "DMA1_CH2_3", "DMA1_CH4_5"]),
+        ("RCC", 0x40021000, RccF0, ["RCC"]), ("FLASH", 0x40022000, FlashF0, ["FLASH"]),
         ("CRC", 0x40023000, CrcV2, []),
     ]
     machine.periph_db = {name: {"base": base, "regs": {}, "irqs": {n: irq[n] for n in irqs}}

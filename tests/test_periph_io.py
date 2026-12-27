@@ -1,6 +1,8 @@
 """The DMA, ADC, SPI and USART models on their registers, without firmware."""
 import struct
 
+import pytest
+
 from marsemu.core.machine import Machine
 from marsemu.periph import n32g45x, stm32
 
@@ -85,6 +87,7 @@ def test_circular_uart_transmit_goes_on_until_the_channel_is_disabled():
         sent = []
         u.tx_listeners.append(sent.append)
         m.write(RAM, b"abcd")
+        u.read32(u.O_STS)                                  # or TC stays set (see test_manual_adc.py)
         dma_setup(m, 4, 0x80 | 0x20 | 0x10 | 1, 4, u.addr_dat, RAM)
         half = 2 * u.byte_cycles()
         pass_time(m, half)
@@ -94,7 +97,7 @@ def test_circular_uart_transmit_goes_on_until_the_channel_is_disabled():
         assert d.read32(0) == 0x7000
         assert not u.read32(u.O_STS) & u.TC                # the line never goes idle
         m.write(RAM + 2, b"CD")
-        pass_time(m, 4 * half - 1)
+        pass_time(m, 4 * half)
         assert b"".join(sent) == b"abcd" + 2 * b"ABCD"
         d.write32(0x08 + 0x3C, 0)
         d.write32(0x04, 0xF000)
@@ -153,7 +156,7 @@ def test_spi_dma_receives_what_the_transmit_channel_clocks_in():
                 spi.write32(0x04, 1)
                 spi.write32(0x04, 3)
             pass_time(m, 4 * 8 * 16 - 1)
-            assert not d.read32(0) & 0x220
+            assert not d.read32(0) & 0x20                  # (the transmit channel wrote its last item earlier)
             pass_time(m, 1)
             assert d.read32(0) == 0x770
             assert m.read(RAM + 0x100, 4) == b"\xff\xef\x40\x16"
@@ -161,7 +164,7 @@ def test_spi_dma_receives_what_the_transmit_channel_clocks_in():
             assert not spi.read32(0x08) & 1                # DMA took the data
 
 
-def test_spi_transmit_dma_alone_leaves_the_last_byte_in_dat():
+def test_spi_transmit_dma_alone_leaves_the_first_byte_in_dat():
     m = n32()
     spi = m.bus.get("SPI1")
     spi.device = n32g45x.SpiNorFlash(m, size=4096)
@@ -169,7 +172,8 @@ def test_spi_transmit_dma_alone_leaves_the_last_byte_in_dat():
     spi.write32(0x04, 2)
     d = dma_setup(m, 3, 0x80 | 0x10 | 1, 2, SPI1_DAT, RAM)
     pass_time(m, spi.frame_cycles() * 2)
-    assert d.read32(0) == 0x700 and spi.read32(0x08) & 1 and spi.read32(0x0C) == 0xEF
+    # nobody read the first byte: it stays, the second is lost (OVER; reference manual, 21.3.7)
+    assert d.read32(0) == 0x700 and spi.read32(0x08) & 0x41 == 0x41 and spi.read32(0x0C) == 0xFF
 
 
 # ------------------------------------------------------------------ N32G45x ADC
@@ -196,6 +200,7 @@ def test_adc_injected_end_and_shared_vector():
     m = n32()
     m.bus.get("ADC4").write32(0x04, 0x80)                  # JENDCIEN
     m.bus.get("ADC4").write32(0x08, 1 | 1 << 21)
+    pass_time(m, 5000)
     assert m.nvic.pending[16 + 47] and [src() for src in m.level_sources[16 + 47]] == [False, True]
     m.bus.get("ADC4").write32(0, ~0x4)
     assert not any(src() for src in m.level_sources[16 + 47])
@@ -209,6 +214,7 @@ def test_adc_with_dma_does_not_hold_its_interrupt():
     adc.write32(0x08, 1 | 1 << 8)
     dma_setup(m, 1, 0x80 | 0x20 | 0x500 | 1, 4, adc.base + 0x4C, RAM)
     adc.write32(0x08, ADC_SW | 1 << 8)
+    pass_time(m, 5000)
     assert m.read(RAM, 2) == (2048).to_bytes(2, "little")
     assert not adc.read32(0) & 2 and not m.nvic.pending[16 + 18]
 
@@ -225,9 +231,10 @@ def test_adc_analog_watchdog():
         m.nvic.pending[16 + 18] = False
         for off, v in ((0x04, ctrl1), (0x28, low), (0x24, high), (0x08, start)):
             adc.write32(off, v)
+        pass_time(m, 5000)
         assert bool(m.nvic.pending[16 + 18]) == bool(adc.read32(0) & 1)
         return bool(adc.read32(0) & 1)
-    every, single = 1 << 23 | 0x40, 1 << 23 | 1 << 9 | 0x40
+    every, single = 1 << 23 | 0x140, 1 << 23 | 1 << 9 | 0x140       # with scan mode
     assert not flagged(every, 500, 3000)                   # on the limits is inside
     assert flagged(every, 501, 3000) and flagged(every, 500, 2999)
     assert flagged(single | 2, 500, 2999) and not flagged(single | 1, 500, 2999)
@@ -246,7 +253,7 @@ def test_n32_adc_converts_on_timer_events():
 
     def start(tim, *regs):
         t = m.bus.get(tim)
-        for off, v in ((0x28, 9), (0x2C, 99)) + regs + ((0x00, 1),):
+        for off, v in ((0x28, 9), (0x2C, 99)) + regs + ((0x14, 1), (0x00, 1)):       # UDGN loads the prescaler
             t.write32(off, v)
         return t, m.clock.cycles
     adc.write32(0x34, 5)
@@ -293,7 +300,7 @@ def test_n32_adc_trigger_fills_a_dma_buffer_at_the_timers_rate():
     d = dma_setup(m, 5, 0x80 | 0x500 | 1, 3, adc.base + 0x4C, RAM, "DMA2")
     pass_time(m, 2999)
     assert d.read32(0x08 + 0x50 + 4) == 1                  # nothing before the first trigger
-    pass_time(m, 1)
+    pass_time(m, 1 + 14)                                   # the trigger, and a conversion
     assert d.read32(0) >> 16 & 2
 
 
@@ -374,7 +381,7 @@ def test_n32_adc_trigger_follows_a_change_while_the_timer_runs():
 
 
 def test_n32_adc_compare_trigger_takes_a_preloaded_value_at_the_update():
-    m, t, at = _conversions("TIM2", 3, (0x18, 0x08 << 8), (0x38, 500))
+    m, t, at = _conversions("TIM2", 3, (0x18, 0x08 << 8), (0x38, 500), (0x14, 1))
     pass_time(m, 2600)
     t.write32(0x38, 700)                                   # this period's match has passed
     pass_time(m, 2400)
@@ -407,3 +414,296 @@ def test_circular_spi_dma_goes_on_with_the_half_that_waited():
     spi.write32(0x04, 2)
     pass_time(m, 2 * spi.frame_cycles())
     assert bytes(got[:6]) == b"ABCDAB"
+
+
+# ------------------------------------------------------------------ USART transmit
+def _sent(m, name="USART1"):
+    u, out = m.bus.get(name), []
+    u.tx_listeners.append(lambda d: out.append((m.clock.cycles, d)))
+    return u, out
+
+
+def test_polled_uart_bytes_take_their_time_on_the_line():
+    for m in (n32(), g4()):
+        u, out = _sent(m)
+        bc, t0 = u.byte_cycles(), m.clock.cycles
+        for b in range(100):
+            while not u.read32(u.O_STS) & u.TXE:
+                pass_time(m, 100)
+            u.write32(u.O_TDR, b)
+        while not u.read32(u.O_STS) & u.TC:
+            pass_time(m, 100)
+        assert b"".join(d for _, d in out) == bytes(range(100))
+        assert 100 * bc <= m.clock.cycles - t0 < 101 * bc and out[-1][0] - t0 == 100 * bc
+
+
+def test_uart_txe_goes_down_with_the_second_byte_and_tc_comes_after_the_last():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    u.read32(0)                                            # with the write that follows it clears TC
+    u.write32(u.O_TDR, 1)
+    assert u.read32(0) & 0xC0 == u.TXE
+    u.write32(u.O_TDR, 2)
+    assert u.read32(0) & 0xC0 == 0
+    pass_time(m, bc)
+    assert u.read32(0) & 0xC0 == u.TXE
+    pass_time(m, bc)
+    assert u.read32(0) & 0xC0 == 0xC0 and out == [(t0 + bc, b"\1"), (t0 + 2 * bc, b"\2")]
+
+
+def test_g4_uart_fifo_takes_eight_bytes_behind_the_first():
+    m = g4()
+    u, out = _sent(m)
+    u.write32(u.O_CR1, 1 << 29 | 9)
+    for b in range(9):
+        assert u.read32(u.O_STS) & u.TXE
+        u.write32(u.O_TDR, b)
+    assert not u.read32(u.O_STS) & u.TXE
+    pass_time(m, 9 * u.byte_cycles())
+    assert len(out) == 9 and u.read32(u.O_STS) & u.TC
+
+
+def test_uart_dma_block_arrives_when_its_last_byte_has_left():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"abcdef")
+    u.write32(u.O_TDR, 0x21)                               # still on the line when the DMA starts
+    d = dma_setup(m, 4, 0x80 | 0x10 | 1, 6, u.addr_dat, RAM)
+    pass_time(m, 7 * bc)
+    assert out == [(t0 + bc, b"!"), (t0 + 7 * bc, b"abcdef")] and d.read32(0) == 0x7000
+    # stopped on the way: what has been started leaves
+    out.clear()
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 6, u.addr_dat, RAM)
+    pass_time(m, bc * 5 // 2)
+    d.write32(0x08 + 0x3C, 0)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, 20 * bc)
+    assert [x for _, x in out] == [b"abc", b"ab"]
+    # a reset cuts everything off
+    out.clear()
+    u.write32(u.O_TDR, 1)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    u.reset()
+    pass_time(m, 20 * bc)
+    assert out == []
+    u.write32(u.O_TDR, 5)
+    pass_time(m, bc)
+    assert out[0][1] == b"\5"
+
+
+#: r0 = USART1 ; r2 = 0x55 ; loop: str r2,[r0,#4] ; wait: OP ; ldr r1,[r0] ; lsls r1,r1,#24 ; bpl wait ; b loop
+def _sender(op: int = 0xBF00) -> bytes:
+    return struct.pack("<8HI", 0x4803, 0x2255, 0x6042, op, 0x6801, 0x0609, 0xD5FB, 0xE7F9, 0x40013800)
+
+
+@pytest.mark.parametrize("op, reg, skips", [(0xBF00, None, True), (0x3D01, "r5", True), (0x3601, "r6", False)],
+                         ids=["nop", "counts down", "counts up"])
+@pytest.mark.parametrize("tick", [False, True])
+def test_a_skipped_wait_leaves_what_the_loop_would_have_left(op, reg, skips, tick):
+    def run(skip):
+        # SysTick every 3001 cycles: its handler (bx lr) interrupts the waits
+        m = n32({15: 0x500} if tick else {}, {0x400: _sender(op), 0x500: b"\x70\x47"})
+        u, out = _sent(m)
+        reads, read32 = [], u.read32
+        u.read32 = lambda off: reads.append(off) or read32(off)
+        if not skip:
+            u._wait_polled = lambda sts: None
+        if tick:
+            m.bus.write(0xE000E014, 3000)
+            m.bus.write(0xE000E018, 0)
+            m.bus.write(0xE000E010, 7)
+        bc = u.byte_cycles()
+        m.run(cycles=50 * bc)
+        n = m.clock.cycles // bc
+        if m._skip:                                         # the end came during a wait
+            m._end_skip()
+        assert abs(len(out) - n) <= 1
+        gaps = {b - a for (a, _), (b, _) in zip(out[1:], out[2:])}
+        assert max(gaps) - min(gaps) < 100 and min(gaps) >= bc
+        return len(reads), (reg and m.reg(reg)), m.nvic.irq_count[15]
+    (few, a, ticks), (many, b, ticks2) = run(True), run(False)
+    assert (few < many / 20) if skips and not tick else few <= many
+    assert abs(ticks - ticks2) <= 1 and (ticks > 100) is tick
+    if reg:
+        turns = min(a, (1 << 32) - a), min(b, (1 << 32) - b)
+        assert turns[1] > 10_000 and abs(turns[0] / turns[1] - 1) < 0.02
+
+
+def test_a_wait_times_out_after_as_many_turns_as_on_the_chip():
+    # r0 = USART1 ; r5 = 200 ; ldr r1,[r0] ; str r2,[r0,#4] ; wait: subs r5,#1 ; beq out ; ldr r1,[r0] ; lsls r1,r1,#25 (TC) ;
+    # bpl wait ; out: adds r6,#1 ; b .
+    prog = struct.pack("<11HHI", 0x4805, 0x25C8, 0x6801, 0x6042, 0x3D01, 0xD003, 0x6801, 0x0649, 0xD5FA, 0xBF00, 0x3601,
+                       0xE7FE, 0x40013800)
+    m = n32({}, {0x400: prog})
+    u = m.bus.get("USART1")
+    m.run(cycles=u.byte_cycles() // 2)
+    assert m.reg("r5") == 0 and m.reg("r6") == 1
+
+
+def test_a_reset_during_a_skipped_wait_leaves_nothing_of_it():
+    def wait(m):
+        while not m._skip:
+            m.run(cycles=100)
+
+    def machine():
+        return n32({}, {0x400: _sender(0x3D01)})
+    m, new = machine(), machine()
+    wait(m)
+    m.request_reset("SYSRESETREQ")
+    r5 = {m: [], new: []}
+    for x in r5:
+        for _ in range(300):
+            x.run(cycles=100)
+            r5[x].append(x.reg("r5"))
+    assert r5[m] == r5[new]
+
+
+def test_a_masked_interrupt_does_not_stop_a_loop_that_polls_the_uart():
+    # cpsid i, nop, then the sender
+    m = n32({}, {0x400: struct.pack("<2H", 0xB672, 0xBF00) + _sender()})
+    u, out = _sent(m)
+    m.run(cycles=100)                                       # interrupts are off from here on
+    m.nvic.enabled[16 + 6] = True
+    m.nvic.set_pending(16 + 6)
+    stops = m.early_stops
+    m.run(cycles=20 * u.byte_cycles())
+    assert len(out) >= 18 and m.early_stops - stops < 200
+
+
+def test_a_byte_written_during_a_dma_block_goes_behind_it():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"abcdef")
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 6, u.addr_dat, RAM)
+    pass_time(m, 2 * bc)
+    u.read32(0)
+    u.write32(u.O_TDR, 0x21)
+    pass_time(m, 9 * bc // 2)
+    assert not u.read32(0) & u.TC
+    pass_time(m, bc)
+    assert out == [(t0 + 6 * bc, b"abcdef"), (t0 + 7 * bc, b"!")] and u.read32(0) & u.TC
+
+
+def test_a_byte_written_before_a_queued_dma_block_starts_goes_behind_it_too():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"bcd")
+    u.write32(u.O_TDR, 0x41)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 3, u.addr_dat, RAM)
+    u.write32(u.O_TDR, 0x58)
+    pass_time(m, 3 * bc // 2)
+    assert not u.read32(0) & u.TXE                         # it still waits
+    pass_time(m, 9 * bc // 2)
+    assert out == [(t0 + bc, b"A"), (t0 + 4 * bc, b"bcd"), (t0 + 5 * bc, b"X")] and u.read32(0) & u.TC
+
+
+def test_bytes_written_before_a_dma_block_go_first():
+    m = n32()
+    u, out = _sent(m)
+    bc = u.byte_cycles()
+    m.write(RAM, b"cd")
+    u.write32(u.O_TDR, 0x41)
+    u.write32(u.O_TDR, 0x42)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, 5 * bc)
+    assert b"".join(x for _, x in out) == b"ABcd"
+
+
+def test_a_receiver_may_reset_the_usart():
+    m = n32()
+    u, out = _sent(m)
+    u.tx_listeners.append(lambda d: d == b"ab" and u.reset())
+    bc = u.byte_cycles()
+    m.write(RAM, b"abcdef")
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, bc + 2)
+    u.write32(u.O_TDR, 0x58)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 4, u.addr_dat, RAM + 2)
+    pass_time(m, 10 * bc)
+    assert [x for _, x in out] == [b"ab"] and not u._tx_hold and u._tx_ev is None
+
+
+@pytest.mark.parametrize("chip, fifo", [(n32, False), (g4, True)])
+def test_a_byte_written_between_two_dma_blocks_goes_between_them(chip, fifo):
+    m = chip()
+    u, out = _sent(m)
+    if fifo:
+        u.write32(u.O_CR1, 1 << 29 | 9)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"abcdef")
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 2, u.addr_dat, RAM)
+    pass_time(m, bc + 2)                                    # the DMA is done, the line is not
+    u.write32(u.O_TDR, 0x58)
+    dma_setup(m, 4, 0x80 | 0x10 | 1, 4, u.addr_dat, RAM + 2)
+    pass_time(m, 4 * bc)
+    assert u.read32(u.O_STS) & u.TXE
+    u.write32(u.O_TDR, 0x59)
+    pass_time(m, 6 * bc)
+    assert b"".join(x for _, x in out) == b"abXcdefY" and out[-1][0] - t0 == 8 * bc
+    assert u.read32(u.O_STS) & 0xC0 == 0xC0
+
+
+def test_a_reset_ends_every_dma_block_that_waits():
+    def queue():
+        m = n32()
+        u, out = _sent(m)
+        for i in range(3):                                  # one-byte blocks: each is handed over at once
+            m.write(RAM + i, bytes((0x61 + i,)))
+            dma_setup(m, 4, 0x80 | 0x10 | 1, 1, u.addr_dat, RAM + i)
+            pass_time(m, 2)
+        return m, u, out
+    m, u, out = queue()
+    assert len(u._tx_prev) == 2
+    pass_time(m, 5 * u.byte_cycles())
+    assert [x for _, x in out] == [b"a", b"b", b"c"] and not u._tx_prev
+    m, u, out = queue()
+    u.reset()
+    pass_time(m, 5 * u.byte_cycles())
+    assert out == []
+
+
+def test_a_skipped_wait_ends_when_the_loop_would():
+    def run(skip):
+        # 600 nops first, so that the wait starts late in the CPU's slice
+        m = n32({}, {0x400: struct.pack("<600H", *[0xBF00] * 600) + _sender(0x3D01)})
+        u, out = _sent(m)
+        ends = []
+        if skip:
+            end = m._stall_end
+            m._stall_end = lambda: (ends.append((m.clock.cycles, u._tx_ev and u._tx_ev.when)), end())
+        else:
+            u._wait_polled = lambda sts: None
+        m.run(cycles=600 + u.byte_cycles() + 2000)
+        if m._skip:
+            m._end_skip()
+        return ends, -m.reg("r5") & 0xFFFFFFFF
+    ends, turns = run(True)
+    assert ends and 0 <= ends[0][1] - ends[0][0] < 30       # a few turns at most are left
+    assert abs(turns - run(False)[1]) <= 2
+
+
+def test_a_stopped_dma_block_ends_with_the_byte_on_the_line():
+    m = n32()
+    u, out = _sent(m)
+    bc, t0 = u.byte_cycles(), m.clock.cycles
+    m.write(RAM, b"abcdef")
+    u.read32(0)
+    d = dma_setup(m, 4, 0x80 | 0x10 | 1, 6, u.addr_dat, RAM)
+    pass_time(m, bc * 5 // 2)
+    d.write32(0x08 + 0x3C, 0)
+    assert not u.read32(0) & u.TC
+    pass_time(m, bc)
+    assert out == [(t0 + 3 * bc, b"abc")] and u.read32(0) & u.TC
+    u.write32(u.O_TDR, 0x31)
+    pass_time(m, bc)
+    assert [x for _, x in out] == [b"abc", b"1"]
+
+
+def test_a_slow_uart_is_slow():
+    u = (m := n32()).bus.get("USART1")
+    u.write32(u.O_BRR, u.pclk() // 2400)
+    assert abs(u.byte_cycles() / m.clock.hz - 10 / 2400) < 1e-4

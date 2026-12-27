@@ -8,7 +8,7 @@ from test_core import BASE, _g4, boot, m_reg, make, thumb
 from marsemu.core.machine import Machine
 
 
-LDR, STR = 0x6801, 0x6001                              # ldr r1,[r0] ; str r1,[r0]
+LDR, STR, STRH = 0x6801, 0x6001, 0x8001                # ldr r1,[r0] ; str r1,[r0] ; strh r1,[r0]
 
 
 def cpu_access(m, op, addr, r1=0) -> int:
@@ -47,6 +47,7 @@ def test_bitband_reads_one_high_gpio_pin():
     m, img = make(thumb(0xE7FE))
     boot(m, img)
     gpio = m.bus.get("GPIOB")
+    gpio.regs.update({0x00: 0x44444444, 0x04: 0x44444444})     # inputs: analog after a reset, which reads 0
     gpio.float_level = 0
     gpio.inputs[9] = 1
     pid = 0x42000000 + (gpio.base + 0x08 - 0x40000000) * 32
@@ -64,7 +65,8 @@ def test_mmio_trace_shows_bitband_accesses(tmp_path):
     cpu_access(m, LDR, pod14)
     t.f.close()
     lines = [ln.split()[2:] for ln in open(tmp_path / "t")]
-    assert lines == [["wb", "GPIOB.POD", "4", "00004000"], ["rb", "GPIOB.POD", "4", "00004000"]]
+    # PB4 is 1 after a reset
+    assert lines == [["wb", "GPIOB.POD", "4", "00004010"], ["rb", "GPIOB.POD", "4", "00004010"]]
 
 
 def _queued(m):
@@ -152,6 +154,7 @@ def test_reset_cause_flags(build, csr, rmvf):
     assert flags() == 0
     m.bus.write(0x40003004, 0)                         # the watchdog: 4 * 16 / 40 kHz
     m.bus.write(0x40003008, 15)
+    m.bus.write(0x40003000, 0xAAAA)                    # else the first period counts from 0xFFF
     m.bus.write(0x40003000, 0xCCCC)
     m.run(seconds=0.002)
     assert m.last_reset == "IWDG" and flags() == PIN | IWDG
@@ -217,6 +220,8 @@ def test_timer_counter_can_be_written_stopped_and_preset(psc):
         tick = (psc + 1) * div
         t.write32(PSC, psc)
         t.write32(ARR, 9999)
+        t.write32(EVTGEN, 1)                           # UG: the prescaler takes effect
+        t.write32(STS, 0)
         t.write32(CTRL1, 1)
         _wait(m, 1000 * tick)
         assert t.read32(CNT) == 1000
@@ -246,6 +251,8 @@ def test_timer_interrupt_enable_keeps_the_count(psc):
         t.update_irq = lambda: fired.append(m.clock.cycles) if t.regs.get(STS, 0) & t.regs.get(DINTEN, 0) else None
         t.write32(PSC, psc)
         t.write32(ARR, 9999)
+        t.write32(EVTGEN, 1)                           # UG: the prescaler takes effect
+        t.write32(STS, 0)
         t.write32(CTRL1, 1)
         start = m.clock.cycles
         _wait(m, 1000 * tick)
@@ -347,7 +354,8 @@ def test_timer_compare_flags_come_at_their_count():
         t.write32(CCR1, 100)
         t.write32(CCR1 + 4, 5000)
         t.write32(CCR1 + 8, 0)                         # matches when the counter wraps to 0
-        t.write32(CCR1 + 12, 10_000)                   # beyond the reload value: never
+        t.write32(CCR1 + 12, 10_000)                   # beyond the reload value: at the overflow on the N32
+        late = 1 << 4 if t.MANUAL else 0
         t.write32(CTRL1, 1)
         start = m.clock.cycles
         _wait(m, 99 * div)
@@ -359,12 +367,12 @@ def test_timer_compare_flags_come_at_their_count():
         t.write32(STS, 0)
         assert t.read32(STS) == 0                      # a cleared flag stays clear until the next match
         _wait(m, 5000 * div)
-        assert t.read32(STS) == 1 | 1 << 3
+        assert t.read32(STS) == 1 | 1 << 3 | late
         t.write32(STS, 0)
         irqs = _irqs_of(m, t)
         t.write32(DINTEN, 0x1E)
         _wait(m, 20_000 * div)
-        assert irqs == [(start + n * div, 1 << ch) for n, ch in
+        assert irqs == [(start + n * div, 1 << ch | (late if ch == 3 else 0)) for n, ch in
                         [(10_100, 1), (15_000, 2), (20_000, 3), (20_100, 1), (25_000, 2), (30_000, 3)]]
 
 
@@ -397,6 +405,7 @@ def test_timer_compare_ignores_inputs_and_honours_preload():
         t.external_cc = 1 << 3                         # channel 3 driven by a board model
         t.write32(CCR1 + 8, 300)
         t.write32(CCR1 + 12, 400)
+        t.write32(EVTGEN, 1)                           # UG: the preloaded value takes effect
         irqs = _irqs_of(m, t)
         t.write32(DINTEN, 0x1E)
         t.write32(CTRL1, 1)
@@ -549,7 +558,11 @@ def test_flash_warns_about_operations_the_chip_refuses(build, caplog):
 
     unlock_and_erase()                                 # as firmware does it: silent
     w(cr, 1)
-    cpu_access(m, STR, cell, 0x0F000000)
+    if build == "f0":
+        cpu_access(m, STRH, cell + 2, 0x0F00)
+        cpu_access(m, STRH, cell, 0)
+    else:
+        cpu_access(m, STR, cell, 0x0F000000)
     w(cr, 0)
     w(cr, lock)
     assert warnings() == [] and m.r32(cell) == 0x0F000000

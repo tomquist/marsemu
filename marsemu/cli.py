@@ -13,6 +13,7 @@ import threading
 import time
 
 from . import __version__
+from .core.strict import NotSupported
 from .debugopts import DebugTools, EventPrinter, add_debug_options, emulator_options, redact_wifi  # noqa: F401
 from .emulator import Emulator
 from .fc41d.module import Fc41dConfig
@@ -453,10 +454,10 @@ def cmd_run(args) -> int:
     wall = time.time() - t0
     print(f"stopped after {emu.time:.3f}s virtual ({wall:.1f}s wall): {reason}; resets={m.reset_count}"
           + (f"; last fault: {m.fault}" if m.fault else ""), flush=True)
-    tools.finish()
+    code = tools.finish()
     for fl in flashes:
         fl.save()
-    return 0
+    return code
 
 
 def c28x_image_info(path: str, raw: bytes, prof) -> dict:
@@ -579,6 +580,8 @@ def main(argv=None) -> int:
         if not e.filename:
             raise
         parser.exit(2, f"marsemu: error: {e.strerror}: {e.filename}\n")
+    except NotSupported as e:
+        parser.exit(2, f"marsemu: error: {e}\n")
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
