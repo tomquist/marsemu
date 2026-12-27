@@ -1006,9 +1006,10 @@ class Timer(Base):
         # otherwise the update flag is derived lazily from elapsed time
         if self.regs.get(0x00, 0) & self.CEN:
             wrap = self._top() + 1
-            counts = [wrap] if self._listened() else []
             on = self.regs.get(0x0C, 0)
             on = (on | on >> 8) & 0x1E
+            # a held value may bring a compare channel into range at the next update
+            counts = [wrap] if self._listened() or on and self.held else []
             if on:
                 now = self.regs.get(0x24, 0)
                 for flag, ccr in self._compares():
@@ -1076,11 +1077,17 @@ class Timer(Base):
         self.update_irq()
 
     def snapshot(self) -> dict:
-        """The registers brought up to now; the timer itself is left as it was."""
+        return self._as_of_now(super().snapshot)
+
+    def peek(self, off):
+        return self._as_of_now(lambda: self.regs.get(off, 0))
+
+    def _as_of_now(self, fn):
+        """``fn()`` with the registers brought up to now; the timer itself is left as it was."""
         saved = dict(self.regs), dict(self.held), self.t0, self.overflows
         try:
             self._advance()
-            return super().snapshot()
+            return fn()
         finally:
             regs, held, self.t0, self.overflows = saved
             for d, old in ((self.regs, regs), (self.held, held)):
@@ -1265,44 +1272,47 @@ class Adc(Base):
             if tim is not None and (n in used) != (self in tim.adcs):
                 (tim.adcs.append if n in used else tim.adcs.remove)(self)
 
-    def _schedule_trigger(self, injected: int, src, fired: bool = False) -> None:
+    def _schedule_trigger(self, injected: int, src) -> None:
         if self._trig_ev[injected] is not None:
             self._trig_ev[injected].cancel()
             self._trig_ev[injected] = None
-        delay = self._next_trigger(*src, fired) if src else None
+        delay = self._next_trigger(*src) if src else None
         if delay is not None:
             self._trig_ev[injected] = self.m.clock.after(delay, lambda: self._triggered(injected), self.name + "-trg")
 
-    def _next_trigger(self, timer: str, ch: int, fired: bool) -> Optional[int]:
+    def _next_trigger(self, timer: str, ch: int) -> Optional[int]:
         """Cycles to the timer's next update (its TRGO in mode "update") or, for
         a compare channel, the next match (from memory), or None."""
         tim = self.m.bus.peripherals[timer]
-        c1, ar = tim.regs.get(0x00, 0), tim.regs.get(0x2C, 0xFFFF) & tim.COUNT_MASK
-        if not c1 & 1 or not ar:
+        tim._catch_up()
+        c1, top = tim.regs.get(0x00, 0), tim._top()
+        if not c1 & 1 or not top:
             return None
-        at = 0
-        if ch:
-            at = tim.regs.get(0x30 + 4 * ch, 0) & 0xFFFF
-            if at > ar or tim.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3:  # input capture
-                return None
-        elif (tim.regs.get(0x04, 0) >> 4) & 7 != 2:
+        now = self.m.clock.cycles - tim.t0
+        left = tim.period() - now
+        if not ch:
+            return left if (tim.regs.get(0x04, 0) >> 4) & 7 == 2 else None
+        if tim.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3:  # input capture
             return None
-        period = tim.period()
-        elapsed = self.m.clock.cycles - tim.t0
-        delay = (at * (period // (ar + 1)) - elapsed) % period or period
-        if c1 & 8 and elapsed + delay > period:     # one-pulse mode: no next period
+        at = tim._active(0x30 + 4 * ch) & 0xFFFF
+        if at <= top and at * tim._tick() > now:
+            return at * tim._tick() - now
+        # in the next period, by then with the values that wait for the update
+        at = tim.regs.get(0x30 + 4 * ch, 0) & 0xFFFF
+        if at > tim.regs.get(0x2C, 0xFFFF) & tim.COUNT_MASK or c1 & 8 and at:  # one-pulse mode: no next period
+            # a later update may still bring it into range, but only after a write, which arms again
             return None
-        # just after a trigger the timer may be a few cycles late with its own update
-        return delay + period if fired and delay < period // 2 else delay
+        return left + at * ((tim.regs.get(0x28, 0) & 0xFFFF) + 1) * tim.core_cycles_per_tick()
 
     def _triggered(self, injected: int) -> None:
         self._trig_ev[injected] = None
         src = self._source(injected)
-        if not self.regs.get(0x08, 0) & 1 or not src or not self.m.bus.peripherals[src[0]].regs.get(0x00, 0) & 1:
+        # a stopped timer cancels this event, except a one-pulse one that stops itself with this update
+        if not self.regs.get(0x08, 0) & 1 or not src:
             return
         if injected or self.conv_event is None:     # else: continuous and already running
             self._convert(injected=bool(injected))
-        self._schedule_trigger(injected, src, fired=True)
+        self._schedule_trigger(injected, src)
 
     def _watch(self, ch: int, val: int, enable: int) -> None:
         """Analog watchdog: compare a converted value if ``enable`` (CTRL1) is on for its group."""

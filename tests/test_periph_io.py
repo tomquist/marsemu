@@ -336,3 +336,59 @@ def test_strict_uart_loses_unread_bytes_and_sets_ore():
         assert u.read32(u.O_RDR) == ord("E")               # and it goes on
     u = _receiver(m := g4(), strict=True, cr1_extra=1 << 29)
     assert u.rx_overruns == 0 and _read_all(m, u) == b"ABCD"   # FIFO mode: bytes wait
+
+
+def _conversions(tim, sel, *regs):
+    """An N32 whose ADC1 converts on event ``sel`` of ``tim`` (period 1000), without a timer interrupt."""
+    m = n32()
+    adc, t, at = m.bus.get("ADC1"), m.bus.get(tim), []
+    adc.provider = lambda name, ch: at.append(m.clock.cycles)
+    adc.write32(0x34, 5)
+    adc.write32(0x08, 1 | 1 << 20 | sel << 17)
+    for off, v in ((0x2C, 999), *regs):
+        t.write32(off, v)
+    t.write32(0x00, t.regs.get(0x00, 0) | 1)
+    t0 = m.clock.cycles
+    return m, t, lambda: [c - t0 for c in at]
+
+
+def test_n32_adc_trigger_follows_a_change_while_the_timer_runs():
+    trgo = (0x04, 2 << 4)
+    m, t, at = _conversions("TIM3", 4, trgo)
+    pass_time(m, 1500)
+    t.write32(0x28, 9)                                     # prescaler: from the next update
+    pass_time(m, 21_000)
+    assert at() == [1000, 2000, 12_000, 22_000]
+
+    m, t, at = _conversions("TIM3", 4, trgo, (0x00, 0x80))
+    pass_time(m, 1500)
+    t.write32(0x2C, 1999)                                  # preloaded reload value
+    pass_time(m, 5000)
+    assert at() == [1000, 2000, 4000, 6000]
+
+    m, t, at = _conversions("TIM3", 4, trgo)
+    pass_time(m, 500)
+    t.write32(0x2C, 99)                                    # already past it: once around the counter
+    pass_time(m, 65_536)
+    assert at() == [65_536 + k * 100 for k in range(6)]
+
+
+def test_n32_adc_compare_trigger_takes_a_preloaded_value_at_the_update():
+    m, t, at = _conversions("TIM2", 3, (0x18, 0x08 << 8), (0x38, 500))
+    pass_time(m, 2600)
+    t.write32(0x38, 700)                                   # this period's match has passed
+    pass_time(m, 2400)
+    assert at() == [500, 1500, 2500, 3700, 4700]
+    t.write32(0x38, 5000)                                  # out of range from the next update on
+    pass_time(m, 2000)
+    assert at()[5:] == [5700]
+    t.write32(0x38, 300)                                   # and back
+    pass_time(m, 2000)
+    assert at()[6:] == [8300]
+
+
+def test_n32_adc_trigger_in_one_pulse_mode_comes_once():
+    for dinten in (0, 1):
+        m, t, at = _conversions("TIM3", 4, (0x04, 2 << 4), (0x0C, dinten), (0x00, 8))
+        pass_time(m, 5000)
+        assert at() == [1000], dinten

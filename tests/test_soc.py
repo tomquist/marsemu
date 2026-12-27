@@ -579,3 +579,36 @@ def test_code_written_to_flash_by_the_cpu_runs():
         boot(m, img)
         m.run(cycles=2000)
         assert (m.reg("r4"), m.reg("r2")) == (1, 7)
+
+
+def test_timer_parked_compare_channel_comes_back_through_a_preload():
+    """Only the channel's interrupt is on, and only a value that waits for the update is in range."""
+    def matches(m, t, *writes):
+        for off, v in writes:
+            t.write32(off, v)
+        n = 0
+        for _ in range(50):
+            _wait(m, 1000 * t.core_cycles_per_tick())
+            n += t.regs.get(STS, 0) >> 1 & 1                 # not read32: that would bring it up to date
+            t.regs[STS] = 0
+        return n
+    for build in (lambda: make(thumb(0xE7FE))[0], _f0, _g4):
+        m = build()
+        t = m.bus.get("TIM3")
+        for off, v in ((ARR, 999), (0x18, 0x08), (CCR1, 0xFFFF), (DINTEN, 2), (CTRL1, 1)):
+            t.write32(off, v)
+        assert matches(m, t, (CCR1, 500)) >= 48
+        m = build()
+        t = m.bus.get("TIM3")
+        for off, v in ((ARR, 999), (CCR1, 1500), (DINTEN, 2), (CTRL1, 0x81)):
+            t.write32(off, v)
+        assert matches(m, t, (ARR, 1999)) >= 23
+
+
+def test_g4_rtc_misr_shows_enabled_flags():
+    rtc = _g4().bus.get("RTC")
+    rtc.regs[0x50] = 7
+    assert rtc.read32(0x54) == 0
+    for bit in range(3):
+        rtc.regs[0x18] = 1 << 12 + bit
+        assert rtc.read32(0x54) == 1 << bit

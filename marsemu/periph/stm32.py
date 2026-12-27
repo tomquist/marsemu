@@ -589,7 +589,7 @@ class RtcG4(n32.Rtc):
     ALARMS = ((0x40, 1), (0x48, 2))
     FLAGS, CTRL = 0x50, 0x18
 
-    pure_reads = (0x00, 0x04, 0x08, 0x0C)
+    pure_reads = (0x00, 0x04, 0x08, 0x0C, 0x54)
 
     def level(self):
         sr = self.regs.get(0x50, 0)
@@ -603,6 +603,8 @@ class RtcG4(n32.Rtc):
             return 0xFF - int((self.m.clock.seconds % 1) * 256)
         if off == 0x0C:
             return self.regs.get(0x0C, 0) | 0x20 | 0x04 | 0x10
+        if off == 0x54:  # MISR: the flags whose interrupt is on (ALRAIE, ALRBIE, WUTIE)
+            return self.regs.get(0x50, 0) & self.regs.get(0x18, 0) >> 12 & 7
         return self.regs.get(off, 0)
 
     def write32(self, off, v):
