@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, Sh367309
 from .battery import LfpPack
@@ -475,7 +475,7 @@ class B2500Plant:
     STANDBY_W = 4.0
 
     def __init__(self, emu, pack: Optional[LfpPack] = None, pv: Sequence[float] = (0.0, 0.0),
-                 inverter_w: Sequence[float] = (400.0, 400.0), heatsink_c: float = 25.0,
+                 inverter_w: Sequence[float] = (400.0, 400.0), heatsink_c: Union[float, Sequence[float], None] = None,
                  extension_packs: Sequence[LfpPack] = (), afe_protection: bool = True):
         self.emu = emu
         m = emu.machine
@@ -506,6 +506,9 @@ class B2500Plant:
             self.out = [SwitchedOutput(inv) for inv in self.inverters]
         else:
             self.out = [OutputStage(inv) for inv in self.inverters]
+        #: heatsink temperature, degC: one for both sides, (side 1, side 2), or None =
+        #: the pack's ambient temperature.  It does not follow the load: the board's
+        #: thermal resistance is not known
         self.heatsink_c = heatsink_c
         self.adc = {}
         #: signal -> (ADC, channel); resolved from the image once the ADC DMA runs
@@ -527,11 +530,17 @@ class B2500Plant:
     def _sample(self, adc: str, ch: int) -> Optional[int]:
         return self.adc.get((adc, ch))
 
+    @property
+    def heatsinks(self) -> Tuple[float, float]:
+        """Temperature of each side's heatsink, degC."""
+        t = self.pack.ambient_c if self.heatsink_c is None else self.heatsink_c
+        return tuple(t) if isinstance(t, (tuple, list)) else (t, t)
+
     def _refresh_adc(self) -> None:
         if self.layout is None and self._layout_pending:
             self._resolve_layout()
         pv, out = self.pv, self.out
-        hs = heatsink_adc(self.heatsink_c)
+
         values = {
             "pv_v0": v_to_adc(pv[0].v), "pv_i0": pv_i_to_adc(pv[0].i, self.pv_i_ma[0]),
             "pv_v1": v_to_adc(pv[1].v), "pv_i1": pv_i_to_adc(pv[1].i, self.pv_i_ma[1]),
@@ -543,7 +552,7 @@ class B2500Plant:
                           out_v1=v_to_adc(out[1].v), out_i1=out_i_to_adc(out[1].i))
         layout = self.layout or HMA_V232_LAYOUT
         adc = {pin: values[sig] for sig, pin in layout.items()}
-        adc[("ADC2", 8)] = adc[("ADC2", 9)] = hs
+        adc[("ADC2", 8)], adc[("ADC2", 9)] = (heatsink_adc(t) for t in self.heatsinks)
         self.adc = adc
 
     def _resolve_layout(self) -> None:
@@ -731,9 +740,12 @@ class B2500:
     def __init__(self, firmware, *, pack: Optional[LfpPack] = None, pv: Sequence[float] = (0.0, 0.0),
                  inverter_w: Sequence[float] = (400.0, 400.0), control_kwargs: Optional[dict] = None,
                  slice_s: float = 0.02, realtime: bool = False, extension_packs: Sequence = (),
-                 afe_protection: bool = True, **_):
+                 afe_protection: bool = True, heatsink_c: Union[float, Sequence[float], None] = None,
+                 stage=None, parallel: bool = True):
         """``extension_packs``: up to two :class:`LfpPack`, or a number (packs like the main one, same SOC).
-        ``afe_protection``: the front end trips on its own thresholds (see :mod:`marsemu.periph.sh367309`)."""
+        ``afe_protection``: the front end trips on its own thresholds (see :mod:`marsemu.periph.sh367309`).
+        ``heatsink_c``: heatsink temperature, one or (side 1, side 2); default: the pack's ``ambient_c``.
+        ``stage`` and ``parallel`` belong to the Venus boards and do nothing here."""
         from ..emulator import Emulator
         from .cosim import CoSim
 
@@ -745,7 +757,7 @@ class B2500:
             extension_packs = [LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH, soc=soc)
                                for _ in range(extension_packs)]
         self.plant = B2500Plant(self.control, pack, list(pv) + [0.0] * (2 - len(pv)), inverter_w,
-                                extension_packs=extension_packs, afe_protection=afe_protection)
+                                heatsink_c=heatsink_c, extension_packs=extension_packs, afe_protection=afe_protection)
         self.pack = self.plant.pack
         from ..b2500bus import BusMonitor
         #: the battery status the firmware broadcasts on its extension-pack bus (UART5)

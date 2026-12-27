@@ -383,6 +383,10 @@ False`, nothing is connected: the output rests at 60 V and gives nothing. At its
 limit the model first moves to a lower voltage, as far as 16 V, then draws less
 than the reference allows; how a given real inverter behaves there is not known.
 
+`--temp` sets the pack, the ambient and both heatsinks. `B2500(...,
+heatsink_c=70)` or `(70, 25)` sets the heatsinks alone, `plant.heatsink_c`
+changes them while it runs. They do not warm up with the load.
+
 The front end's charge and discharge FETs gate the main pack: with one open,
 current still flows the other way (its body diode; assumed). With no pack to
 take or supply the power, PV backs off to what the outputs use, and the

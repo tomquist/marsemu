@@ -535,6 +535,7 @@ class B2500Session(DeviceSession):
         dev = B2500(self.firmware, pack=pack, pv=list(self.sun), control_kwargs=control_kwargs,
                     extension_packs=extension_packs)
         self.plant = dev.plant
+        self._set_ambient(self.ambient_c)
         return dev
 
     def _hook_device(self) -> None:
@@ -605,7 +606,7 @@ class B2500Session(DeviceSession):
     def _device_snapshot(self) -> dict:
         st, afe, d = self.plant, self.plant.afe, self.dev
         return {
-            "heatsink": round(st.heatsink_c, 1),
+            "heatsink": round(max(st.heatsinks), 1),
             "pv": [{"avail": round(a, 1), "w": round(w, 1), "v": round(c.v, 2), "a": round(c.i, 3),
                     "v_ref": round(c.v_ref, 2), "i_lim": round(c.i_lim, 2), "on": bool(c.enabled)}
                    for a, c, w in zip(self.sun, st.pv, st.pv_power)],

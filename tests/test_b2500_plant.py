@@ -317,3 +317,67 @@ def test_without_balancing_the_pack_steps_as_before():
         a.step(1.0, 10.0)
         b.step(1.0, 10.0, [0.0] * 14)
     assert [c.soc for c in a.cells] == [c.soc for c in b.cells] and a.cell_voltages == b.cell_voltages
+
+
+# -- heatsink temperatures
+def test_heatsinks_follow_the_ambient_temperature_unless_set(b2500_bench):
+    from marsemu.plant.b2500 import heatsink_adc
+    read = lambda b: [b.plant._sample("ADC2", 8), b.plant._sample("ADC2", 9)]
+    b = b2500_bench(pack=pack(ambient_c=45.0))
+    assert read(b) == [heatsink_adc(45.0)] * 2
+    b.pack.ambient_c = -5.0
+    b.run(0.1)
+    assert read(b) == [heatsink_adc(-5.0)] * 2
+    b.plant.heatsink_c = (70.0, 30.0)
+    b.run(0.1)
+    assert read(b) == [heatsink_adc(70.0), heatsink_adc(30.0)]
+    assert read(b2500_bench(heatsink_c=60.0)) == [heatsink_adc(60.0)] * 2
+
+
+def test_device_takes_a_heatsink_temperature_and_refuses_unknown_options(b2500_image):
+    from marsemu.plant.b2500 import B2500
+    kw = {"control_kwargs": {"profile": "b2500-v3"}, "stage": None, "parallel": False}   # as the shared CLI passes them
+    assert B2500(b2500_image, heatsink_c=60.0, **kw).plant.heatsinks == (60.0, 60.0)
+    assert B2500(b2500_image, pack=pack(ambient_c=-5.0), **kw).plant.heatsinks == (-5.0, -5.0)
+    with pytest.raises(TypeError, match="heatsink"):
+        B2500(b2500_image, heatsink=60.0, **kw)
+
+
+@pytest.fixture
+def b2500_file(b2500_image, tmp_path, monkeypatch):
+    """The synthetic image as a file, recognised as a B2500 without its strings."""
+    import marsemu.emulator as emulator
+    monkeypatch.setattr(emulator, "detect", lambda image, path="": emulator.PROFILES["b2500-v3"])
+    f = tmp_path / "fw.bin"
+    f.write_bytes(b2500_image)
+    return str(f)
+
+
+def run_cli(monkeypatch, *argv):
+    """``marsemu b2500 ...``; returns the device it built."""
+    from marsemu import cli
+    from marsemu.plant import b2500
+    made = []
+
+    class Spy(b2500.B2500):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+    monkeypatch.setattr(b2500, "B2500", Spy)
+    assert not cli.main(["b2500", *argv, "--http-port", "0", "--no-setup"])
+    return made[-1]
+
+
+def test_cli_temperature_reaches_the_heatsinks(b2500_file, monkeypatch):
+    from marsemu.plant.b2500 import heatsink_adc
+    d = run_cli(monkeypatch, b2500_file, "--temp", "45", "-t", "0.1")
+    assert d.plant._sample("ADC2", 8) == heatsink_adc(45.0)
+
+
+def test_dashboard_starts_with_its_ambient_at_the_heatsinks(b2500_file):
+    from marsemu.ui.session import B2500Session
+    s = B2500Session(b2500_file, ambient_c=40.0)
+    try:
+        assert s.plant.heatsinks == (43.0, 43.0) and s.snapshot["heatsink"] == 43.0
+    finally:
+        s.stop()
