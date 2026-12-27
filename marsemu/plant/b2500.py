@@ -456,6 +456,9 @@ class B2500Plant:
         set_b2500_soc(emu, self.pack.soc * 100)
         #: extension packs on UART5, in parallel with the main pack on the battery bus
         self.ext_packs = list(extension_packs)[:2]
+        for q in [self.pack] + self.ext_packs:
+            if q.runaway is None:
+                q.runaway = True
         self.ext = [ExtensionPack(emu, k + 1, p) for k, p in enumerate(self.ext_packs)]
         self.afe = Sh367309()
         self.afe.measure = self._measure
@@ -608,9 +611,11 @@ class B2500Plant:
     def _packs(self, charge: bool) -> List[LfpPack]:
         """The packs current can flow into (``charge``) or out of: the main pack
         by its front end's FETs (BSTATUS3 bit 0 discharge, bit 1 charge); the
-        extension packs' own FETs are not modelled, they are always on."""
+        extension packs' own FETs are not modelled, they are always on.  A
+        completely empty or full pack drops out too."""
         gate = self.afe.fets() & (2 if charge else 1)
-        return ([self.pack] if gate else []) + self.ext_packs
+        return [q for q in ([self.pack] if gate else []) + self.ext_packs
+                if (q.can_charge if charge else q.can_discharge)]
 
     # -- user side
     def set_pv(self, watts: Sequence[float]) -> None:

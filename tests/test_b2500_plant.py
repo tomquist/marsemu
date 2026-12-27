@@ -196,3 +196,36 @@ def test_extension_packs_carry_on_when_the_main_pack_is_cut_off(b2500_bench):
     ext = b.plant.ext_packs[0]
     assert b.pack.current_a == 0 and ext.current_a > 5
     assert ext.voltage * ext.current_a == pytest.approx(300 * 0.97 - 4, abs=2)
+
+
+# -- the ends of the battery
+def test_an_empty_pack_stops_delivering(b2500_bench):
+    b = b2500_bench(pack=pack(0.0))
+    b.output_ma(5000)
+    b.pins(14, 15)
+    b.run(400)
+    st = b.plant.status()
+    assert b.pack.current_a == 0 and st["out_w"] == [0, 0] and st["soc"] == 0
+    assert b.pack.discharged_ah == pytest.approx(0.02 * 50, rel=0.01), "2 % below empty, not out of nothing"
+    assert b.pack.min_cell_v() < 2.0
+    b.plant.set_pv([300, 0])                          # sun: it charges again
+    b.pins(6)
+    b.run(5)
+    assert b.pack.current_a > 5
+
+
+def test_a_full_pack_stops_absorbing(b2500_bench):
+    b = b2500_bench(pack=pack(1.0), pv=[600, 600])
+    b.pins(6, 7)
+    b.run(400)
+    assert b.pack.current_a == 0 and sum(b.plant.status()["pv_w"]) < 5
+    assert b.pack.charged_ah == pytest.approx(0.03 * 50, rel=0.01) and b.pack.max_cell_v() > 4.0
+
+
+def test_an_empty_extension_pack_leaves_the_load_to_the_main_pack(b2500_bench):
+    b = b2500_bench(pack=pack(0.5), extension_packs=[pack(0.0)])
+    b.output_ma(5000)
+    b.pins(14, 15)
+    b.run(500)
+    assert b.plant.ext_packs[0].current_a == 0
+    assert b.pack_power() == pytest.approx(b.bus_power(), rel=0.02)
