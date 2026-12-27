@@ -53,6 +53,19 @@ reset and is cleared by BDSFTRST, except for the calendar, which runs on: the
 Venus controls set the RTC up only when their backup register is empty. Register
 names come from the vendor SVD files (`data/*.json`) and show up in traces.
 
+How exact the DMA and the serial blocks are:
+
+* **DMA to a peripheral**: the model on the other end gets a transfer's bytes at
+  its start (circular channels: half a buffer at a time), and the half and
+  complete flags come after the bus time. The remaining count reads 0 from the
+  start, in circular mode the start of the current half. Peripherals that report
+  no bus time complete at once; circular transfers to them are paced at an
+  assumed 10 µs per item.
+* **SPI**: 8-bit frames as a master. A receive DMA channel gets what the
+  transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
+  gives; transmit DMA waits for its request bit. Frames the CPU writes to the
+  data register take no time.
+
 Anything not modelled is a plain register file. Busy-wait loops on such
 registers are broken automatically (after 200 identical reads without a write
 the value is returned inverted once and logged).

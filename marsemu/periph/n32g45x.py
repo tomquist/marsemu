@@ -538,8 +538,11 @@ class Usart(Base):
         self._clr(self.TC)
         self._tx(data)
 
+        gen = ch.gen
+
         def done():
-            self._set(self.TXE | self.TC)
+            # a circular channel goes on without a gap: no TC between its passes
+            self._set(self.TXE if ch.gen == gen and ch.cfg() & 0x21 == 0x21 else self.TXE | self.TC)
             self.update_irq()
         delay = self.byte_cycles() * len(data)
         now = self.m.clock.cycles
@@ -566,6 +569,10 @@ class DmaChannel:
         #: raise the half-transfer flag (a board model may switch it off when the
         #: firmware does nothing on it, to save an interrupt per transfer)
         self.half_transfer = True
+        #: counts the starts and stops: an event of an earlier transfer finds it changed
+        self.gen = 0
+        self._sink = None
+        self._waiting = False
 
     def cfg(self) -> int:
         return self.dma.regs.get(self.off, 0)
@@ -666,6 +673,8 @@ class DmaChannel:
                     self.pos = 0
 
     def start(self) -> None:
+        self.gen += 1
+        self._waiting = False
         self.pos = 0
         self.total = self.ndtx
         cfg = self.cfg()
@@ -682,31 +691,71 @@ class DmaChannel:
         if owner is None:
             return
         if cfg & 0x10:  # memory -> peripheral
-            sink = getattr(owner, "dma_from_memory", None)
-            if sink is None:
-                return
-            n = self.ndtx
-            size = self.msize()
-            step = size if cfg & 0x80 else 0
-            if step == 1:
-                data = self.dma.m.read(self.maddr, n)
-            else:
-                data = bytes(self.dma.m.read(self.maddr + i * step, 1)[0] for i in range(n))
-            delay = sink(self, data)
-            self.dma.regs[self.off + 4] = 0
-
-            def done():
-                self.flag(0x2 | 0x4)
-                if self.cfg() & 0x20:
-                    self.dma.regs[self.off + 4] = self.total
-            if delay:
-                self.dma.m.clock.after(delay, done, f"{self.dma.name}-ch{self.idx}")
-            else:
-                done()
+            self._sink = getattr(owner, "dma_from_memory", None)
+            if self._sink is not None and self.total:
+                self._send()
         else:  # peripheral -> memory
             src = getattr(owner, "dma_to_memory", None)
             if src is not None:
                 src(self)
+
+    def stop(self) -> None:
+        """The channel was disabled: nothing of its transfer happens any more."""
+        self.gen += 1
+        self._waiting = False
+
+    def request(self) -> None:
+        """The peripheral turned its transmit requests on: start a transfer that waits for them."""
+        if self._waiting:
+            self._send()
+
+    #: bus time per item of a circular transfer to a peripheral model that reports none (assumed)
+    PACE_US = 10
+
+    def _send(self, first: int = 0) -> None:
+        """Hand the items from ``first`` on to the peripheral: all of them, or
+        half the buffer at a time in circular mode, so that firmware can refill
+        the other half.  The peripheral answers with the cycles they take, or
+        None while it makes no requests (it calls :meth:`request` later)."""
+        cfg, n, size, clock = self.cfg(), self.total, self.msize(), self.dma.m.clock
+        circular = cfg & 0x20
+        end = n - n // 2 if circular and first == 0 else n
+        step = size if cfg & 0x80 else 0
+        if step == 1:
+            data = self.dma.m.read(self.maddr + first, end - first)
+        else:
+            data = bytes(self.dma.m.read(self.maddr + i * step, 1)[0] for i in range(first, end))
+        delay = self._sink(self, data)
+        self._waiting = delay is None
+        if delay is None:
+            return
+        gen = self.gen
+        self.dma.regs[self.off + 4] = n - first if circular else 0
+
+        def half():
+            if gen == self.gen:
+                self.flag(0x4)
+
+        def done():
+            if gen != self.gen:
+                return
+            if circular and first == 0 and self.half_transfer:
+                self.flag(0x4)
+            if end == n:
+                self.flag(0x2)
+            if circular:
+                self._send(end % n)
+        if circular:
+            delay = delay or clock.us_to_cycles(self.PACE_US * (end - first))
+        elif self.half_transfer:
+            if delay > 1:
+                clock.after(delay // 2, half, f"{self.dma.name}-ch{self.idx}-half")
+            else:
+                half()
+        if delay:
+            clock.after(delay, done, f"{self.dma.name}-ch{self.idx}")
+        else:
+            done()
 
 
 class Dma(Base):
@@ -714,6 +763,11 @@ class Dma(Base):
         self.ch = [None] + [DmaChannel(self, i) for i in range(1, 9)]
         super().__init__(machine, name, base)
         self.register_levels()
+
+    def reset(self):
+        super().reset()
+        for ch in self.ch[1:]:
+            ch.stop()
 
     def ch_level(self, i: int) -> bool:
         f = (self.regs.get(0x00, 0) >> (4 * (i - 1))) & 0xF
@@ -764,6 +818,8 @@ class Dma(Base):
             ch = self.ch[(off - 0x08) // 0x14 + 1]
             if v & 1 and not old & 1:
                 ch.start()
+            elif old & 1 and not v & 1:
+                ch.stop()
             self.update_irq()
 
 
@@ -1369,14 +1425,31 @@ class SpiDevice:
 
 
 class Spi(Base):
+    """SPI master with 8-bit frames.  With DMA the device sees a whole pass at
+    its start; the received bytes reach memory (or DAT) when it ends."""
+
+    #: SPIs on APB2 (the rest are on APB1)
+    APB2_SPIS = ("SPI1",)
+
     def __init__(self, machine, name, base):
         self.device: Optional[SpiDevice] = None
+        self.dma_rx = self.dma_tx = None
         super().__init__(machine, name, base)
         self.register_levels()
 
     def reset(self):
         super().reset()
         self.regs[0x08] = 0x02
+        self.dma_rx = self.dma_tx = None
+
+    def frame_cycles(self) -> int:
+        """Core cycles per 8-bit frame, from CTRL1.BR and the N32's APB prescaler."""
+        rcc = self.m.bus.peripherals.get("RCC")
+        div = 2 << ((self.regs.get(0x00, 0) >> 3) & 7)
+        if type(rcc) is Rcc:            # the STM32 builds' APBs run undivided
+            ppre = (rcc.regs.get(0x04, 0) >> (11 if self.name in self.APB2_SPIS else 8)) & 7
+            div *= 1 if ppre < 4 else 2 << (ppre - 4)
+        return 8 * div
 
     def level(self):
         sts = self.regs.get(0x08, 0)
@@ -1393,24 +1466,40 @@ class Spi(Base):
 
     def write32(self, off, v):
         if off == 0x0C:
-            out = self.device.xfer(v & 0xFF) if self.device else 0xFF
-            self.regs[0x0C] = out
-            self.regs[0x08] = self.regs.get(0x08, 0) | 3
-            self.update_irq()
+            self._received(bytes((self.device.xfer(v & 0xFF) if self.device else 0xFF,)))
             return
+        old = self.regs.get(off, 0)
         self.regs[off] = v
+        if off == 0x04 and v & ~old & 2 and self.dma_tx is not None:
+            self.dma_tx.request()
 
-    def dma_from_memory(self, ch, data: bytes) -> int:
-        last = 0xFF
-        for b in data:
-            last = self.device.xfer(b) if self.device else 0xFF
-        self.regs[0x0C] = last
-        self.regs[0x08] = self.regs.get(0x08, 0) | 3
-        return 0
+    def _received(self, data: bytes) -> None:
+        """Bytes came in: to the receive DMA channel if one is on, else to DAT."""
+        ch = self.dma_rx if self.regs.get(0x04, 0) & 1 else None
+        self.regs[0x0C] = data[-1]
+        if ch is not None and ch.active() and ch.paddr == self.base + 0x0C:
+            self.regs[0x08] = self.regs.get(0x08, 0) | 2
+            ch.push_many(data)
+        else:
+            self.regs[0x08] = self.regs.get(0x08, 0) | 3
+        self.update_irq()
+
+    def dma_from_memory(self, ch, data: bytes) -> Optional[int]:
+        self.dma_tx = ch
+        if not self.regs.get(0x04, 0) & 2:      # TDMAEN off: no requests yet
+            return None
+        out = bytes(self.device.xfer(b) for b in data) if self.device else b"\xff" * len(data)
+        gen = ch.gen
+
+        def end():
+            if ch.gen == gen:
+                self._received(out)
+        delay = self.frame_cycles() * len(data)
+        self.m.clock.after(delay, end, self.name + "-dma")
+        return delay
 
     def dma_to_memory(self, ch) -> None:
-        # RX DMA is paired with a TX DMA; values are produced by xfer()
-        pass
+        self.dma_rx = ch        # filled by what the transmit side clocks in
 
 
 # --------------------------------------------------------------------------- IWDG
