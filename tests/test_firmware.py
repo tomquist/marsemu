@@ -1062,6 +1062,39 @@ def test_b2500_v2_timers_soc_and_pv(build):
 
 
 @pytest.mark.firmware
+@pytest.mark.parametrize("build", ["HMA-1/V224", "HMA-1/V232", "HMJ-2/V118"])
+def test_b2500_uses_output_1_alone(build):
+    """Its enable pin, reference and sensors are those of the output that the firmware calls 1."""
+    from marsemu.plant.b2500 import B2500
+    from marsemu.plant.battery import LfpPack
+    files = sorted(glob.glob(f"{FW}/{build}/*.bin"))
+    if not files:
+        pytest.skip(f"B2500 {build} not available")
+    v = B2500(files[-1], inverter_w=(100, 180), pack=LfpPack(cells_n=14, capacity_ah=50.0, soc=0.6))
+    subs, last = [], {}
+    v.control.on("mqtt_subscribe", subs.append)
+    v.control.on("mqtt_publish", lambda t, p: last.update(
+        dict(kv.split("=", 1) for kv in p.decode("latin1").split(",") if "=" in kv)) if b"pe=" in p else None)
+    try:
+        v.run(30, until=lambda: bool(subs))
+        v.run(5)
+        for _ in range(12):                            # a request that arrives during a command is lost: ask again
+            v.control.mqtt_inject(subs[0], "cd=29,single_mode=1")
+            v.run(3)
+            last.clear()
+            v.control.mqtt_inject(subs[0], "cd=1")
+            v.run(3)
+            if last.get("o2") == "0" and int(last["g1"]) > 90:
+                break
+        assert last["o1"] == "1" and last["o2"] == "0"
+        assert v.status()["out_on"] == [True, False]
+        assert v.status()["out_w"] == [pytest.approx(100, abs=3), 0]
+        assert abs(int(last["g1"]) - 100) < 5 and last["g2"] == "0"
+    finally:
+        v.close()
+
+
+@pytest.mark.firmware
 @pytest.mark.parametrize("build", ["HMA-1/V232", "HMB-1/V144"])
 def test_b2500_extension_pack_on_the_bus(build):
     """An emulated extension pack answers the main unit on UART5: the firmware

@@ -763,7 +763,7 @@ class B2500Plant:
                 self.m.violation("power stage", f"pv{k}", f"PV converter {k + 1} is on, but {pwm[k][0]} gives it no "
                                  f"references ({pwm[k][1]})")
                 c.enabled = False
-        pins = [(6, "PV converter 1"), (7, "PV converter 2"), (14, "output"), (15, "output")]
+        pins = [(6, "PV converter 1"), (7, "PV converter 2"), (15, "output 1"), (14, "output 2")]
         for pin, what in pins + ([(12, "pass-through")] if self.v1 else []):
             if gb.pin_out(pin) and not self._pin(pin):
                 self.m.violation("power stage", f"pb{pin}", f"PB{pin} ({what}) is set, but is no output")
@@ -791,7 +791,7 @@ class B2500Plant:
             self.out[1].passthrough = self.arrays[1] if self._pin(12) else None   # PB12: PV2 to output 2
         else:
             for k in range(2):
-                self.out[k].enabled = self._pin(14 + k)     # PB14/PB15: outputs
+                self.out[k].enabled = self._pin(15 - k)     # PB15: output 1, PB14: output 2
         if self.m.strict:
             self._check_pins()
 
@@ -953,7 +953,7 @@ class B2500Plant:
 
     def status(self) -> dict:
         """The plant's truth, except ``adc`` and ``afe``: what the firmware can read.
-        ``pv_on`` and ``out_on`` are the firmware's switches (PB6/7, PB14/15; v1: also PB12)."""
+        ``pv_on`` and ``out_on`` are the firmware's switches (PB6/7, PB15/14; v1: also PB12)."""
         layout = self.adc_layout
         return {
             "pv_w": [round(w, 1) for w in self.pv_power],
