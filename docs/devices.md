@@ -539,6 +539,9 @@ There are two generations of bootloader, and an image fits one of them:
 | old | 0x08002800 | HMB V131–V144, HMA V119–V220, V221.2–V221.7 and V241–V255, HMJ V100 | the running application stores it in the upper half of the flash; the bootloader copies it after a restart |
 | new (107, 108) | 0x08007800 | HMA V222.1 and V224–V232, HMJ V104–V118 | the application restarts into the bootloader, which writes it over the old application |
 
+How the bootloaders decide, what an interruption does to them and what changed from 107 to 108 is in
+[B2500 bootloaders](b2500-bootloaders.md).
+
 HMA V221.1 (HMJ V101 is the same file) leads from the old one to the new one: it goes in like an
 old image, replaces the bootloader, and is no application itself. The device then
 reports version 222.1 and waits for an image of the new generation, also after a power cycle.
