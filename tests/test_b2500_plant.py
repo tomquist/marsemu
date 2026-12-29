@@ -34,13 +34,13 @@ def test_references_reach_their_own_side(b2500_bench):
     p.tim2.regs.update({0x40: 4374 - 62 * 40, 0x3C: 4224 - 1396})
     for off, v in ((0x00, 0x10001), (0x08, 610 + 339), (0x14, 610 + 678)):
         p.dac.write32(off, v)
-    b.pins(6, 14)
+    b.pins(6, 15)
     b.run(1)
     assert [c.v_ref for c in p.pv] == [pytest.approx(30, abs=0.01), pytest.approx(40, abs=0.01)]
     assert [c.i_lim for c in p.pv] == [pytest.approx(10, abs=0.01), pytest.approx(5, abs=0.01)]
     assert [o.i_lim for o in p.out] == [pytest.approx(2.015, abs=0.01), pytest.approx(4.015, abs=0.01)]
     assert [c.enabled for c in p.pv] == [True, False] and [o.enabled for o in p.out] == [True, False]
-    b.pins(7, 15)
+    b.pins(7, 14)
     b.run(0.1)
     assert [c.enabled for c in p.pv] == [False, True] and [o.enabled for o in p.out] == [False, True]
 
@@ -49,7 +49,7 @@ def test_adc_channels_carry_the_plant_signals(b2500_bench):
     b = b2500_bench(pv=[300, 200])
     b.plant.tim2.regs[0x40] = 4374 - 62 * 40          # PV2 off its MPP: two different voltages
     b.output_ma(3000)
-    b.pins(6, 7, 14)
+    b.pins(6, 7, 15)
     b.run(40)
     p = b.plant
     want = {"pv_v0": v_to_adc(p.pv[0].v), "pv_i0": pv_i_to_adc(p.pv[0].i), "pv_v1": v_to_adc(p.pv[1].v),
@@ -699,7 +699,7 @@ def test_dashboard_takes_the_same_faults(b2500_file):
 def test_status_tells_what_is_switched_on_and_what_the_firmware_reads(b2500_bench):
     b = b2500_bench(pack=pack(0.5, spread=0.1), pv=[300, 200], heatsink_c=(40.0, 30.0))
     b.output_ma(5)                                    # on, with a reference of next to nothing
-    b.pins(6, 14)
+    b.pins(6, 15)
     b.afe_write(0x00, 0x1E)
     b.afe_write(0x41, 0x20)                           # the MCU balances cell 14
     b.run(20)
@@ -780,7 +780,7 @@ def test_a_lone_output_gets_all_the_pv_leaves(b2500_bench):
         b.pins(6, *pins)
         b.run(60)
         return [o.power for o in b.plant.out]
-    first, second = power([14]), power([15])
+    first, second = power([15]), power([14])
     assert first[0] == pytest.approx(second[1], rel=0.02) and first[0] > 250
     both = power([14, 15])
     assert both[0] == pytest.approx(both[1], rel=0.05) and sum(both) == pytest.approx(first[0], rel=0.05)
