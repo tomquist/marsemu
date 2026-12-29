@@ -418,6 +418,15 @@ The voltages are new ten times a second, the CADC current four times, and while
 cells are balanced the voltages only twice. The chip's EEPROM is kept in `afe.json` in the `--state-dir`.
 `B2500(..., afe_protection=False)` turns the chip's protection off.
 
+HMA and HMJ boards have a clock chip of their own, a DS1302 on PB3 (CE), PB5 (SCLK) and PB4 (data)
+(`plant.clock_chip`). At every start the firmware takes the date from it, or sets a halted chip
+to 2023-01-01 12:00; HMA V232 logs the errors `0x51` and `0x52` if it does not answer. The emulated
+chip starts out halted, like a new one. With a `--state-dir` it is kept in `ds1302.json` and goes on
+from there, as if no time had passed; `plant.clock_chip.set(datetime)` sets it. After a read
+the firmware leaves the clock line high for the next command, which the datasheet does not
+allow: marsemu assumes that the chip takes it the way that makes the readings right (`plant.clock_chip.gated`).
+HMB builds do not use such a chip.
+
 Balancing takes charge out of the cells: the ones the firmware selects, or, as
 HMJ-2 110 and 116 set the chip up, every cell above 3.50 V. The current is
 small, about 5 mA per cell on average through the chip's own 260 Ω (typical
@@ -443,41 +452,6 @@ the PV2 voltage the firmware reads is the output's, and `status()` counts the
 panel's power once (`passthrough` says so). Whether the board's PV2 current
 sensor sees that power is not known; it reads 0 here.
 
-On HMA-1 V230.7 and V232.2, the stock firmware drives three switches
-per channel. The [library option](library.md) `direct_pv=True` lets the
-plant follow the two pass-through switches. It defaults to off.
-
-| Stock channel | PV converter | Output converter | Pass-through |
-|---|---|---|---|
-| 0 | PB6 | PB15 | PB13 |
-| 1 | PB7 | PB14 | PB12 |
-
-[Stock firmware tests](../tests/test_b2500_routing.py) exercise each switch
-routine and run the routing decision with controlled pack, voltage and timer
-inputs. With both panels at 35 V and the pack full flag set, the firmware
-turns the converters off after 10 seconds. It waits another 30 seconds before
-raising PB13 and PB12. In split mode only PB13 rises and the first panel
-must qualify. Either `tc_dis=1` or `fktc=1` opens the direct switches on
-the next decision.
-
-The stock firmware checks both the pack full flag and the charge percentage.
-With only the 100% reading it stays in normal operation. With the full flag
-set at 76% it starts the change, then cancels it on the next decision. Once
-pass-through is active, clearing the flag at 100% leaves it active. Changing
-the charge reading to 99% then opens both switches.
-
-A separate test boots each stock image with two 300 W panels, inverter
-limits of 100 W and 180 W, and a 14-cell pack starting at 100%. It uses
-the stock MQTT command `cd=31,touchuan_disa=0` to allow pass-through and
-`cd=31,touchuan_disa=1` to stop it. The simulated pack reaches the full
-condition under charge, without the test setting the firmware's internal flag.
-
-The firmware establishes the pin order and timing. The electrical model
-assumes a direct connection to the same channel's inverter and zero current
-at the converter sensors during pass-through. The actual wiring, sensor
-placement and losses still need bench measurements. The plant follows the
-pins alone. The MCU handles all delays and voltage checks.
-
 The setup sends `cd=3,md=0` (discharge while charging), the meter (`cd=27`) and
 the adaptive mode (`cd=18,md=1`), again until the status shows them. Two things keep
 the outputs off for good, and both are the firmware's own doing:
@@ -502,6 +476,30 @@ That is not quite a power cut: HMJ-2 116 does not store its SOC while it runs
 From Python, `B2500(pack=…)` starts from that pack and
 `B2500(…, resume=True)` prefers the saved one. Which ADC channel carries which signal depends on the build;
 `analysis/b2500.py` finds out from the image.
+
+**PV pass-through on HMA and HMJ.** With a full battery the firmware can connect the panels
+straight to the outputs. `B2500(…, direct_pv=True)` ([library](library.md)) models that; without it such a
+panel gives nothing, and strict mode says so. Each channel has three switches:
+
+| Channel | PV converter | Output converter | Pass-through |
+|---|---|---|---|
+| 1 | PB6 | PB15 | PB13 |
+| 2 | PB7 | PB14 | PB12 |
+
+`cd=31,touchuan_disa=0` allows it. HMA-1 230.7 and 232.2 then behave like this:
+
+* The battery has to be full for 10 s. The firmware switches the converters off, waits 30 s and closes both
+  switches, or only the first with `single_mode=1`.
+* When the SOC falls below 100 %, they open and normal operation goes on.
+* Until an output has carried more than 0.5 A for 3 s, they open after 360 s (`s` in `cd=23`), and close
+  again 30 s later. Meanwhile the outputs get nothing.
+* After that they open when the panels together give less than the set output power for 90 s. The battery then
+  feeds the outputs. The same happens when both panels (with `single_mode=1` the first) are outside 10–60 V for 3 s.
+
+The pins, their order and these rules come from the firmware
+([tests](../tests/test_b2500_routing.py)). The wiring is inferred: both the PV and the output
+sensors see the pass-through current here, because the firmware could not stay in
+pass-through otherwise. Losses are not modelled, and nothing was compared with a real unit.
 
 **Commands right after the subscription.** For 3 s after it subscribes to
 its command topic, the firmware (seen in HMJ-2 110 and 116) holds an incoming
@@ -663,5 +661,6 @@ Per-image results are in [`STATUS.md`](STATUS.md), generated by
 | FC41D with its own firmware (`--fc41d-firmware`) | the module's real firmware; its chip from the Beken SDK's drivers and the firmware's register traffic | exact (AT behaviour); radio, access point and servers are idealised |
 | Settings memories (Venus I2C EEPROM, Venus E Mini SPI flash), the Mini's module power switch (PA1) | the firmware's bus transactions and drivers, checked by restarting with `cd=28` / `cd=61,rst=1` | high (behaviour); the exact parts are not known |
 | Power dynamics (grid-connect delay, slew, filters, losses, converter dynamics) | estimates | **calibrate against a real device** |
+| B2500 PV pass-through (`direct_pv`) | pins and conditions from the disassembly of HMA-1 230 and 232; wiring and sensors inferred from what the firmware checks | medium |
 | Microinverter MPP tracking on the B2500 outputs | generic sweep + perturb-and-observe | medium |
 | Cells (LFP OCV curve, resistance, thermal) | generic LFP data; the Venus E Mini's OCV from its control's SOC tables, plus an estimated rise at the end of charge; the B2500's voltages beyond 0 and 100 % are estimates | medium |

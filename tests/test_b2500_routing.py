@@ -1,7 +1,7 @@
 """Run the HMA pass-through decision in stock firmware with controlled inputs.
 
 The focused tests supply RAM inputs and time for individual decisions.
-The boot test uses only sunlight, inverter loads and MQTT. In both cases
+The two boot tests use only sunlight, inverter loads and MQTT. In both cases
 the plant sees GPIO, never the state number or the settings.
 """
 import hashlib
@@ -190,5 +190,32 @@ def test_stock_pass_through_from_boot(firmware):
         assert not any(s["afe_trips"] for s in states.values())
         assert not m.fault and m.reset_count == 1
         assert not [v for v in m.violations() if not v["note"]]
+    finally:
+        device.close()
+
+
+def test_stock_pass_through_lasts_while_the_panels_give_enough(firmware):
+    """The firmware watches the output current (a timeout, set to 30 s here) and the PV power (90 s)."""
+    device = B2500(firmware[0], pv=[500, 500], inverter_w=[450, 450], direct_pv=True,
+                   pack=LfpPack(cells_n=14, capacity_ah=50, soc=1), control_kwargs=dict(network=Network()))
+    try:
+        topics = []
+        device.control.on("mqtt_subscribe", topics.append)
+        device.run(32)
+        for command in ("cd=23,id=65535,s=30", "cd=31,touchuan_disa=0") * 2:
+            assert device.control.mqtt_inject(topics[0], command)
+            device.run(2)
+        device.run(180, until=lambda: all(device.status()["direct_on"]))
+        for _ in range(100):
+            device.run(1)
+            assert device.status()["direct_on"] == [True, True], device.time
+        assert device.status()["direct_w"] == [pytest.approx(450, abs=10)] * 2, "800 W are set"
+        device.plant.set_pv([150, 150])
+        start = device.time
+        device.run(150, until=lambda: not any(device.status()["direct_on"]))
+        assert 85 < device.time - start < 110
+        device.run(40)
+        s = device.status()
+        assert s["out_on"] == [True, True] and sum(s["out_w"]) > 300, "the battery takes over"
     finally:
         device.close()

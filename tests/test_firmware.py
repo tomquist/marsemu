@@ -55,6 +55,8 @@ def test_reaches_mqtt(name, pattern, budget):
 
 
 STRICT = [("b2500-HMJ-V110", f"{FW}/HMJ-2/V110/*.bin"), ("b2500-HMJ-V116", f"{FW}/HMJ-2/V116/*.bin")]
+#: B2500 builds of each generation, on the strict board
+STRICT_B2500 = ["HMJ-2/V110", "HMJ-2/V116", "HMA-1/V119", "HMA-1/V224", "HMA-1/V232", "HMA-1/V255", "HMB-1/V144"]
 if EXTRA:
     STRICT += [(n.replace("/", "-"), f"{EXTRA}/**/{n}/*.bin") for n in (
         "VNSA-0/Control/147", "VNSE3-0/Control/401", "VNSEMINI-0/Control/309", "JPLS-8H/144", "VNSE3-0/BMS/115")]
@@ -128,13 +130,35 @@ def test_a_whole_b2500_passes_strict_mode(version):
 
 
 @pytest.mark.firmware
-@pytest.mark.parametrize("version", ["V110", "V116"])
-def test_a_strict_b2500_programs_its_front_end_once(version, tmp_path):
+@pytest.mark.parametrize("build", ["HMA-1/V232", "HMJ-2/V116"])
+def test_a_b2500_keeps_the_time_in_its_clock_chip(build, tmp_path):
+    """A new chip is set to the firmware's own first date; one that ran on is left alone."""
+    import datetime as dt
+    from marsemu import B2500
+    files = sorted(glob.glob(f"{FW}/{build}/*.bin"))
+    if not files:
+        pytest.skip(f"B2500 {build} not available")
+    for want in (dt.datetime(2023, 1, 1, 12), dt.datetime(2026, 8, 9, 10, 11, 12)):
+        b = B2500(files[0], control_kwargs=dict(strict=True, state_dir=str(tmp_path)))
+        try:
+            chip = b.plant.clock_chip
+            if want.year == 2026:
+                assert chip.now().year == 2023, "kept"
+                chip.set(want)
+            b.run(4)
+            assert 0 <= (chip.now() - want).total_seconds() <= 4 and chip.regs[7] == 0x80 and chip.regs[8] == 0xA5
+        finally:
+            b.close()
+
+
+@pytest.mark.firmware
+@pytest.mark.parametrize("build", STRICT_B2500)
+def test_a_strict_b2500_programs_its_front_end_once(build, tmp_path):
     """The EEPROM takes the settings with VPRO on, keeps them, and the next start leaves it alone."""
     from marsemu import B2500
-    files = sorted(glob.glob(f"{FW}/HMJ-2/{version}/*.bin"))
+    files = sorted(glob.glob(f"{FW}/{build}/*.bin"))
     if not files:
-        pytest.skip(f"B2500 HMJ-2 {version} not available")
+        pytest.skip(f"B2500 {build} not available")
     for wrote in (True, False):
         b = B2500(files[0], control_kwargs=dict(strict=True, state_dir=str(tmp_path)))
         try:
@@ -142,7 +166,7 @@ def test_a_strict_b2500_programs_its_front_end_once(version, tmp_path):
             afe, m = b.plant.afe, b.control.machine
             assert afe.wear == [1] * 0x19 and any(r > 1 for r in afe.writes if r < 0x19) == wrote
             assert afe.regs[:0x1A] == afe.eeprom and not afe.eeprom[1] & 0x10 and afe.fets() == 3
-            assert [v["note"] for v in m.violations() if v["kind"] == "front end"] == [True]
+            assert [v for v in m.violations() if not v["note"]] == []
         finally:
             b.close()
 
@@ -1002,11 +1026,19 @@ def test_b2500_v2_timers_soc_and_pv(build):
     v.control.on("mqtt_subscribe", subs.append)
     v.control.on("mqtt_publish", lambda t, p: last.update(
         dict(kv.split("=", 1) for kv in p.decode("latin1").split(",") if "=" in kv)) if b"pe=" in p else None)
+
+    def ask():
+        """The firmware drops a request that arrives while it sends a command to the module: ask again, as an app does."""
+        last.clear()
+        for _ in range(3):
+            v.control.mqtt_inject(subs[0], "cd=1")
+            v.run(3)
+            if last:
+                break
     try:
         v.run(90)
         assert subs and v.control.machine.reset_count == 1
-        v.control.mqtt_inject(subs[0], "cd=1")
-        v.run(3)
+        ask()
         assert last.get("pe") == "37", "SOC from the seeded record"
         assert last.get("do") == "100" and last.get("h1") == "800", "the firmware's own defaults"
         st = v.status()
@@ -1020,12 +1052,44 @@ def test_b2500_v2_timers_soc_and_pv(build):
         # PV: measured at this build's scale; the old layout charges first (factory setting)
         v.set_pv([300, 200])
         v.run(60)
-        v.control.mqtt_inject(subs[0], "cd=1")
-        v.run(3)
+        ask()
         st = v.status()
         assert abs(int(last["w1"]) - st["pv_w"][0]) < 6 and abs(int(last["w2"]) - st["pv_w"][1]) < 6
         if build in ("HMA-1/V119", "HMA-1/V255"):
             assert v.pack.current_a > 5
+    finally:
+        v.close()
+
+
+@pytest.mark.firmware
+@pytest.mark.parametrize("build", ["HMA-1/V224", "HMA-1/V232", "HMJ-2/V118"])
+def test_b2500_uses_output_1_alone(build):
+    """Its enable pin, reference and sensors are those of the output that the firmware calls 1."""
+    from marsemu.plant.b2500 import B2500
+    from marsemu.plant.battery import LfpPack
+    files = sorted(glob.glob(f"{FW}/{build}/*.bin"))
+    if not files:
+        pytest.skip(f"B2500 {build} not available")
+    v = B2500(files[-1], inverter_w=(100, 180), pack=LfpPack(cells_n=14, capacity_ah=50.0, soc=0.6))
+    subs, last = [], {}
+    v.control.on("mqtt_subscribe", subs.append)
+    v.control.on("mqtt_publish", lambda t, p: last.update(
+        dict(kv.split("=", 1) for kv in p.decode("latin1").split(",") if "=" in kv)) if b"pe=" in p else None)
+    try:
+        v.run(30, until=lambda: bool(subs))
+        v.run(5)
+        for _ in range(12):                            # a request that arrives during a command is lost: ask again
+            v.control.mqtt_inject(subs[0], "cd=29,single_mode=1")
+            v.run(3)
+            last.clear()
+            v.control.mqtt_inject(subs[0], "cd=1")
+            v.run(3)
+            if last.get("o2") == "0" and int(last["g1"]) > 90:
+                break
+        assert last["o1"] == "1" and last["o2"] == "0"
+        assert v.status()["out_on"] == [True, False]
+        assert v.status()["out_w"] == [pytest.approx(100, abs=3), 0]
+        assert abs(int(last["g1"]) - 100) < 5 and last["g2"] == "0"
     finally:
         v.close()
 

@@ -48,6 +48,7 @@ import math
 import os
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+from ..periph.ds1302 import Ds1302
 from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, BSTATUS1, BSTATUS3, Sh367309
 from .battery import LfpPack
 
@@ -55,8 +56,10 @@ log = logging.getLogger(__name__)
 
 #: SH367309 sense resistor implied by the firmware's 12 mA per CADC count
 RSENSE_OHM = 200.0 / (21470 * 12.0)
-#: PA8 switches the front end's EEPROM programming voltage: HMJ-2 110 and 116 raise it for these writes only
+#: PA8 switches the front end's EEPROM programming voltage: HMA, HMB and HMJ builds raise it for these writes only
 VPRO_PIN = 8
+#: the clock chip's CE, SCLK and I/O on GPIOB, from the firmware's driver; the board has test points for all three
+DS1302_PINS = 3, 5, 4
 #: output current sensor zero point (ADC counts, firmware default 610/614)
 OUT_ZERO = 610
 
@@ -383,7 +386,9 @@ class OutputStage:
 class SwitchedOutput:
     """B2500 v1 (HMB) output: no converter, just switches.  The battery
     (PB15 output 1 / PB14 output 2) or, on output 2, the PV2 panel in
-    pass-through mode (PB12) is connected straight to the microinverter."""
+    pass-through mode (PB12) is connected straight to the microinverter.
+    HMA and HMJ have such a path for each panel, next to their converters
+    (:attr:`B2500Plant.direct`); ``battery_on`` stays False there."""
 
     def __init__(self, inverter: MicroInverterInput, ramp_w_per_s: float = 50.0):
         self.inv = inverter
@@ -613,6 +618,13 @@ class B2500Plant:
         if state:
             emu.persist.append(self.afe)
         m.bus.get("GPIOA").drive_watchers.append((VPRO_PIN, lambda level: self.afe.set_vpro(level == 1)))
+        #: the clock chip; None on hardware v1, whose firmware (HMB) uses none
+        self.clock_chip: Optional[Ds1302] = None
+        if emu.profile.name != "b2500-v1":
+            self.clock_chip = Ds1302(m, path=os.path.join(state, "ds1302.json") if state else None)
+            self.clock_chip.attach(m.bus.get("GPIOB"), *DS1302_PINS)
+            if state:
+                emu.persist.append(self.clock_chip)
         self._afe_t = 0.0
         #: balancing resistance, Ohm: the chip's internal one; whether the board adds
         #: external resistors (and more current) is not known
@@ -623,13 +635,11 @@ class B2500Plant:
         self.inverters = [MicroInverterInput(w) for w in inverter_w]
         #: B2500 v1 (HMB): switched outputs, no DAC, no output voltage sensing
         self.v1 = emu.profile.name == "b2500-v1"
-        # Optional HMA wiring hypothesis. Both legs share the existing inverter
-        # trackers with their converters. Exactly one source advances each tracker.
+        #: PV1 to output 1 (PB13) and PV2 to output 2 (PB12), past the converters.  Each shares its
+        #: inverter with the output stage of the same number; only one of the two advances it.
         if self.v1 and direct_pv:
             raise ValueError("v1 already models its single PV2 switch")
-        # In panel order PB13/PB12 pair with PB15/PB14, the reverse of
-        # the v2 output stages (PB14/PB15).
-        self.direct = [SwitchedOutput(inv) for inv in reversed(self.inverters)] if direct_pv else []
+        self.direct = [SwitchedOutput(inv) for inv in self.inverters] if direct_pv else []
         if self.v1:
             self.out = [SwitchedOutput(inv) for inv in self.inverters]
         else:
@@ -670,7 +680,10 @@ class B2500Plant:
     def _refresh_adc(self) -> None:
         if self.layout is None and self._layout_pending:
             self._resolve_layout()
-        pv, out = self.pv, self.out
+        pv, out = list(self.pv), list(self.out)
+        for k, path in enumerate(self.direct):
+            if path.enabled:            # one line from the panel to the inverter: both sides' sensors see it
+                pv[k] = out[k] = path
 
         values = {
             "pv_v0": v_to_adc(pv[0].v), "pv_i0": pv_i_to_adc(pv[0].i, self.pv_i_ma[0]),
@@ -766,11 +779,16 @@ class B2500Plant:
                 self.m.violation("power stage", f"pv{k}", f"PV converter {k + 1} is on, but {pwm[k][0]} gives it no "
                                  f"references ({pwm[k][1]})")
                 c.enabled = False
-        pins = [(6, "PV converter 1"), (7, "PV converter 2"), (14, "output"), (15, "output")]
+        pins = [(6, "PV converter 1"), (7, "PV converter 2"), (15, "output 1"), (14, "output 2")]
         for k, path in enumerate(self.direct):
             pins.append((13 - k, "direct PV"))
             if path.enabled and (self._pin(6 + k) or self._pin(15 - k)):
                 self.m.violation("power stage", f"direct{k}", f"PV{k + 1} direct switch and converter both on")
+        if not self.v1 and not self.direct:
+            for k in range(2):
+                if self._pin(13 - k):
+                    self.m.violation("power stage", f"direct{k}", f"PB{13 - k} connects PV{k + 1} straight to output "
+                                     f"{k + 1}; without direct_pv=True the panel gives nothing", note=True)
         for pin, what in pins + ([(12, "pass-through")] if self.v1 else []):
             if gb.pin_out(pin) and not self._pin(pin):
                 self.m.violation("power stage", f"pb{pin}", f"PB{pin} ({what}) is set, but is no output")
@@ -798,8 +816,8 @@ class B2500Plant:
             self.out[1].passthrough = self.arrays[1] if self._pin(12) else None   # PB12: PV2 to output 2
         else:
             for k in range(2):
-                self.out[k].enabled = self._pin(14 + k)     # PB14/PB15: outputs
-        for k, path in enumerate(self.direct):
+                self.out[k].enabled = self._pin(15 - k)     # PB15: output 1, PB14: output 2
+        for k, path in enumerate(self.direct):              # PB13: PV1 to output 1, PB12: PV2 to output 2
             path.passthrough = self.arrays[k] if self._pin(13 - k) else None
         if self.m.strict:
             self._check_pins()
@@ -824,15 +842,13 @@ class B2500Plant:
         through = self.passthrough_on
         for k, path in enumerate(self.direct):
             if path.enabled:
-                # PB13 connects PV1 to the PB15 output, PB12 PV2 to PB14.
-                # Neither converter senses current on this path.
                 path.step(dt)
                 # The same inverter can drop out on weak sunlight even
                 # while the firmware keeps the direct switch closed.
                 if path.powered_s >= path.inv.start_s and path.inv.starved(dt, path.power):
                     path.powered_s = 0.0
                 self.pv[k].v, self.pv[k].i = path.v, 0.0
-                stage = self.out[1 - k]
+                stage = self.out[k]
                 stage.i = stage.v = stage.powered_s = 0.0
             else:
                 path.disconnect()
@@ -850,7 +866,7 @@ class B2500Plant:
         # A bypassed stage neither draws nor reserves power from the bus.
         outputs = self.out
         if self.direct:
-            outputs = [o for k, o in enumerate(self.out) if not self.direct[1 - k].enabled]
+            outputs = [o for k, o in enumerate(self.out) if not self.direct[k].enabled]
         for k, o in enumerate(outputs):
             # an even share, and what the outputs after it cannot use; one that takes
             # nothing keeps its voltage as long as there is any PV
@@ -967,7 +983,7 @@ class B2500Plant:
         return self.v1 and self.out[1].passthrough is not None and self.arrays[1].isc > 0
 
     def _panel_loads(self):
-        """One load per panel. The converter current sensor can read zero in pass-through."""
+        """What each panel feeds: its converter, or an output past it."""
         if self.direct:
             return [path if path.enabled else c for path, c in zip(self.direct, self.pv)]
         return [self.pv[0], self.out[1] if self.passthrough_on else self.pv[1]]
@@ -988,7 +1004,7 @@ class B2500Plant:
 
     def status(self) -> dict:
         """The plant's truth, except ``adc`` and ``afe``: what the firmware can read.
-        ``pv_on`` and ``out_on`` are the firmware's switches (PB6/7, PB14/15; v1: also PB12)."""
+        ``pv_on`` and ``out_on`` are the firmware's switches (PB6/7, PB15/14; v1: also PB12)."""
         layout = self.adc_layout
         return {
             "pv_w": [round(w, 1) for w in self.pv_power],
@@ -1047,7 +1063,7 @@ class B2500:
         ``heatsink_c``: heatsink temperature, one or (side 1, side 2); default: the pack's ``ambient_c``.
         ``resume``: with a ``state_dir``, take the packs' charge and temperature from the run before
         (default: only if no ``pack`` is given).
-        ``direct_pv``: opt into inferred HMA direct solar switches PB13/PB12. See the plant notes.
+        ``direct_pv``: HMA and HMJ can connect the panels straight to the outputs (PB13, PB12); see docs/devices.md.
         ``stage`` and ``parallel`` belong to the Venus boards and do nothing here."""
         from ..emulator import Emulator
         from .cosim import CoSim

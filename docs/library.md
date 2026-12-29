@@ -22,20 +22,9 @@ b.run(30)
 b.close()
 ```
 
-For HMA-1 V230.7 and V232.2, `B2500(..., direct_pv=True)` enables the
-[experimental pass-through model](devices.md#b2500). This gives the
-firmware control of the switches. It does not force them on. V1 already
-has its own PV2 switch model.
-
-* `status()["direct_on"]` reports switch positions in panel order (PB13, PB12).
-  `direct_w` estimates the DC watts each delivers. A dark panel contributes
-  zero even with its switch closed.
-* `pv_w` includes the direct watts. `out_w` only counts the output converters.
-  `ac_w` includes both paths after inverter losses. Direct power bypasses the
-  battery bus. The model pairs PV1 with PB15 (`inverter2` in the v2 simulator)
-  and PV2 with PB14 (`inverter1`).
-* Strict mode reports simultaneous direct and converter enables on the same
-  channel at plant ticks.
+`B2500(..., direct_pv=True)` models the [PV pass-through](devices.md#b2500) of HMA and HMJ; the firmware
+decides when to use it. `status()` then has `direct_on` and `direct_w` (W, DC), PV1 first. `pv_w` and `ac_w`
+include that power, `out_w` only counts the output converters.
 
 `VenusE3`, `VenusD`, `VenusA`, `VenusCE` (control + BMS image), `VenusMini` (control image) and `Jupiter`
 work the same way.
