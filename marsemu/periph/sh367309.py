@@ -430,6 +430,7 @@ class Sh367309(I2cDevice):
             if was:
                 self._cut_short("VPRO taken away")
                 self._reset()
+                self._after_vpro = True
             self._update_fets()
         self.vpro = on
 
@@ -501,7 +502,9 @@ class Sh367309(I2cDevice):
             self._byte_t = self._start_t = self._now()
             self._timed_out = False
             if self._warm and self._start_t < self._warm_until:
-                self._refuse("warm-up", "addressed while it starts, up to 250 ms after a reset: no answer")
+                # many HMA and all HMB builds do so once, right when they take VPRO away, and go on without an answer
+                self._refuse("warm-up VPRO" if self._after_vpro else "warm-up",
+                             "addressed while it starts, up to 250 ms after a reset: no answer", self._after_vpro)
                 return False
         if self.state != "run":
             self._wake("start")
@@ -640,6 +643,8 @@ class Sh367309(I2cDevice):
         self.regs[CONF] = 0x70                       # FETs on, CADC and watchdog off
         self.regs[BFLAG2] = 0x80                     # RST_FLG
         self._warm, self._pf_hold = WARM_UP_S, PF_HOLD_S
+        #: strict mode: this start comes from VPRO going, not from a command
+        self._after_vpro = False
         self._warm_until = self._now() + WARM_UP_S if self.machine else 0.0
         self._update_fets()
 

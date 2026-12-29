@@ -48,6 +48,7 @@ import math
 import os
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+from ..periph.ds1302 import Ds1302
 from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, BSTATUS1, BSTATUS3, Sh367309
 from .battery import LfpPack
 
@@ -55,8 +56,10 @@ log = logging.getLogger(__name__)
 
 #: SH367309 sense resistor implied by the firmware's 12 mA per CADC count
 RSENSE_OHM = 200.0 / (21470 * 12.0)
-#: PA8 switches the front end's EEPROM programming voltage: HMJ-2 110 and 116 raise it for these writes only
+#: PA8 switches the front end's EEPROM programming voltage: HMA, HMB and HMJ builds raise it for these writes only
 VPRO_PIN = 8
+#: the clock chip's CE, SCLK and I/O on GPIOB, from the firmware's driver; the board has test points for all three
+DS1302_PINS = 3, 5, 4
 #: output current sensor zero point (ADC counts, firmware default 610/614)
 OUT_ZERO = 610
 
@@ -607,6 +610,13 @@ class B2500Plant:
         if state:
             emu.persist.append(self.afe)
         m.bus.get("GPIOA").drive_watchers.append((VPRO_PIN, lambda level: self.afe.set_vpro(level == 1)))
+        #: the clock chip; None on hardware v1, whose firmware (HMB) uses none
+        self.clock_chip: Optional[Ds1302] = None
+        if emu.profile.name != "b2500-v1":
+            self.clock_chip = Ds1302(m, path=os.path.join(state, "ds1302.json") if state else None)
+            self.clock_chip.attach(m.bus.get("GPIOB"), *DS1302_PINS)
+            if state:
+                emu.persist.append(self.clock_chip)
         self._afe_t = 0.0
         #: balancing resistance, Ohm: the chip's internal one; whether the board adds
         #: external resistors (and more current) is not known
