@@ -548,7 +548,7 @@ reports version 222.1 and waits for an image of the new generation, also after a
 HMA V223.1 is built the same way, but where its program takes the new bootloader from, the file holds none:
 the device accepts it and does not start again.
 
-marsemu sends whatever B2500 image it is given and leaves the decision to the device, as in reality. It
+marsemu sends whatever file it is given and leaves the decision to the device, as in reality. It
 only notes what does not fit. Seen in the emulator:
 
 | Image | What the device does |
@@ -557,6 +557,10 @@ only notes what does not fit. Seen in the emulator:
 | old generation (V220.12) on the new bootloader (V224.1) | accepts it; its application then crashes at every start |
 | V219.8 filled up to 224 KB, on V220.12 | takes it all, refuses it at the end, and keeps running |
 | HMA V223.1 on V220.12 | accepts it, erases its bootloader, and does not start again |
+| firmware of something else (a Venus battery board's), on either | accepts it, and does not start again |
+
+The device looks at the size and the checksum only, and whoever sends the file names both. For a file that is no
+B2500 image marsemu works them out itself; whether the official app would send one is not known.
 
 An update takes about a minute of the device's time and one or two of yours.
 A new-generation bootloader refuses an unfinished transfer and waits for the next one. When the power goes while the

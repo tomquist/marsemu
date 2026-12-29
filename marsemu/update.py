@@ -17,7 +17,8 @@ generation that replaces the bootloader.  The device then waits for an image of 
 HMA V223.1 is built like it, but its bootloader is not where its program takes it from.
 
 Whether an image fits is for the device to decide, as in reality.  It accepts some that it
-can't start afterwards, and so does the emulated one: V223.1, or an old image on a new bootloader.
+can't start afterwards, and so does the emulated one: V223.1, an old image on a new bootloader,
+or the firmware of something else: it looks at the size and the checksum only.
 
 The protocol was read from the firmwares and tried with them in the emulator; no app was
 recorded.  What is known is therefore what the firmware accepts, not what an app sends.
@@ -79,11 +80,15 @@ class UpdateImage:
         self.intact = bool(good)
         # a damaged one: by where an application starts
         gens = good or [gen for gen in records if self._has_application(image, LAYOUTS[gen][1])]
-        if not gens:
-            raise UpdateError(f"{self.name}: no B2500 image with a bootloader and an application: nothing to send")
         #: replaces the bootloader: it has the records of both generations, each for one part of it
         self.migration = len(good) == 2
-        self.generation = gens[0]
+        #: the bootloader it is for; None for a file that is no B2500 image, which is sent as it is
+        self.generation: Optional[str] = gens[0] if gens else None
+        if not gens:
+            if not image:
+                raise UpdateError(f"{self.name}: the file is empty")
+            self.payload, self.size, self.checksum = image, len(image), checksum(image)
+            return
         size, check = records[self.generation]
         start = LAYOUTS[self.generation][1]
         self.payload = image[start:] if self.migration else image[start:start + size]
@@ -290,9 +295,11 @@ class FirmwareUpdate:
         self.before = yield from self._identify()
         where = self.running
         self._tell(f"{self._describe(self.before)}; sending {img.name} ({len(img.payload)} bytes)")
-        if not img.intact:
+        if img.generation is None:
+            self._tell("note: this is no B2500 image; the whole file is sent, with its own size and checksum")
+        elif not img.intact:
             self._tell("note: the image does not match the size and checksum it carries")
-        if where != img.generation and (where, img.generation) != ("bootloader", "new"):
+        if img.generation and where != img.generation and (where, img.generation) != ("bootloader", "new"):
             self._tell(f"note: the image is for the {img.generation} bootloader"
                        + ("; HMA V221.1 (HMJ V101) leads there" if where == "old" else ""))
         if where == "new":
@@ -312,7 +319,7 @@ class FirmwareUpdate:
         self._tell("restarting")
         yield from self._link(adverts)
         self.after = yield from self._identify()
-        want = "bootloader" if img.migration else img.generation
+        want = "bootloader" if img.migration else img.generation or ("old" if where == "old" else "new")
         if self.running != want:
             raise UpdateError(f"after the restart the device runs its {self.running}, not the "
                               + ("bootloader" if img.migration else "application"))

@@ -61,10 +61,14 @@ def test_a_damaged_image_is_sent_with_the_numbers_it_carries(gen):
     assert cut.size == len(app) and len(cut.payload) == len(app) - 0x100
 
 
-def test_a_foreign_file_has_nothing_to_send():
-    for bad in (b"", b"\xff" * 0x20000, bytes(0x20000)):
-        with pytest.raises(UpdateError, match="no B2500 image"):
-            UpdateImage(bad)
+def test_a_foreign_file_is_sent_as_it_is():
+    foreign = bytes(range(256)) * 0x90
+    d, said = FakeDevice(accept=False), []
+    with pytest.raises(UpdateError, match="refused command 52"):
+        install_update(d, foreign, said.append)
+    assert d.stored == foreign and any("no B2500 image" in line for line in said)
+    with pytest.raises(UpdateError, match="empty"):
+        UpdateImage(b"")
 
 
 def test_frames():
@@ -261,7 +265,8 @@ def test_the_command_tells_of_updates_that_did_not_finish(tmp_path, capsys):
     assert cli.main([*args, "--update", str(new), "--update", str(new)]) == 1
     err = capsys.readouterr().err
     assert "new.bin: not finished" in err and "new.bin: not started" in err
-    assert cli.main([*args, "--update", str(dev)]) == 2
+    new.write_bytes(b"")
+    assert cli.main([*args, "--update", str(new)]) == 2
 
 
 # ----------------------------------------------------------------- a program that replaces itself
