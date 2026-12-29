@@ -23,8 +23,10 @@ Two images change the bootloader and hold no application:
 * **HMA V221.1** (HMJ V101 is the same file) goes in as an update for the old bootloader and puts
   107 in its place.
 * **HMA V223.1** is built the same way, but is **not usable**: the place its program copies the new bootloader from
-  (0xF000) is empty. In marsemu it erases the bootloader, and the device does not start again.
-  marsemu refuses to send it.
+  (0xF000) is empty. In marsemu the device accepts it, erases its bootloader and does not start again.
+  Its last block has one byte, and the running application (seen with V220.12) does not confirm it. A sender that gives up
+  there leaves the device on its old firmware; one that goes on, or fills the block up, does not.
+  Which of them the official app does is not known; marsemu goes on.
 
 No bootloader replaces itself. An update over Bluetooth writes the application only, so a device with
 107 that gets HMA V232 keeps 107, although the file contains 108. `uboot_version` in the device's description
