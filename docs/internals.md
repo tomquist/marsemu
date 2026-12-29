@@ -210,6 +210,9 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   HardFault), also for DMA (transfer error) and for the stack frame of an interrupt;
   the SRAM has the size of the part instead of at least 256 KB, and it starts with
   random content (`--strict-seed N` for another one); system memory is read-only.
+  With `--worn-flash` this shows a race in HMJ-2 110 and 116: the bootloader leaves its SysTick on, and when it
+  interrupts the application before that has cleared its RAM, the handler uses a random index. With some seeds the
+  firmware then stops in a HardFault 23 ms after power-on. Whether the timing on a device can fit is not known.
 * *faults*: every fault of the CPU is listed, also one the firmware recovers from. Faults here only:
   LDM, STM, LDRD, STRD, VLDR, VSTR, LDREX and STREX at an address that is not a multiple of 4 (LDREXH, STREXH: 2),
   an FPU instruction while the CPACR leaves the FPU off, and system registers read or written by
