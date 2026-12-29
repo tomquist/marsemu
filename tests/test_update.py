@@ -30,6 +30,7 @@ def published(generation="old", size=0x1000, extra=b""):
 def migration():
     """Like HMA V221.1: a small old-generation application, more behind it, and a record for that too."""
     img = bytearray(published("old", 0x2800)[0]) + bytes(range(256)) * 0x120
+    img[0xF000:0xF008] = struct.pack("<2I", 0x20008000, 0x08000401)       # the new bootloader
     img[0x7000:0x7008] = struct.pack("<2I", 0x2000, checksum(img[0x7800:0x9800]))
     app = img[0x2800:0x5000]
     struct.pack_into("<2I", img, 0x2000, len(app), checksum(app))
@@ -47,6 +48,13 @@ def test_an_image_that_replaces_the_bootloader_is_sent_whole():
     img = migration()
     u = UpdateImage(img)
     assert u.migration and u.generation == "old" and u.payload == img[0x2800:]
+
+
+def test_an_image_that_would_replace_the_bootloader_by_nothing_is_refused():
+    img = bytearray(migration())
+    img[0xF000:0xF008] = b"\xff" * 8
+    with pytest.raises(UpdateError, match="would not start again"):
+        UpdateImage(bytes(img))
 
 
 @pytest.mark.parametrize("gen", ["old", "new"])
@@ -79,7 +87,7 @@ def test_frames():
 class FakeDevice:
     """Answers like a B2500, as far as the sender can tell."""
 
-    def __init__(self, vtor=0x08002800, accept=True, mute_at=None, restarts=True, comes_up_as=None):
+    def __init__(self, vtor=0x08002800, uboot=True, accept=True, mute_at=None, restarts=True, comes_up_as=None):
         clock = Clock()
         self.machine = SimpleNamespace(clock=clock, reset_hooks=[], reset_count=1, nvic=SimpleNamespace(vtor=vtor))
         self.profile, self.external = SimpleNamespace(name="b2500-v2"), None
@@ -87,7 +95,7 @@ class FakeDevice:
         self.listeners = {}
         self.ble_adv, self.ble_connected = True, False
         self.accept, self.mute_at, self.restarts, self.comes_up_as = accept, mute_at, restarts, comes_up_as
-        self.frames, self.stored = [], b""
+        self.uboot, self.frames, self.stored = uboot, [], b""
 
     def on(self, event, fn):
         self.listeners.setdefault(event, []).append(fn)
@@ -120,7 +128,7 @@ class FakeDevice:
         cmd, rest = data[2], data[3:-1]
         if cmd == 0x23:
             if data[3] == 0x04:
-                self.answer(app_frame(0x04, b"type=HMA-1,version=1.2"))
+                self.answer(app_frame(0x04, b"type=HMA-1,version=1.2" + b",uboot_version=107" * self.uboot))
             elif self.restarts:
                 self.comes_up_as, then = 0x08000000, self.comes_up_as
                 self.restart()
@@ -177,6 +185,7 @@ def test_an_update_of_the_new_generation_goes_to_the_bootloader():
     (dict(vtor=0x08002800), "new", "needs HMA V221.1"),
     (dict(vtor=0x08007800), "old", "has the new one"),
     (dict(vtor=0x08000000), "old", "has the new one"),
+    (dict(vtor=0x08000000, uboot=False), "new", "no bootloader that takes updates"),
     (dict(vtor=0x08007800, restarts=False), "new", "did not restart into its bootloader"),
     (dict(accept=False), "old", "refused command 52"),
     (dict(mute_at=256), "old", "no answer to command 51 at 0x100"),
@@ -206,6 +215,15 @@ def test_a_restart_in_the_middle_ends_the_update():
     assert u.done and not u.ok and "restarted" in u.error
 
 
+def test_an_update_that_took_too_long_is_over():
+    d, img = FakeDevice(), published("old")[0]
+    with pytest.raises(UpdateError, match="not finished after 2 s"):
+        install_update(d, img, timeout=2)
+    assert not d.machine.reset_hooks and not any(d.listeners.values())
+    d.stored = b""
+    assert install_update(d, img).ok
+
+
 def test_only_an_emulated_b2500_gets_updates():
     img = published("old")[0]
     d = FakeDevice()
@@ -216,6 +234,18 @@ def test_only_an_emulated_b2500_gets_updates():
     d.profile.name = "venus3"
     with pytest.raises(UpdateError, match="only for the B2500"):
         FirmwareUpdate(d, img)
+
+
+def test_the_command_tells_of_updates_that_did_not_finish(tmp_path, capsys):
+    from marsemu import cli
+    dev, new = tmp_path / "dev.bin", tmp_path / "new.bin"
+    dev.write_bytes(image(OLD).replace(b"\xff" * 32, b"AT+QBLE\0MST_B2500\0".ljust(32, b"\0"), 1))
+    new.write_bytes(published("old")[0])
+    args = ["b2500", str(dev), "--http-port", "0", "--no-setup", "-t", "0.01"]
+    assert cli.main([*args, "--update", str(new), "--update", str(new)]) == 1
+    err = capsys.readouterr().err
+    assert "new.bin: not finished" in err and "new.bin: not started" in err
+    assert cli.main([*args, "--update", str(dev)]) == 2
 
 
 # ----------------------------------------------------------------- a program that replaces itself
@@ -296,6 +326,47 @@ def test_a_state_dir_of_an_older_version_starts_with_the_image_file(tmp_path):
     emu = emulator(OLD, tmp_path)
     replaced(emu, NEW)
     (tmp_path / "device.json").unlink()
+    assert emulator(OLD, tmp_path).machine.flash_bytes()[0x400:0x404] == OLD
+
+
+def test_settings_are_no_new_program(tmp_path):
+    emu, called = emulator(OLD, tmp_path), []
+    emu.program_hooks.append(lambda: called.append(1))
+    replaced(emu, NEW)
+    flash = bytearray(emu.machine.flash_bytes())
+    flash[0x3F000:0x3F004] = b"\x01\x02\x03\x04"
+    emu.machine.load_flash(bytes(flash))
+    emu.machine._reset_req = "SYSRESETREQ"
+    emu.run(seconds=0.001)
+    assert called == [1]
+
+
+@pytest.mark.parametrize("damage", [
+    lambda d: (d / "flash.bin").write_bytes((d / "flash.bin").read_bytes()[:0x300]),
+    lambda d: (d / "device.json").write_text(""),
+    lambda d: (d / "device.json").write_text("[]"),
+])
+def test_a_damaged_state_dir_starts_with_the_image_file(tmp_path, damage):
+    emulator(OLD, tmp_path).run(seconds=0.001)
+    damage(tmp_path)
+    assert emulator(OLD, tmp_path).machine.flash_bytes()[0x400:0x404] == OLD
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3, 4])
+def test_an_interrupted_save_never_mixes_up_the_images(tmp_path, monkeypatch, nth):
+    from marsemu import emulator as mod
+    emulator(OLD, tmp_path).run(seconds=0.001)
+    other, real, calls = emulator(NEW, tmp_path), mod.write_whole, []
+
+    def cut(path, data):
+        calls.append(path)
+        if len(calls) == nth:
+            raise OSError("the disk is full")
+        real(path, data)
+    monkeypatch.setattr(mod, "write_whole", cut)
+    with pytest.raises(OSError):
+        other.run(seconds=0.001)
+    monkeypatch.undo()
     assert emulator(OLD, tmp_path).machine.flash_bytes()[0x400:0x404] == OLD
 
 
@@ -421,5 +492,32 @@ def test_the_old_bootloader_finishes_an_update_after_a_power_cut(tmp_path):
         b.control.on("mqtt_subscribe", subs.append)
         b.run(40, until=lambda: bool(subs))
         assert subs and app() == img.payload and m.fault is None and m.reset_count == 2
+    finally:
+        b.close()
+
+
+@pytest.mark.firmware
+def test_the_wifi_module_updates_itself_when_a_phone_says_so():
+    """HMA V232 passes the address on; the module's own firmware downloads and installs the package."""
+    from marsemu.fc41d.net import Network
+    archive = os.environ.get("MARSEMU_ARCHIVE", "")
+    old, new = (glob.glob(f"{archive}/**/{v}/*.rbl", recursive=True) for v in ("202409090159", "202512040635"))
+    if not archive or not old or not new:
+        pytest.skip("module packages not available")
+    net = Network()                             # offline: this rule answers, nothing leaves the host
+    with open(new[0], "rb") as f:
+        net.add_http_rule("module.rbl", 200, f.read())
+    b = B2500(found("HMA-1/V232/*.bin"), control_kwargs=dict(network=net, fc41d_firmware=old[0]))
+    try:
+        e, subs, versions = b.control, [], []
+        e.on("mqtt_subscribe", subs.append)
+        e.on("at_rx", lambda line, ms=None: "+QVERSION" in str(line) and versions.append(str(line)))
+        b.run(60, until=lambda: bool(subs))
+        program, before = e.machine.flash_bytes()[:0x30000], len(subs)
+        e.ble_write(app_frame(0x24, b"\xaahttp://fw.example.com/module.rbl"))
+        b.run(60, until=lambda: len(subs) > before)
+        assert "202409090159" in versions[0] and "202512040635" in versions[-1]
+        assert len(subs) > before               # online again, by itself
+        assert e.machine.flash_bytes()[:0x30000] == program and e.machine.reset_count == 1
     finally:
         b.close()

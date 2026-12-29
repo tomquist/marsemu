@@ -730,6 +730,7 @@ def cmd_venus3(args) -> int:
         e.on("at", lambda line: print(f"[{v.time:8.1f}] AT  {line}", flush=True))
         e.on("at_rx", lambda line, ms=None: print(
             f"[{v.time:8.1f}] AT< {line}" + ("" if ms is None else f"  (+{ms:.0f} ms)"), flush=True))
+    updates: list = []
     if getattr(args, "update", None):
         from ..update import FirmwareUpdate, UpdateError
         try:
@@ -782,4 +783,7 @@ def cmd_venus3(args) -> int:
         v.close()
         code = tools.finish()
     print(f"{v.time:.1f} virtual seconds in {time.time() - t0:.1f} s", flush=True)
-    return halt_exit_code(v) or code
+    for u in updates:
+        if not u.done:
+            print(f"--update {u.image.name}: {'not finished' if u.started else 'not started'}", file=sys.stderr)
+    return halt_exit_code(v) or code or int(any(not u.ok for u in updates))

@@ -6,14 +6,15 @@ it.  Nothing here writes to the emulated flash.
 
 Two generations of bootloader exist, and an image fits one of them (:class:`UpdateImage`):
 
-* *old* (HMB V131+, HMA V119-V220 and V241-V255, HMJ V100): the application is linked at
+* *old* (HMB V131+, HMA V119-V220, V221.2-V221.7 and V241-V255, HMJ V100): the application is linked at
   0x08002800.  The running application stores the update in the upper half of the flash,
   and the bootloader copies it after a reset.
-* *new* (HMA V224+, HMJ V104+): linked at 0x08007800.  The application restarts into the
+* *new* (HMA V222.1 and V224+, HMJ V104+): linked at 0x08007800.  The application restarts into the
   bootloader, which receives the update itself, in place of the old application.
 
 HMA V221.1 (HMJ V101 is the same file) leads from one to the other: an update for the old
 generation that replaces the bootloader.  The device then waits for an image of the new one.
+HMA V223.1 is built like it, but its bootloader is not where its program takes it from: refused.
 
 The protocol was read from the firmwares and tried with them in the emulator; no app was
 recorded.  What is known is therefore what the firmware accepts, not what an app sends.
@@ -45,6 +46,8 @@ log = logging.getLogger("emu.update")
 BLOCK = 128
 #: generation -> (offset of the image's size and checksum, offset of the application, room for it)
 LAYOUTS = {"old": (0x2000, 0x2800, 0x1B800), "new": (0x7000, 0x7800, 0x2D000)}
+#: where an image that replaces the bootloader holds the new one
+NEW_BOOTLOADER = 0xF000
 #: a phone's next write leaves with the next connection event (assumed; 15 to 30 ms are usual)
 ROUND_TRIP_MS = 20.0
 
@@ -81,9 +84,20 @@ class UpdateImage:
         self.migration = len(sizes) == 2
         self.generation = "old" if "old" in sizes else "new"
         _, start, room = LAYOUTS[self.generation]
+        if self.migration and not self._has_bootloader(image):
+            raise UpdateError(f"{self.name}: it replaces the bootloader but holds none where it takes it from "
+                              f"(0x{NEW_BOOTLOADER:X}), as HMA V223.1: the device would not start again")
         self.payload = image[start:] if self.migration else image[start:start + sizes[self.generation]]
         if len(self.payload) > room:
             raise UpdateError(f"{self.name}: {len(self.payload)} bytes, more than the {room} the device has room for")
+
+    @staticmethod
+    def _has_bootloader(image: bytes) -> bool:
+        """Is there a vector table: a stack in the RAM and a start address in the bootloader's flash?"""
+        if len(image) < NEW_BOOTLOADER + 8:
+            return False
+        sp, reset = struct.unpack_from("<2I", image, NEW_BOOTLOADER)
+        return sp >> 20 == 0x200 and 0x08000000 < reset < 0x08000000 + LAYOUTS["new"][0]
 
     @property
     def checksum(self) -> int:
@@ -170,6 +184,15 @@ class FirmwareUpdate:
         self.emu.machine.reset_hooks.append(self._soon)
         self._steps = self._update()
         self._advance(None)
+
+    @property
+    def started(self) -> bool:
+        return self._steps is not None
+
+    def cancel(self, why: str = "cancelled") -> None:
+        """Send nothing more; the device keeps what it has."""
+        if self._steps is not None and not self.done:
+            self._finish(why)
 
     @property
     def running(self) -> str:
@@ -273,6 +296,8 @@ class FirmwareUpdate:
         yield from self._link()
         self.before = yield from self._identify()
         where = self.running
+        if where == "bootloader" and "uboot_version" not in self.before:
+            raise UpdateError("the device has no bootloader that takes updates (HMB before V131)")
         self._tell(f"{self._describe(self.before)}; sending {img.name} ({len(img.payload)} bytes)")
         if where != img.generation and (where, img.generation) != ("bootloader", "new"):
             raise UpdateError(f"{img.name} is for the {img.generation} bootloader, and the device has the "
@@ -333,7 +358,8 @@ def install_update(device, image, say: Optional[Callable[[str], None]] = None, t
     if not update.done:
         device.run(timeout, until=lambda: update.done)
     if not update.done:
-        raise UpdateError(f"not finished after {timeout:.0f} s")
+        m = update.emu.machine
+        update.cancel(f"the device halted ({m.fault})" if getattr(m, "fault", None) else f"not finished after {timeout:.0f} s")
     if not update.ok:
         raise UpdateError(update.error)
     return update

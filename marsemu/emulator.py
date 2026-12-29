@@ -71,6 +71,15 @@ class UartTap(UartDevice):
         self.emu.machine.console(self.name, text)
 
 
+def write_whole(path: str, data: bytes) -> None:
+    """Replace the file at once: an interrupted save leaves the last one, not half of a new one."""
+    with open(path + ".tmp", "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".tmp", path)
+
+
 class Emulator:
     """A Marstek device: firmware + MCU + board + FC41D + network."""
 
@@ -118,7 +127,7 @@ class Emulator:
         #: of the run before in this state_dir: the image file it started from, and the chip's id
         self._record = self._read_record()
         self.uid = uid or bytes.fromhex(self._record.get("uid", "")) or hashlib.sha1(image).digest()[:12]
-        self._image_id = hashlib.sha256(image).hexdigest()
+        self._image_id, self._image_size = hashlib.sha256(image).hexdigest(), len(image)
         if p.soc == "stm32g4":
             from .periph import stm32
             stm32.build_g4(m, uid=self.uid, flash_kb=p.flash_kb)
@@ -195,6 +204,7 @@ class Emulator:
         #: delay loops that only reload the watchdog, skipped the same way
         self.watchdog_waits: List[int] = []
         self._find_loops()
+        self._area = self._program_area()
         #: called after a reset that starts another program than :attr:`image` was
         #: (an update; :attr:`image` is the new one by then)
         self.program_hooks: List[Callable[[], None]] = []
@@ -347,8 +357,14 @@ class Emulator:
         path = self._record_path()
         if not path or not os.path.exists(path):
             return {}
-        with open(path) as f:
-            return json.load(f)
+        try:
+            with open(path) as f:
+                record = json.load(f)
+            bytes.fromhex(record.get("uid", ""))
+            return record
+        except (ValueError, AttributeError, TypeError):
+            log.warning("%s is damaged: starting with the image file, not with the program in the saved flash", path)
+            return {}
 
     def _find_loops(self) -> None:
         """Sleep through the idle and wait loops of the current program (instead of the last one's)."""
@@ -368,12 +384,19 @@ class Emulator:
         flash = self.machine.flash_bytes()[self.base - self.machine.flash_base:]
         return self.image if flash.startswith(self.image) else flash.rstrip(b"\xff")
 
+    def _program_area(self) -> bytes:
+        """The flash that the image file covers: settings and logs are behind it, and another
+        program differs in it, however long it is."""
+        start = self.base - self.machine.flash_base
+        return self.machine.flash_bytes()[start:start + self._image_size]
+
     def _check_program(self) -> None:
         """After a reset: the program may have replaced itself, or parts of itself."""
-        image = self._program()
-        if image == self.image:
+        area = self._program_area()
+        if area == self._area:
             return
-        self.image = image
+        self._area = area
+        self.image = self._program()
         self._find_loops()
         for fn in self.program_hooks:
             fn()
@@ -392,7 +415,9 @@ class Emulator:
             data = open(flash_path, "rb").read()[: m.flash_size]
             m.load_flash(data)
             log.info("restored flash state from %s", flash_path)
-            if self._record.get("image") == self._image_id:
+            if len(data) < m.flash_size:
+                log.warning("%s is cut short: writing the image file again", flash_path)
+            elif self._record.get("image") == self._image_id:
                 # the device of the run before: it keeps an update that it got since then
                 self.image = self._program()
                 return
@@ -417,10 +442,18 @@ class Emulator:
         finally:                              # the flash and the module's state do not depend on theirs
             flash_path, mod_path = self._paths()
             if flash_path:
-                open(flash_path, "wb").write(self.machine.flash_bytes())
-                json.dump({"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
-                           "ssid": self.fc41d.cfg.ssid, "password": self.fc41d.cfg.password},
-                          open(mod_path, "w"), indent=1)
-                if self.profile.soc != "f2803x":
-                    with open(self._record_path(), "w") as f:
-                        json.dump({"image": self._image_id, "uid": self.uid.hex()}, f, indent=1)
+                record = {"image": self._image_id, "uid": self.uid.hex()}
+                keeps = self.profile.soc != "f2803x"
+                if keeps and self._record.get("image") != self._image_id:
+                    # until the flash is this image's too, the record names none
+                    self._write_json(self._record_path(), {"uid": record["uid"]})
+                write_whole(flash_path, bytes(self.machine.flash_bytes()))
+                self._write_json(mod_path, {"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
+                                            "ssid": self.fc41d.cfg.ssid, "password": self.fc41d.cfg.password})
+                if keeps and self._record != record:
+                    self._write_json(self._record_path(), record)
+                    self._record = record
+
+    @staticmethod
+    def _write_json(path: str, data: dict) -> None:
+        write_whole(path, json.dumps(data, indent=1).encode())
