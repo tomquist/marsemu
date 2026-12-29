@@ -360,9 +360,15 @@ class Emulator:
         try:
             with open(path) as f:
                 record = json.load(f)
+            pending = record.pop("pending", None)
+            if pending:
+                # a save with another image file was interrupted: before or after the flash was written?
+                with open(self._paths()[0], "rb") as f:
+                    if hashlib.sha256(f.read()).hexdigest() == pending["flash"]:
+                        record = {k: pending[k] for k in ("image", "uid")}
             bytes.fromhex(record.get("uid", ""))
             return record
-        except (ValueError, AttributeError, TypeError):
+        except (ValueError, AttributeError, TypeError, KeyError, FileNotFoundError):
             log.warning("%s is damaged: starting with the image file, not with the program in the saved flash", path)
             return {}
 
@@ -442,12 +448,14 @@ class Emulator:
         finally:                              # the flash and the module's state do not depend on theirs
             flash_path, mod_path = self._paths()
             if flash_path:
-                record = {"image": self._image_id, "uid": self.uid.hex()}
+                flash = bytes(self.machine.flash_bytes())
                 keeps = self.profile.soc != "f2803x"
+                record = {"image": self._image_id, "uid": self.uid.hex()} if keeps else {}
                 if keeps and self._record.get("image") != self._image_id:
-                    # until the flash is this image's too, the record names none
-                    self._write_json(self._record_path(), {"uid": record["uid"]})
-                write_whole(flash_path, bytes(self.machine.flash_bytes()))
+                    # the record and the flash change one after the other: whichever flash is there, it fits
+                    self._write_json(self._record_path(), {
+                        **self._record, "pending": {**record, "flash": hashlib.sha256(flash).hexdigest()}})
+                write_whole(flash_path, flash)
                 self._write_json(mod_path, {"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
                                             "ssid": self.fc41d.cfg.ssid, "password": self.fc41d.cfg.password})
                 if keeps and self._record != record:

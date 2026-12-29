@@ -224,6 +224,21 @@ def test_an_update_that_took_too_long_is_over():
     assert install_update(d, img).ok
 
 
+def test_an_update_ends_when_the_run_fails():
+    d = FakeDevice()
+    run = d.run
+
+    def fails(seconds, until):
+        run(seconds, lambda: len(d.stored) >= 512)
+        raise OSError("the disk is full")
+    d.run = fails
+    with pytest.raises(OSError):
+        install_update(d, published("old")[0])
+    assert not d.machine.reset_hooks and not any(d.listeners.values())
+    run(5, lambda: False)
+    assert len(d.stored) == 512
+
+
 def test_only_an_emulated_b2500_gets_updates():
     img = published("old")[0]
     d = FakeDevice()
@@ -368,6 +383,33 @@ def test_an_interrupted_save_never_mixes_up_the_images(tmp_path, monkeypatch, nt
         other.run(seconds=0.001)
     monkeypatch.undo()
     assert emulator(OLD, tmp_path).machine.flash_bytes()[0x400:0x404] == OLD
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_a_save_of_another_image_that_fails_leaves_the_update_before_it(tmp_path, monkeypatch, nth):
+    from marsemu import emulator as mod
+    replaced(emulator(OLD, tmp_path), NEW)
+    other, real, calls = emulator(thumb(0x3601, 0xE7FD), tmp_path), mod.write_whole, []
+
+    def cut(path, data):
+        calls.append(path)
+        if len(calls) == nth:
+            raise OSError("the disk is full")
+        real(path, data)
+    monkeypatch.setattr(mod, "write_whole", cut)
+    with pytest.raises(OSError):
+        other.run(seconds=0.001)
+    monkeypatch.undo()
+    assert emulator(OLD, tmp_path).machine.flash_bytes()[0x400:0x404] == NEW
+
+
+def test_a_c2000_device_saves_its_state(tmp_path):
+    img = bytes.fromhex("7f00a70b") + bytes(64) + "AT+QVERSION".encode("utf-16-le") + bytes(64)
+    emu = Emulator(img, state_dir=str(tmp_path))
+    emu.save_state()
+    assert (tmp_path / "flash.bin").exists() and (tmp_path / "fc41d.json").exists()
+    assert not (tmp_path / "device.json").exists()
+    Emulator(img, state_dir=str(tmp_path)).save_state()
 
 
 def test_the_chip_id_given_last_is_kept(tmp_path):

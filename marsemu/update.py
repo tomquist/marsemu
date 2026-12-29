@@ -356,7 +356,11 @@ def install_update(device, image, say: Optional[Callable[[str], None]] = None, t
     update = FirmwareUpdate(device, image, say)
     update.start()
     if not update.done:
-        device.run(timeout, until=lambda: update.done)
+        try:
+            device.run(timeout, until=lambda: update.done)
+        except BaseException as exc:        # also a Ctrl-C: nothing goes on behind the caller's back
+            update.cancel(f"the run ended: {exc!r}")
+            raise
     if not update.done:
         m = update.emu.machine
         update.cancel(f"the device halted ({m.fault})" if getattr(m, "fault", None) else f"not finished after {timeout:.0f} s")

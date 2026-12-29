@@ -709,6 +709,7 @@ class B2500Plant:
         if not self.v1:                                 # its layout is a fixed one
             self.layout = None
             self._layout_pending = True
+            self._refresh_adc()
 
     def _resolve_layout(self) -> None:
         """Which ADC channel carries which signal in this build (see
