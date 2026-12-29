@@ -1,7 +1,8 @@
 """Run the HMA pass-through decision in stock firmware with controlled inputs.
 
-The MCU executes one dispatch at a time. Only the test supplies RAM inputs
-and time. The plant sees GPIO, never the state number or the settings.
+The focused tests supply RAM inputs and time for individual decisions.
+The boot test uses only sunlight, inverter loads and MQTT. In both cases
+the plant sees GPIO, never the state number or the settings.
 """
 import hashlib
 import os
@@ -9,8 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from marsemu import B2500
+from marsemu import B2500, House, connect_house
 from marsemu.fc41d.net import Network
+from marsemu.plant.battery import LfpPack
 
 pytestmark = pytest.mark.firmware
 
@@ -30,13 +32,19 @@ FIRST = 0x2000
 
 
 @pytest.fixture(params=IMAGES)
-def board(request):
+def firmware(request):
     name, digest, start, end, shift, routines = request.param
     path = Path(os.environ.get("MARSEMU_FIRMWARE", "firmware")) / "HMA-1" / name
     if not path.is_file():
         pytest.skip(f"missing {path}")
     image = path.read_bytes()
     assert hashlib.sha256(image).hexdigest() == digest, f"unexpected image at {path}"
+    return image, start, end, shift, routines
+
+
+@pytest.fixture
+def board(firmware):
+    image, start, end, shift, routines = firmware
     device = B2500(image, direct_pv=True, control_kwargs=dict(strict=True, strict_seed=42, network=Network()))
     try:
         m = device.control.machine
@@ -152,3 +160,35 @@ def test_stock_pass_through_ends_when_soc_falls(stock):
     assert stock(40002) == (2, BOTH)
     assert stock(40003, full=False) == (2, BOTH)
     assert stock(40004, full=False, soc=99) == (0, 0)
+
+
+def test_stock_pass_through_from_boot(firmware):
+    """No CPU hooks, register writes or injected pack flags. Let the pack reach full under charge."""
+    image = firmware[0]
+    device = B2500(image, pv=[300, 300], inverter_w=[100, 180], direct_pv=True,
+                   pack=LfpPack(cells_n=14, capacity_ah=50, soc=1),
+                   control_kwargs=dict(strict=True, strict_seed=42, network=Network()))
+    try:
+        connect_house(device, House({"A": 400}))
+        topics = []
+        device.control.on("mqtt_subscribe", topics.append)
+        m = device.control.machine
+        # Sample before each command. Allow for the pack to fill, the
+        # qualification delay and the inverter trackers to start drawing.
+        commands = {32: "cd=31,touchuan_disa=0", 145: "cd=31,touchuan_disa=1"}
+        states = {}
+        for sec in range(1, 150):
+            device.run(1)
+            states[sec] = device.status()
+            if sec in commands:
+                assert topics and device.control.mqtt_inject(topics[0], commands[sec])
+        assert states[32]["direct_on"] == [False, False]
+        assert states[145]["direct_on"] == [True, True]
+        assert all(w > 0 for w in states[145]["direct_w"])
+        assert states[149]["direct_on"] == [False, False]
+        assert states[149]["direct_w"] == [0, 0]
+        assert not any(s["afe_trips"] for s in states.values())
+        assert not m.fault and m.reset_count == 1
+        assert not [v for v in m.violations() if not v["note"]]
+    finally:
+        device.close()

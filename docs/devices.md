@@ -460,6 +460,12 @@ set at 76% it starts the change, then cancels it on the next decision. Once
 pass-through is active, clearing the flag at 100% leaves it active. Changing
 the charge reading to 99% then opens both switches.
 
+A separate test boots each stock image with two 300 W panels, inverter
+limits of 100 W and 180 W, and a 14-cell pack starting at 100%. It uses
+the stock MQTT command `cd=31,touchuan_disa=0` to allow pass-through and
+`cd=31,touchuan_disa=1` to stop it. The simulated pack reaches the full
+condition under charge, without the test setting the firmware's internal flag.
+
 The firmware establishes the pin order and timing. The electrical model
 assumes a direct connection to the same channel's inverter and zero current
 at the converter sensors during pass-through. The actual wiring, sensor
