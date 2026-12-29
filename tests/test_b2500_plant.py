@@ -849,7 +849,10 @@ def test_direct_solar_switches(b2500_bench):
     s = b.plant.status()
     assert s["direct_on"] == [True, True]
     assert s["direct_w"] == pytest.approx([300, 180], abs=6)
-    assert s["pv_w"] == s["out_w"] == [0, 0]
+    assert s["pv_w"] == s["direct_w"]
+    assert s["out_w"] == [0, 0]
+    assert all(i > 0 for i in s["pv_a"])
+    assert s["adc"]["pv_i0"] == s["adc"]["pv_i1"] == 0
     assert s["ac_w"] == pytest.approx(sum(s["direct_w"]) * 0.955, abs=1)
     assert b.pack_power() == pytest.approx(-4, abs=0.1)
     b.pins(6, 12)
@@ -874,3 +877,42 @@ def test_direct_solar_opt_in_and_conflict(b2500_bench):
     b.run(0.1)
     for k in (1, 2):
         assert f"PV{k} direct switch and converter both on" in str(p.m.violations())
+
+
+def test_direct_solar_inverter_pairing_and_handoff(b2500_bench):
+    # PB13 feeds the same inverter as PB15. PB14 remains independent.
+    b = b2500_bench(pv=[300, 180], inverter_w=[90, 240], direct_pv=True)
+    b.pins(13, 12)
+    b.run(60)
+    p = b.plant
+    assert p.status()["direct_w"] == pytest.approx([240, 90], abs=1)
+    p.override("inverter2", "off")
+    b.run(1)
+    assert p.status()["direct_w"] == pytest.approx([0, 90], abs=1)
+    assert p.pv[0].v == p.arrays[0].voc
+    p.override("inverter2")
+    b.output_ma(8000)
+    b.pins(13, 14)
+    b.run(60)
+    s = p.status()
+    assert s["direct_w"] == pytest.approx([240, 0], abs=1)
+    assert s["out_w"] == pytest.approx([90, 0], abs=1)
+    assert s["ac_w"] == pytest.approx(330 * 0.955, abs=1)
+    b.pins(14, 15)
+    b.run(60)
+    s = p.status()
+    assert s["direct_w"] == [0, 0]
+    assert s["out_w"] == pytest.approx([90, 240], abs=1)
+
+
+def test_direct_solar_dark_panel(b2500_bench):
+    b = b2500_bench(pv=[0, 180], direct_pv=True)
+    b.pins(13, 12)
+    b.run(60)
+    assert b.plant.status()["direct_on"] == [True, True]
+    assert b.plant.status()["direct_w"] == pytest.approx([0, 180], abs=6)
+    b.plant.set_pv([300, 0])
+    b.run(60)
+    assert b.plant.status()["direct_w"] == pytest.approx([300, 0], abs=6)
+    assert b.plant.ac_power == pytest.approx(300 * 0.955, abs=6)
+    assert b.pack_power() == pytest.approx(-4, abs=0.1)

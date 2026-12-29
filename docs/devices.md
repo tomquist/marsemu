@@ -437,6 +437,29 @@ the PV2 voltage the firmware reads is the output's, and `status()` counts the
 panel's power once (`passthrough` says so). Whether the board's PV2 current
 sensor sees that power is not known; it reads 0 here.
 
+On HMA-1 V230.7 and V232.2, the stock firmware drives three switches
+per channel. The [library option](library.md) `direct_pv=True` lets the
+plant follow the two pass-through switches. It defaults to off.
+
+| Stock channel | PV converter | Output converter | Pass-through |
+|---|---|---|---|
+| 0 | PB6 | PB15 | PB13 |
+| 1 | PB7 | PB14 | PB12 |
+
+[Stock firmware tests](../tests/test_b2500_routing.py) exercise each switch
+routine and run the routing decision with controlled pack, voltage and timer
+inputs. With both panels at 35 V and the pack full flag set, the firmware
+turns the converters off after 10 seconds. It waits another 30 seconds before
+raising PB13 and PB12. In split mode only PB13 rises and the first panel
+must qualify. Either `tc_dis=1` or `fktc=1` opens the direct switches on
+the next decision. A reported 100% charge alone did not start the sequence.
+
+The firmware establishes the pin order and timing. The electrical model
+assumes a direct connection to the same channel's inverter and zero current
+at the converter sensors during pass-through. The actual wiring, sensor
+placement and losses still need bench measurements. The plant follows the
+pins alone. The MCU handles all delays and voltage checks.
+
 The setup sends `cd=3,md=0` (discharge while charging), the meter (`cd=27`) and
 the adaptive mode (`cd=18,md=1`), again until the status shows them. Two things keep
 the outputs off for good, and both are the firmware's own doing:

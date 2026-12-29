@@ -398,7 +398,7 @@ class SwitchedOutput:
 
     @property
     def enabled(self) -> bool:
-        """The firmware has connected the battery or the PV2 panel to it."""
+        """The firmware has connected the battery or a panel to it."""
         return self.battery_on or self.passthrough is not None
 
     @property
@@ -409,6 +409,11 @@ class SwitchedOutput:
 
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         pass
+
+    def disconnect(self) -> None:
+        """Hand the inverter back to its output converter without ticking it twice."""
+        self._source = None
+        self.p = self.i = self.v = self.powered_s = 0.0
 
     def step(self, dt: float, v_batt: float = 0.0, dc_max: float = math.inf) -> None:
         """``dc_max``: what the battery bus can supply, W (pass-through does not use it)."""
@@ -616,7 +621,9 @@ class B2500Plant:
         # trackers with their converters. Exactly one source advances each tracker.
         if self.v1 and direct_pv:
             raise ValueError("v1 already models its single PV2 switch")
-        self.direct = [SwitchedOutput(inv) for inv in self.inverters] if direct_pv else []
+        # In panel order PB13/PB12 pair with PB15/PB14, the reverse of
+        # the v2 output stages (PB14/PB15).
+        self.direct = [SwitchedOutput(inv) for inv in reversed(self.inverters)] if direct_pv else []
         if self.v1:
             self.out = [SwitchedOutput(inv) for inv in self.inverters]
         else:
@@ -820,9 +827,8 @@ class B2500Plant:
                 self.pv[k].v, self.pv[k].i = path.v, 0.0
                 stage = self.out[1 - k]
                 stage.i = stage.v = stage.powered_s = 0.0
-            elif path._source is not None:
-                path._source = None
-                path.p = path.i = path.v = path.powered_s = 0.0
+            else:
+                path.disconnect()
         for k, c in enumerate(self.pv):
             if self.direct and self.direct[k].enabled:
                 continue
@@ -950,10 +956,16 @@ class B2500Plant:
         """v1: the PV2 panel is feeding output 2 directly (PB12), past its converter."""
         return self.v1 and self.out[1].passthrough is not None and self.arrays[1].isc > 0
 
+    def _panel_loads(self):
+        """One load per panel. The converter current sensor can read zero in pass-through."""
+        if self.direct:
+            return [path if path.enabled else c for path, c in zip(self.direct, self.pv)]
+        return [self.pv[0], self.out[1] if self.passthrough_on else self.pv[1]]
+
     @property
     def pv_power(self) -> List[float]:
-        """What each panel gives, W, to its converter or straight to output 2."""
-        return [self.pv[0].power, self.out[1].power if self.passthrough_on else self.pv[1].power]
+        """What each panel gives, W, to its converter or directly to the inverter."""
+        return [load.power for load in self._panel_loads()]
 
     @property
     def ac_power(self) -> float:
@@ -962,7 +974,7 @@ class B2500Plant:
     @property
     def pv_current(self) -> List[float]:
         """What each panel gives, A (see :attr:`pv_power`)."""
-        return [self.pv[0].i, self.out[1].i if self.passthrough_on else self.pv[1].i]
+        return [load.i for load in self._panel_loads()]
 
     def status(self) -> dict:
         """The plant's truth, except ``adc`` and ``afe``: what the firmware can read.
