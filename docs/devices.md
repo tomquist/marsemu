@@ -418,6 +418,15 @@ The voltages are new ten times a second, the CADC current four times, and while
 cells are balanced the voltages only twice. The chip's EEPROM is kept in `afe.json` in the `--state-dir`.
 `B2500(..., afe_protection=False)` turns the chip's protection off.
 
+HMA and HMJ boards have a clock chip of their own, a DS1302 on PB3 (CE), PB5 (SCLK) and PB4 (data)
+(`plant.clock_chip`). At every start the firmware takes the date from it, or sets a halted chip
+to 2023-01-01 12:00; HMA V232 logs the errors `0x51` and `0x52` if it does not answer. The emulated
+chip starts out halted, like a new one. With a `--state-dir` it is kept in `ds1302.json` and goes on
+from there, as if no time had passed; `plant.clock_chip.set(datetime)` sets it. After a read
+the firmware leaves the clock line high for the next command, which the datasheet does not
+allow: marsemu assumes that the chip takes it the way that makes the readings right (`plant.clock_chip.gated`).
+HMB builds do not use such a chip.
+
 Balancing takes charge out of the cells: the ones the firmware selects, or, as
 HMJ-2 110 and 116 set the chip up, every cell above 3.50 V. The current is
 small, about 5 mA per cell on average through the chip's own 260 Ω (typical

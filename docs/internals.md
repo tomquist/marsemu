@@ -263,11 +263,14 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   as long as the voltage is on, and the new values work after the reset that follows. A byte is lost, and
   listed, if the voltage goes or a soft reset comes within 35 ms of its write. More than 100
   writes to a byte are listed. Listed and refused are a wrong checksum, a second value in a write, a RAM write within
-  1 ms of the last one, writes to read-only registers, any access in the 250 ms after a reset, and
+  1 ms of the last one, writes to read-only registers, any access in the 250 ms after a reset (a note if the reset comes from VPRO going: many HMA and HMB
+  builds do that once and go on without the answer), and
   a transfer that stands still for 25 ms; listed only are an SCL outside 10 to 100 kHz, a read without a
   register before it, and cells selected for balancing while the chip selects them itself. A note: HMJ-2
   110 and 116 set `DIS_PF` without VPRO at every start and never look at the result, so on a device
   the secondary over-voltage protection (3.90 V for 8 s) stays on.
+* *clock chip* (B2500 v2, DS1302): a note when CE rises while SCLK is high, against the datasheet. The
+  firmware does so after every read, see `Ds1302.gated` for what the model makes of it.
 * *SPI*: no frame without `SPIEN` and `MSEL`; `SSMEN` without `SSEL` is a mode fault; the frame
   size (`DATFF`) can only change while disabled.
 * *unmodelled*: a wait loop ended only because marsemu made up a register's value; an
@@ -283,7 +286,7 @@ An empty list is no proof that a firmware works on a device. Not covered: the ti
 instructions take, the MPU, DMA to a peripheral without a clock, the clocks and set-up of the external memory
 and the QSPI window, pin multiplexing, the low-power modes, the
 front end's open-wire detection and ship mode, what holds its CTL, CHGD, DSGD and ALARM pins on the
-B2500's board, the VPRO pin of other builds than HMJ-2 110 and 116 (PA8 is taken for all), a slave that holds SDA low after
+B2500's board, a slave that holds SDA low after
 a transfer the MCU broke off, the format of what a UART receives (parity, framing and noise errors), a UART's
 transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
 everything the plant models simplify. On

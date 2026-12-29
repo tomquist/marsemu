@@ -625,6 +625,19 @@ def test_strict_mode_answers_250_ms_after_a_reset():
     assert b.found == [("warm-up", False)]
 
 
+def test_no_answer_right_after_vpro_goes_is_only_a_note():
+    """Shipped B2500 firmware addresses the chip then, and copes."""
+    b = Chip()
+    b.chip.set_vpro(True)
+    b.t += 0.02
+    b.chip.set_vpro(False)
+    assert not b.chip.start(False) and b.found == [("warm-up VPRO", True)]
+    b.run(0.3)
+    b.t += 1
+    b.send(0xEA, 0xC0)
+    assert not b.chip.start(False) and b.found[1:] == [("warm-up", False)], "after a command it is one"
+
+
 def test_a_read_without_a_register_gets_no_stale_data():
     b = Chip()
     b.chip.start(False)
