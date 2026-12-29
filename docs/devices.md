@@ -470,9 +470,10 @@ All of them start from the pack's state of charge: the profiles seed the
 settings record at 0x0803F000 the way the factory does, and the plant puts
 the SOC there for a new device. With `--state-dir` the packs' charge and temperature are kept in
 `packs.json` next to the flash, and the next run goes on from there unless
-`--soc` (or `--temp`) is given. The firmware then goes on from the SOC in its own
-record, as after a power cut: HMJ-2 116 does not store its SOC while it runs
-(none in 400 s and 4 %), so it can come back with an older value than the packs have.
+`--soc` (or `--temp`) is given. The firmware's settings
+record stays as the firmware left it, as after a power cut, so its SOC can differ from the packs'. HMJ-2 116 does not
+store its SOC while it runs (none in 400 s and 4 %) and marks the stored one as not valid about 17 s after the start. It
+then estimates from the lowest cell voltage: a pack at 37 % came back as 76 %. `--soc` sets the packs and the record.
 From Python, `B2500(pack=…)` starts from that pack and
 `B2500(…, resume=True)` prefers the saved one.
 
@@ -485,10 +486,11 @@ From Python, `B2500(pack=…)` starts from that pack and
 | Output voltage 1, 2 | none | ADC1:6, ADC1:7 | ADC1:6, ADC1:7 |
 | Output current 1, 2 | ADC1:1, ADC1:2 | ADC1:1, ADC1:2 | ADC2:5, ADC2:12 |
 
-`--device-type HMJ-2` picks the board. Without it a new device gets the one its first firmware is for, and with
-`--state-dir` it keeps that one (`board.json`), also over an update. A firmware for another board then reads
+`--device-type HMJ-2` picks the board of a new device. Without it the device gets the one its first firmware is for,
+and with `--state-dir` it keeps that one (`board.json`), also over an update; a `--device-type` for another board is
+then ignored with a warning. V221.1 (HMJ V101 is the same file) does not tell the board, so the next firmware does. A firmware for another board then reads
 the wrong signals, as it would on the device; marsemu says so at the start. The channels were read out of all published
-builds, and those for one board agree. The builds for HMA don't agree on the PV current: up to V214 and from V241 on they
+builds, and those for one board agree; an image published as HMJ-1 V226 has the HMA channels and is taken for an HMA build. The builds for HMA don't agree on the PV current: up to V214 and from V241 on they
 count 8.0 mA per step, the others 8.25. The board can only have one scale; 8.25 is assumed, so the first group reads 3 % less.
 HMF and HMK are taken for HMA boards, HMD for an HMB; none of these was seen.
 

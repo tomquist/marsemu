@@ -6,7 +6,7 @@ import pytest
 from marsemu.core.machine import Machine
 from marsemu.periph import n32g45x
 from marsemu.periph.sh367309 import CELL1
-from marsemu.plant.b2500 import B2500Plant, HMA_LAYOUT, PackStore, RSENSE_OHM, out_i_to_adc, pv_i_to_adc, v_to_adc
+from marsemu.plant.b2500 import B2500Plant, BoardStore, HMA_LAYOUT, PackStore, RSENSE_OHM, out_i_to_adc, pv_i_to_adc, v_to_adc
 from marsemu.plant.battery import LfpPack
 
 
@@ -1054,7 +1054,7 @@ def board_emu(profile="b2500-v3", family="HMA", **kw):
 
 @pytest.fixture
 def family_in_image(monkeypatch):
-    monkeypatch.setattr("marsemu.analysis.b2500.board_family", lambda image, base=0: image[:3].decode())
+    monkeypatch.setattr("marsemu.analysis.b2500.board_family", lambda image, base=0: {b"HMA": "HMA", b"HMJ": "HMJ"}.get(image[:3]))
 
 
 @pytest.mark.parametrize("profile,family,device_type,board", [
@@ -1086,10 +1086,28 @@ def test_a_device_keeps_its_board_whatever_runs_on_it(family_in_image, caplog, t
 
     assert start("HMA") == "HMA" and not [r for r in caplog.records if "board" in r.message]
     assert start("HMJ") == "HMA" and "is for an HMJ board, but this is an HMA" in caplog.text
-    assert start("HMJ", device_type="HMJ-2") == "HMJ" and "had an HMA board so far" in caplog.text
-    assert start("HMA") == "HMJ"
+    assert start("HMJ", device_type="HMJ-2") == "HMA" and "--device-type HMJ-2 is for a new device" in caplog.text
     (tmp_path / "board.json").write_text('{"board": []}')
     assert start("HMA") == "HMA" and "ignoring" in caplog.text
+
+
+@pytest.mark.parametrize("told", [None, "HMA-1"])
+def test_an_image_that_reads_no_signals_leaves_the_board_open(family_in_image, caplog, tmp_path, told):
+    """V221.1 (also HMJ V101) only replaces the bootloader: the application that follows tells the board."""
+    emu = board_emu(family="???", state_dir=str(tmp_path), device_type=told, program_hooks=[])
+    p = B2500Plant(emu)
+    p.override("pv_v1", 1234)
+    assert p.board == "HMA" and ("does not tell" in caplog.text) == (not told)
+    [store] = [x for x in emu.persist if isinstance(x, BoardStore)]
+    store.save()
+    assert (tmp_path / "board.json").exists() == bool(told)
+    emu.image = b"HMJ" * 20
+    emu.program_hooks[0]()
+    p._refresh_adc()
+    store.save()
+    assert p.board == store.load() == ("HMA" if told else "HMJ")
+    assert p._sample(*(("ADC2", 5) if told else ("ADC1", 2))) == 1234
+    assert ("wrong pins" in caplog.text) == bool(told)
 
 
 @pytest.mark.parametrize("resume,soc", [(True, 30), (False, 60)])

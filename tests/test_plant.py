@@ -582,7 +582,7 @@ def test_b2500_setup_waits_out_the_firmware_hold_after_subscribing():
     from marsemu.plant.venus3_cli import configure_self_consumption
     sim = CoSim()
     sent, handlers = [], {}
-    control = SimpleNamespace(image=b"...meter=...", on=lambda ev, fn: handlers.setdefault(ev, fn),
+    control = SimpleNamespace(profile=SimpleNamespace(name="b2500-v3"), image=b"...meter=...", on=lambda ev, fn: handlers.setdefault(ev, fn),
                               mqtt_inject=lambda t, p: sent.append((sim.now, p)))
     dev = B2500.__new__(B2500)
     dev.sim, dev.control, dev.plant = sim, control, SimpleNamespace(v1=False)

@@ -577,6 +577,8 @@ class BoardStore:
             return None
 
     def save(self) -> None:
+        if self.board is None:
+            return
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"board": self.board}, f)
@@ -652,10 +654,11 @@ class B2500Plant:
                 log.info("packs resumed from %s at %.1f %%", store.path, self.pack.soc * 100)
             emu.persist.append(store)
         # the firmware keeps its SOC in its settings record.  A device that goes on from a run before has its
-        # own, right or not: HMJ-2 116 does not store the SOC while it runs (seen over 400 s and 4 %)
+        # own, right or not: HMJ-2 116 does not store the SOC while it runs (seen over 400 s and 4 %), and it
+        # clears the mark that the stored one is valid, so after a power cut it estimates from the cell voltage
         from ..profiles import set_b2500_soc, stored_b2500_record
         if resumed and stored_b2500_record(emu) and not getattr(emu, "v1_record", None):
-            log.info("the firmware goes on from the SOC in its settings record")
+            log.info("the settings record stays as the firmware left it: its SOC can differ from the packs'")
         elif not set_b2500_soc(emu, self.pack.soc * 100):
             log.warning("no settings record to put the pack's SOC in: the firmware starts from its own idea of it, "
                         "not from %.0f %%", self.pack.soc * 100)
@@ -700,9 +703,7 @@ class B2500Plant:
         #: the faults in force, name -> value (see :meth:`override`)
         self.overrides: Dict[str, Union[float, str]] = {}
         self.adc = {}
-        #: signal -> (ADC, channel), and the PV current scale, mA per ADC count
-        self.layout, scale = BOARDS[self.board]
-        self.pv_i_ma = [scale, scale]
+        self._wire()
         self._refresh_adc()
         for name in ("ADC1", "ADC2"):
             m.bus.get(name).provider = self._sample
@@ -714,27 +715,59 @@ class B2500Plant:
         self._sense(self.afe)
         self._schedule()
 
+    def _image_board(self) -> Optional[str]:
+        """The board that the firmware is for; None if it reads no signals (V221.1, which HMJ V101 is too, only
+        replaces the bootloader)."""
+        from ..analysis.b2500 import board_family
+        if self.emu.profile.name == "b2500-v1":
+            return "HMB"
+        return board_family(getattr(self.emu, "image", b""), self.emu.base)
+
     def _choose_board(self) -> str:
-        """The board of the device type that was asked for, else the one of the run before, else the one
-        that the firmware is for."""
-        from ..profiles import default_device_type
+        """The board of the run before, else the one of the device type that was asked for, else the one that
+        the firmware is for."""
         emu = self.emu
         want = getattr(emu, "device_type", None)
-        image = getattr(emu, "image", b"")
-        fits = board_of_type(default_device_type(image, emu.base, emu.profile)) if image else \
-            "HMB" if emu.profile.name == "b2500-v1" else "HMA"
-        store = BoardStore(os.path.join(emu.state_dir, "board.json")) if getattr(emu, "state_dir", None) else None
-        before = store.load() if store else None
-        board = board_of_type(want) if want else before or fits
-        if store:
-            store.board = board
-            emu.persist.append(store)
-        if before and before != board:
-            log.warning("this device had an %s board so far; with --device-type %s it gets an %s board", before, want, board)
-        if board != fits:
+        want = want and board_of_type(want)
+        fits = self._image_board()
+        self._board_store = BoardStore(os.path.join(emu.state_dir, "board.json")) if getattr(emu, "state_dir", None) else None
+        before = self._board_store.load() if self._board_store else None
+        board = before or want or fits
+        #: neither the user nor a firmware has told yet; the next one that runs does
+        self._board_open = board is None
+        if self._board_store:
+            self._board_store.board = board
+            emu.persist.append(self._board_store)
+        if before and want and before != want:
+            log.warning("the device in this state directory has an %s board and stays one: --device-type %s is for a "
+                        "new device", before, emu.device_type)
+        if board is None:
+            log.warning("this firmware does not tell which board it is for: taken for an HMA until another one runs; "
+                        "--device-type HMJ-2 makes it an HMJ")
+        getattr(emu, "program_hooks", []).append(self._program_changed)
+        self._warn_of_other_board(board, fits)
+        return board or "HMA"
+
+    @staticmethod
+    def _warn_of_other_board(board: Optional[str], fits: Optional[str]) -> None:
+        if board and fits and board != fits:
             log.warning("the firmware is for an %s board, but this is an %s: it reads some signals from the wrong pins",
                         fits, board)
-        return board
+
+    def _program_changed(self) -> None:
+        """An update runs now.  The board stays, unless nothing has told yet which one it is."""
+        fits = self._image_board()
+        if self._board_open and fits:
+            self._board_open, self.board = False, fits
+            self._wire()
+            if self._board_store:
+                self._board_store.board = fits
+        self._warn_of_other_board(None if self._board_open else self.board, fits)
+
+    def _wire(self) -> None:
+        #: signal -> (ADC, channel), and the PV current scale, mA per ADC count
+        self.layout, scale = BOARDS[self.board]
+        self.pv_i_ma = [scale, scale]
 
     # -- MCU side
     def _sample(self, adc: str, ch: int) -> Optional[int]:
