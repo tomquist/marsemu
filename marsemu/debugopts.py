@@ -7,6 +7,8 @@ import logging
 import re
 from typing import List
 
+from .core.strict import findings
+
 #: Wi-Fi passwords in the AT transcript: AT+QSTAAPINFO[DEF]=<ssid>,<pwd>, and
 #: the app's BLE frame "<ssid><.,.><pwd>" that a real module passes on raw.
 _WIFI_AT = re.compile(r"(AT\+QSTAAPINFO(?:DEF)?=[^,]*,)(.*)", re.IGNORECASE)
@@ -225,7 +227,7 @@ class DebugTools:
             print("not modelled, but used by the firmware:" if lines else "nothing unmodelled was used")
             for line in lines:
                 print("  " + line, flush=True)
-        all_ = sim.violations() if sim else self.emu.machine.violations() if hasattr(self.emu.machine, "violations") else []
+        all_ = sim.violations() if sim else findings(self.emu.machine)
         if not getattr(self.emu.machine, "strict", False) and not all_:
             return 0
         found = [v for v in all_ if not v["note"]]

@@ -30,13 +30,18 @@ from __future__ import annotations
 
 import logging
 import random
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from unicorn import UC_PROT_EXEC, UC_PROT_READ
 
 from .bus import Peripheral
 
 log = logging.getLogger("emu.strict")
+
+
+def findings(machine) -> List[dict]:
+    """What strict mode found on ``machine``; nothing if it runs without (some models note things then too)."""
+    return machine.violations() if getattr(machine, "strict", False) else []
 
 
 class NotSupported(ValueError):

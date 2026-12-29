@@ -216,6 +216,16 @@ def test_strict_mode_is_the_default(b2500, capsys):
         b2500(SPIN, "--strict", "--lenient")
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_only_strict_boards_count_as_checked(strict):
+    from marsemu.emulator import Emulator
+    from marsemu.plant.cosim import CoSim
+    emu, sim = Emulator(image(SPIN), profile="b2500-v3", strict=strict), CoSim()
+    sim.add_emulator(emu)
+    emu.machine.violation("clock chip", "x", "some models note this without strict mode too", note=True)
+    assert len(sim.violations()) == strict
+
+
 def test_boards_without_a_strict_mode_run_without_it():
     from marsemu.core.strict import NotSupported
     from marsemu.emulator import PROFILES, Emulator

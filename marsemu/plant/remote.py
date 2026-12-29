@@ -21,6 +21,7 @@ import traceback
 from typing import Any, Callable, List, Optional
 
 from ..core.machine import is_halt
+from ..core.strict import findings
 from .canbus import Frame, Node
 
 log = logging.getLogger(__name__)
@@ -31,11 +32,6 @@ def _advance(machine, target: float) -> Optional[tuple]:
     cyc = int(round(target * machine.clock.hz)) - machine.clock.cycles
     reason = machine.run(cycles=cyc) if cyc > 0 else None
     return (reason, machine.clock.cycles / machine.clock.hz) if is_halt(reason) else None
-
-
-def _violations(emu) -> List[dict]:
-    """What strict mode found (a C28x has none)."""
-    return getattr(emu.machine, "violations", list)()
 
 
 def _child(conn, build: Callable, args: tuple, can_periph: str, parent_end=None, keep_spacing: bool = False) -> None:
@@ -61,7 +57,7 @@ def _child(conn, build: Callable, args: tuple, can_periph: str, parent_end=None,
                 return
             if msg[0] == "stop":
                 emu.save_state()
-                conn.send(("stopped", _violations(emu)))
+                conn.send(("stopped", findings(emu.machine)))
                 return
             _, target, frames, state = msg
             if state is not None:
@@ -148,7 +144,11 @@ class RemoteMcu(Node):
                 if self._busy:
                     self.finish()
                 self.conn.send(("stop",))
-                self.violations = self.conn.recv()[1] or []
+                what, result = self.conn.recv()
+                if what == "stopped":
+                    self.violations = result
+                else:
+                    log.error("%s failed while it stopped:\n%s", self.name, result)
             except (EOFError, OSError):
                 pass
             self.proc.join(2)
@@ -198,7 +198,7 @@ def _uart_child(conn, parent_end, build, args, uarts) -> None:
                 return
             if msg[0] == "stop":
                 host.emu.save_state()
-                conn.send(("stopped", _violations(host.emu)))
+                conn.send(("stopped", findings(host.emu.machine)))
                 return
             conn.send(("done", host.run(*msg[1:])))
     except Exception:  # pragma: no cover - reported to the parent
@@ -268,14 +268,16 @@ class RemoteUartMcu:
     def close(self) -> None:
         if self.host is not None:
             self.host.emu.save_state()
-            self.violations = _violations(self.host.emu)
+            self.violations = findings(self.host.emu.machine)
             return
         if self.proc.is_alive():
             try:
                 if self._busy:
                     self._answer("done")
                 self.conn.send(("stop",))
-                self.violations = self._answer("stopped") or []
-            except (EOFError, OSError, RuntimeError):
+                self.violations = self._answer("stopped")
+            except (EOFError, OSError):
                 pass
+            except RuntimeError as e:
+                log.error("while it stopped: %s", e)
             self.proc.join(2)

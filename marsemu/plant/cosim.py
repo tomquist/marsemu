@@ -15,6 +15,7 @@ import time as _time
 from typing import Callable, List, Optional, Tuple
 
 from ..core.machine import is_halt
+from ..core.strict import findings
 from .canbus import CanBus, Frame, Node
 
 log = logging.getLogger(__name__)
@@ -137,7 +138,7 @@ class CoSim:
     def violations(self) -> List[dict]:
         """What strict mode found on each MCU, as :meth:`Machine.violations` with its name as ``mcu``.
         MCUs in other processes tell theirs when they are closed."""
-        found = [(self._names[id(e)], getattr(e.machine, "violations", list)()) for e in self.emulators]
+        found = [(self._names[id(e)], findings(e.machine)) for e in self.emulators]
         found += [(getattr(r, "name", "remote"), getattr(r, "violations", ())) for r in self.remotes]
         return [{**v, "mcu": name} for name, vs in found for v in vs]
 
