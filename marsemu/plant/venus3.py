@@ -571,7 +571,7 @@ class VenusBoard:
             self._micro_image, micro = micro, None
         micro = micro or self.MICRO
         import hashlib
-        from ..emulator import Emulator
+        from ..emulator import Emulator, board_kwargs
 
         self.sim = CoSim(slice_s=slice_s, realtime=realtime)
         self.bus = CanBus(500_000)
@@ -587,8 +587,7 @@ class VenusBoard:
         self.control = Emulator(control, **(control_kwargs or {}))
         self.sim.add_emulator(self.control)
         self.control_can = self.bus.attach(EmulatorCanNode(self.control, "CAN1", "control"))
-        bms_kwargs = dict(bms_kwargs or {})
-        bms_kwargs.setdefault("profile", "aux")
+        bms_kwargs = board_kwargs(control_kwargs, bms_kwargs)
         self.parallel = parallel
         if isinstance(bms, str):
             bms = open(bms, "rb").read()

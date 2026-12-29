@@ -200,15 +200,19 @@ the flash and start again on it to see whether a firmware survives that.
 
 ### Strict mode
 
-By default marsemu lets a firmware get as far as possible, so one can run here and
-fail on the device. `--strict` (`Emulator(..., strict=True)`, N32G45x boards) refuses
-what the chip refuses and lists it (`machine.violations()`; on the command line at
+On the N32G45x boards marsemu refuses what the chip refuses, by default. `--lenient`
+(`Emulator(..., strict=False)`) lets a firmware get as far as possible instead, so one can run here and
+fail on the device; the other boards (STM32, C2000) have only that. `--strict` (`strict=True`) is an error on those.
+Strict mode lists what it refused (`machine.violations()`; on the command line at
 exit, with exit code 3; a whole device with a halted MCU still exits with 1):
 
 * *memory*: an access or a jump to where nothing is mapped is a bus error (BusFault or
   HardFault), also for DMA (transfer error) and for the stack frame of an interrupt;
   the SRAM has the size of the part instead of at least 256 KB, and it starts with
   random content (`--strict-seed N` for another one); system memory is read-only.
+  With `--worn-flash` this shows a race in HMJ-2 110 and 116: the bootloader leaves its SysTick on, and when it
+  interrupts the application before that has cleared its RAM, the handler uses a random index. With some seeds the
+  firmware then stops in a HardFault 23 ms after power-on. Whether the timing on a device can fit is not known.
 * *faults*: every fault of the CPU is listed, also one the firmware recovers from. Faults here only:
   LDM, STM, LDRD, STRD, VLDR, VSTR, LDREX and STREX at an address that is not a multiple of 4 (LDREXH, STREXH: 2),
   an FPU instruction while the CPACR leaves the FPU off, and system registers read or written by
@@ -290,7 +294,8 @@ B2500's board, a slave that holds SDA low after
 a transfer the MCU broke off, the format of what a UART receives (parity, framing and noise errors), a UART's
 transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
 everything the plant models simplify. On
-a whole device with several MCUs only the control board is strict.
+a whole device the battery boards (N32G45x) are as strict as the control board, and the list names the board
+(`sim.violations()` once the device is closed); inverter, DC/DC and MPPT boards have no strict mode.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)
 

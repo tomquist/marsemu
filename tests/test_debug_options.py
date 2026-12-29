@@ -48,14 +48,14 @@ def test_whole_device_traces_and_coverage(b2500, tmp_path):
 
 
 def test_whole_device_without_watchdog(b2500, capsys):
-    assert b2500(IWDG_THEN_UDF, "-t", "1", handler=UDF) == 0          # recovers by itself
+    assert b2500(IWDG_THEN_UDF, "-t", "1", "--lenient", handler=UDF) == 0          # recovers by itself
     assert "reset (IWDG)" in capsys.readouterr().out
     assert b2500(IWDG_THEN_UDF, "-t", "1", "--no-watchdog", handler=UDF) == 1
 
 
 def test_whole_device_json_log_has_events_and_status(b2500, tmp_path):
     log = tmp_path / "j"
-    assert b2500(SPIN, "-t", "1", "--status-every", "0.4", "--json-log", str(log), "--inject", "0.5:a/b=cd=1") == 0
+    assert b2500(SPIN, "-t", "1", "--lenient", "--status-every", "0.4", "--json-log", str(log), "--inject", "0.5:a/b=cd=1") == 0
     rows = [json.loads(x) for x in log.read_text().splitlines()]
     status = [r for r in rows if r["kind"] == "status"]
     assert len(status) == 2 and {"t", "ac_w", "soc", "grid", "resets"} <= set(status[0])
@@ -204,6 +204,39 @@ def test_gdb_connection_that_breaks_leaves_no_debugger(monkeypatch):
         g.serve()
     assert not g.m.debugger and near.fileno() == -1
     far.close()
+
+
+def test_strict_mode_is_the_default(b2500, capsys):
+    missing = thumb(0x4801, 0x6801, 0xE7FE, 0xBF00) + struct.pack("<I", 0x70000000)
+    assert b2500(missing, "-t", "0.2", handler=SPIN) == 3
+    assert "read of 0x70000000" in capsys.readouterr().out
+    assert b2500(missing, "-t", "0.2", "--lenient", handler=SPIN) == 0
+    assert "strict:" not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        b2500(SPIN, "--strict", "--lenient")
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_only_strict_boards_count_as_checked(strict):
+    from marsemu.emulator import Emulator
+    from marsemu.plant.cosim import CoSim
+    emu, sim = Emulator(image(SPIN), profile="b2500-v3", strict=strict), CoSim()
+    sim.add_emulator(emu)
+    emu.machine.violation("clock chip", "x", "some models note this without strict mode too", note=True)
+    assert len(sim.violations()) == strict
+
+
+def test_boards_without_a_strict_mode_run_without_it():
+    from marsemu.core.strict import NotSupported
+    from marsemu.emulator import PROFILES, Emulator
+    for name, p in PROFILES.items():
+        if p.soc == "f2803x":
+            continue
+        assert Emulator(image(SPIN), profile=name).machine.strict is (p.soc == "n32g45x"), name
+        assert not Emulator(image(SPIN), profile=name, strict=False).machine.strict
+        if p.soc != "n32g45x":
+            with pytest.raises(NotSupported):
+                Emulator(image(SPIN), profile=name, strict=True)
 
 
 def test_strict_mode_decides_the_exit_code(b2500, capsys):

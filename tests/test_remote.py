@@ -66,6 +66,19 @@ def test_a_child_that_died_is_reported_not_waited_for(tmp_path):
         r.finish()
 
 
+def _failing_build(saved_path):
+    emu, sync = _fake_build(saved_path)
+    emu.save_state = lambda: 1 / 0
+    return emu, sync
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_child_that_fails_while_it_stops_has_no_findings(tmp_path, caplog):
+    r = RemoteMcu("bms", _failing_build, (str(tmp_path / "state"),))
+    r.close()
+    assert r.violations == [] and "bms failed while it stopped" in caplog.text and "ZeroDivisionError" in caplog.text
+
+
 # ------------------------------------------------------------- boards on UARTs
 def _uart_build(saved_path):
     """A stand-in MCU that answers every byte on UART5 one higher, 2 ms later."""

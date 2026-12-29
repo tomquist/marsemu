@@ -293,7 +293,7 @@ class VenusCE:
                  control_kwargs: Optional[dict] = None, bms_kwargs: Optional[dict] = None,
                  slice_s: float = 0.002, realtime: bool = False, parallel: bool = True,
                  llc_irq_divider: int = 30, **_ignored):
-        from ..emulator import Emulator
+        from ..emulator import Emulator, board_kwargs
         from .battery import LfpPack
         from .canbus import CanBus
         from .cosim import CoSim, EmulatorCanNode
@@ -312,8 +312,7 @@ class VenusCE:
         self.control_can = self.bus.attach(EmulatorCanNode(self.control, "FDCAN2", "control"))
         amps = self.BMS_AMPS_PER_COUNT or AMPS_PER_COUNT
         make_front = lambda emu, p, index=0: BmsFrontEnd(emu, p, amps)
-        bms_kwargs = dict(bms_kwargs or {})
-        bms_kwargs.setdefault("profile", "aux")
+        bms_kwargs = board_kwargs(control_kwargs, bms_kwargs)
         if isinstance(bms, str):
             bms = open(bms, "rb").read()
         self.parallel = parallel

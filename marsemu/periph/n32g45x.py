@@ -267,7 +267,11 @@ class Rcc(Base):
                 self._report("RCC BDCTRL written while the backup domain is protected (PWR_CTRL.DBKP)")
                 keep = 0x8305
             elif old & 0x300 and (old ^ v) & 0x300 and not v & 1 << 16:
-                self._report("RTC clock source changed without a reset of the backup domain")
+                if v & 0x300:
+                    self._report("RTC clock source changed without a reset of the backup domain")
+                else:                           # the vendor's library clears it before it sets it, often to the same
+                    self.m.violation("clock", "rtcsel-cleared", "RCC BDCTRL: the RTC's clock source can't be cleared "
+                                     "without a reset of the backup domain: it stays", note=True)
                 keep = 0x300
             v = v & ~keep | old & keep
         elif off == 0x24 and self.m.bus.get("IWDG").started:

@@ -660,7 +660,7 @@ def test_faults_from_the_command_line_and_over_http(b2500_file, monkeypatch, cap
         run(sim, 0.1)
         seen["http"] = dict(plant.overrides)
     monkeypatch.setattr(CoSim, "run", spy)
-    argv = ["b2500", b2500_file, "--no-setup", "-t", "3"]
+    argv = ["b2500", b2500_file, "--no-setup", "--lenient", "-t", "3"]
     try:
         assert not cli.main([*argv, "--http-port", "1", "--fault", "1:cell1=2000", "--fault", "2:cell1=clear",
                              "--fault", "2:current=3"])
@@ -868,7 +868,7 @@ def test_pa8_switches_the_front_ends_programming_voltage(b2500_bench):
 def test_the_front_ends_eeprom_is_kept_in_the_state_dir(b2500_file, tmp_path):
     from marsemu import B2500
     from marsemu.periph.sh36735 import crc8_07
-    kw = {"control_kwargs": {"profile": "b2500-v3", "state_dir": str(tmp_path)}}
+    kw = {"control_kwargs": {"profile": "b2500-v3", "state_dir": str(tmp_path), "strict": False}}
     for value in (100, 101):
         b = B2500(b2500_file, **kw)
         try:

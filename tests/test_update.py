@@ -133,9 +133,10 @@ class FakeDevice:
                 self.machine.clock.after_ms(3001, lambda: setattr(self, "comes_up_as", then))
             return
         if cmd == 0x51:
-            if self.mute_at == len(self.stored):
-                return
+            at = len(self.stored)
             self.stored += rest[4:]
+            if self.mute_at == at:              # it has the block and does not say so
+                return
             rest = rest[:4]
         good = b"\x01" if self.accept else b"\x00"
         payload = {0x3A: b"\x01\x00", 0x50: b"OK", 0x51: rest, 0x52: good}[cmd]
@@ -205,8 +206,8 @@ def test_the_device_decides_about_another_generation():
 def test_a_last_block_without_an_answer_leaves_it_to_the_device():
     img, app = published("old", 0x1001)
     d, said = FakeDevice(mute_at=0x1000), []
-    assert install_update(d, img, said.append).ok
-    assert any(f[2] == 0x52 for f in d.frames)
+    u = install_update(d, img, said.append)
+    assert u.ok and d.stored == app and u.sent == 0x1000
     assert any("not confirmed" in line for line in said)
 
 

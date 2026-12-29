@@ -335,11 +335,11 @@ class FirmwareUpdate:
             offset = struct.pack("<I", at)
             block = img.payload[at:at + BLOCK]
             got = yield from self._ask(frame(0x51, offset + block))
-            if got is None and at and at + BLOCK >= len(img.payload):
+            if got is None and at and len(block) < BLOCK:
                 # a last block of a few bytes only gets no answer from some; the device still has it
                 self._tell("the last block was not confirmed; asking the device to install it all the same")
-            else:
-                self._expect(0x51, got, offset, f" at 0x{at:x}")
+                break
+            self._expect(0x51, got, offset, f" at 0x{at:x}")
             before, self.sent = self.sent, at + len(block)
             if self.sent * 10 // len(img.payload) != before * 10 // len(img.payload):
                 self._tell(f"{self.sent * 100 // len(img.payload)} %")

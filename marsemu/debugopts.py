@@ -7,6 +7,8 @@ import logging
 import re
 from typing import List
 
+from .core.strict import findings
+
 #: Wi-Fi passwords in the AT transcript: AT+QSTAAPINFO[DEF]=<ssid>,<pwd>, and
 #: the app's BLE frame "<ssid><.,.><pwd>" that a real module passes on raw.
 _WIFI_AT = re.compile(r"(AT\+QSTAAPINFO(?:DEF)?=[^,]*,)(.*)", re.IGNORECASE)
@@ -40,11 +42,15 @@ def add_debug_options(p) -> None:
                         "value, e.g. 0x20001234:2 (LEN default 4; Cortex-M images only)")
     g.add_argument("--report-unmodelled", action="store_true",
                    help="list at exit what the firmware used that is not modelled (also with -v; Cortex-M images only)")
-    g.add_argument("--strict", action="store_true",
+    s = g.add_mutually_exclusive_group()
+    s.add_argument("--strict", action="store_true", default=None,
                    help="refuse what the chip refuses (accesses to missing memory, peripherals without a clock, wrong "
-                        "baud rates, ...), list it at exit and exit with 3 (N32G45x boards)")
+                        "baud rates, ...), list it at exit and exit with 3: the default on N32G45x boards, and an "
+                        "error on others, which have no strict mode")
+    s.add_argument("--lenient", dest="strict", action="store_false",
+                   help="let the firmware get as far as possible instead: it may run here and fail on the device")
     g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",
-                   help="with --strict: another random content of the RAM at power-on")
+                   help="strict mode: another random content of the RAM at power-on")
     g.add_argument("--worn-flash", action="store_true",
                    help="programming and erasing the MCU's flash takes the datasheet's longest time, as after 10000 "
                         "erases, instead of the typical one (Cortex-M images only)")
@@ -66,8 +72,10 @@ def emulator_options(args) -> dict:
         out["lsi_hz"] = args.lsi_hz
     if args.worn_flash:
         out["worn_flash"] = True
-    if args.strict:
-        out.update(strict=True, strict_seed=args.strict_seed)
+    if args.strict is not None:
+        out["strict"] = args.strict
+    if args.strict_seed:
+        out["strict_seed"] = args.strict_seed
     return out
 
 
@@ -203,8 +211,9 @@ class DebugTools:
         from .analysis.gdbstub import GdbServer
         GdbServer(self.emu, self.args.gdb, sim=sim).serve()
 
-    def finish(self) -> int:
-        """Write and print the results; returns the exit code: 3 if strict mode found something."""
+    def finish(self, sim=None) -> int:
+        """Write and print the results; returns the exit code: 3 if strict mode found something.  With
+        ``sim`` (a closed :class:`~marsemu.plant.cosim.CoSim`) on any MCU of the device."""
         if self.coverage:
             self.coverage.save(self.args.coverage)
         if self.tracer:
@@ -218,13 +227,14 @@ class DebugTools:
             print("not modelled, but used by the firmware:" if lines else "nothing unmodelled was used")
             for line in lines:
                 print("  " + line, flush=True)
-        if not self.args.strict:
+        all_ = sim.violations() if sim else findings(self.emu.machine)
+        if not getattr(self.emu.machine, "strict", False) and not all_:
             return 0
-        all_ = self.emu.machine.violations()
         found = [v for v in all_ if not v["note"]]
         print("strict: would not work on the chip:" if found else "strict: nothing found (this is no proof that it "
               "works on a device)")
         for v in found + [v for v in all_ if v["note"]]:
-            print(f"  {'note' if v['note'] else v['kind']}: {v['text']}, first at t={v['t']:.3f} pc=0x{v['pc']:08x}"
+            mcu = f"{v['mcu']}: " if v.get("mcu", "control") != "control" else ""
+            print(f"  {mcu}{'note' if v['note'] else v['kind']}: {v['text']}, first at t={v['t']:.3f} pc=0x{v['pc']:08x}"
                   + (f", {v['count']} times" if v["count"] > 1 else ""), flush=True)
         return 3 if found else 0
