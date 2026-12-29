@@ -82,9 +82,10 @@ Examples by task, with the options that do it. `CONTROL.bin`, `BMS.bin` and
 * *What does it use that marsemu does not model?* `--report-unmodelled` lists the
   registers and memory at exit, the first thing to look at when a new version
   misbehaves ([limits](internals.md#peripherals)).
-* *Does it rely on something the chip would not do?* `--strict` refuses accesses to
+* *Does it rely on something the chip would not do?* On N32G45x boards marsemu refuses accesses to
   missing memory, peripherals without a clock, wrong baud rates and more, lists them and
-  exits with 3 ([what it covers](internals.md#strict-mode)).
+  exits with 3 ([what it covers](internals.md#strict-mode)). `--lenient` turns that off, to see how far
+  a firmware gets.
 * *What does the firmware touch?* `--trace-mmio FILE` logs every peripheral
   access of the CPU with register names (`r`/`w`; `rb`/`wb` through the bit-band
   alias, with the whole register's value), `--coverage FILE` the executed code, `--at` the

@@ -781,7 +781,7 @@ def cmd_venus3(args) -> int:
         pass
     finally:
         v.close()
-        code = tools.finish()
+        code = tools.finish(v.sim)
     print(f"{v.time:.1f} virtual seconds in {time.time() - t0:.1f} s", flush=True)
     for u in updates:
         if not u.done:

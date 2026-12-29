@@ -1,9 +1,9 @@
 """Strict mode: the emulated chip refuses what the real one refuses.
 
-Normally marsemu is lenient, so that a firmware gets as far as possible: memory
+With ``--lenient`` (``Emulator(strict=False)``) a firmware gets as far as possible: memory
 that does not exist reads as zero, peripherals work without their clock, serial
 bytes wait until they are read.  A firmware can then run here and fail on the
-device.  In strict mode (N32G45x boards, ``Emulator(strict=True)``, ``--strict``)
+device.  In strict mode, the default on N32G45x boards,
 
 * an access to memory that is not there is a bus error, the SRAM has the size of
   the part and starts with random content, system memory is read-only and the

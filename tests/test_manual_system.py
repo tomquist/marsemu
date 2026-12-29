@@ -287,6 +287,10 @@ def test_the_backup_domain_needs_dbkp():
     rcc.write32(BDCTRL, 0x8101)
     bkp.write32(0x04, 0x1234A5A5)
     assert rcc.regs[BDCTRL] == 0x8103 and bkp.regs[0x04] == 0xA5A5 and len(texts(m)) == 3
+    rcc.write32(BDCTRL, 0x8001)                 # cleared and set again to the same: nothing happens
+    assert rcc.regs[BDCTRL] == 0x8103 and m.violations()[3]["note"]
+    rcc.write32(BDCTRL, 0x8101)
+    assert len(texts(m)) == 3
     rcc.write32(BDCTRL, 0x8201)
     assert rcc.regs[BDCTRL] == 0x8103 and "without a reset of the backup domain" in texts(m)[3]
 

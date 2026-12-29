@@ -80,6 +80,12 @@ def write_whole(path: str, data: bytes) -> None:
     os.replace(path + ".tmp", path)
 
 
+def board_kwargs(control: Optional[dict], own: Optional[dict]) -> dict:
+    """The options of a device's further N32G45x board: its own ones, and as strict as the control board."""
+    shared = {k: v for k, v in (control or {}).items() if k in ("strict", "strict_seed")}
+    return {"profile": "aux", **shared, **(own or {})}
+
+
 class Emulator:
     """A Marstek device: firmware + MCU + board + FC41D + network."""
 
@@ -88,7 +94,7 @@ class Emulator:
                  uid: Optional[bytes] = None, watchdog: bool = True, cpi: Optional[int] = None,
                  fc41d_uart: Optional[str] = None, device_type: Optional[str] = None,
                  idle_skip: bool = True, external_module: Optional[str] = None,
-                 fc41d_firmware=None, strict: bool = False, strict_seed: int = 0,
+                 fc41d_firmware=None, strict: Optional[bool] = None, strict_seed: int = 0,
                  latency_seed: Optional[int] = None, worn_flash: bool = False,
                  lsi_hz: Optional[int] = None):
         if lsi_hz is not None and lsi_hz <= 0:
@@ -112,6 +118,9 @@ class Emulator:
         p = self.profile
         #: device type the board is "factory programmed" as (e.g. HMA-1)
         self.device_type = device_type
+        #: refuse what the chip refuses (see core.strict): the default where it is known, the N32G45x
+        if strict is None:
+            strict = p.soc == "n32g45x"
         if strict and p.soc != "n32g45x":
             from .core.strict import NotSupported
             raise NotSupported(f"strict mode is for the N32G45x boards, not {p.name} ({p.soc})")

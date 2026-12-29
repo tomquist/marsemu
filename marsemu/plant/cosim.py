@@ -134,6 +134,13 @@ class CoSim:
         for tk in self.tickers:
             tk(self.now, dt)
 
+    def violations(self) -> List[dict]:
+        """What strict mode found on each MCU, as :meth:`Machine.violations` with its name as ``mcu``.
+        MCUs in other processes tell theirs when they are closed."""
+        found = [(self._names[id(e)], getattr(e.machine, "violations", list)()) for e in self.emulators]
+        found += [(getattr(r, "name", "remote"), getattr(r, "violations", ())) for r in self.remotes]
+        return [{**v, "mcu": name} for name, vs in found for v in vs]
+
 
 def run_lockstep(sims, seconds: float, until: Optional[Callable[[], bool]] = None,
                  slice_s: Optional[float] = None) -> str:

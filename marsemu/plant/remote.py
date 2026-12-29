@@ -33,6 +33,11 @@ def _advance(machine, target: float) -> Optional[tuple]:
     return (reason, machine.clock.cycles / machine.clock.hz) if is_halt(reason) else None
 
 
+def _violations(emu) -> List[dict]:
+    """What strict mode found (a C28x has none)."""
+    return getattr(emu.machine, "violations", list)()
+
+
 def _child(conn, build: Callable, args: tuple, can_periph: str, parent_end=None, keep_spacing: bool = False) -> None:
     # The fork inherits the parent's end of the pipe: closed here, so that the
     # parent dying (SIGKILL, a crash) ends recv() with EOFError instead of
@@ -56,7 +61,7 @@ def _child(conn, build: Callable, args: tuple, can_periph: str, parent_end=None,
                 return
             if msg[0] == "stop":
                 emu.save_state()
-                conn.send(("stopped", None))
+                conn.send(("stopped", _violations(emu)))
                 return
             _, target, frames, state = msg
             if state is not None:
@@ -99,6 +104,8 @@ class RemoteMcu(Node):
         self.report: Any = None
         #: (reason, time) once the MCU stopped for good (see CoSim.halted)
         self.halted: Optional[tuple] = None
+        #: what strict mode found, once closed
+        self.violations: List[dict] = []
         self._pending: List[tuple] = []
         ctx = mp.get_context("fork")
         self.conn, child = ctx.Pipe()
@@ -141,7 +148,7 @@ class RemoteMcu(Node):
                 if self._busy:
                     self.finish()
                 self.conn.send(("stop",))
-                self.conn.recv()
+                self.violations = self.conn.recv()[1] or []
             except (EOFError, OSError):
                 pass
             self.proc.join(2)
@@ -191,7 +198,7 @@ def _uart_child(conn, parent_end, build, args, uarts) -> None:
                 return
             if msg[0] == "stop":
                 host.emu.save_state()
-                conn.send(("stopped", None))
+                conn.send(("stopped", _violations(host.emu)))
                 return
             conn.send(("done", host.run(*msg[1:])))
     except Exception:  # pragma: no cover - reported to the parent
@@ -211,6 +218,8 @@ class RemoteUartMcu:
         self.name, self.links, self.state = name, links, state
         self.report: Any = None
         self.halted: Optional[tuple] = None
+        #: what strict mode found, once closed
+        self.violations: List[dict] = []
         self._pending: List[tuple] = []
         self._busy = False
         self.host = self.proc = None
@@ -259,13 +268,14 @@ class RemoteUartMcu:
     def close(self) -> None:
         if self.host is not None:
             self.host.emu.save_state()
+            self.violations = _violations(self.host.emu)
             return
         if self.proc.is_alive():
             try:
                 if self._busy:
                     self._answer("done")
                 self.conn.send(("stop",))
-                self.conn.recv()
+                self.violations = self._answer("stopped") or []
             except (EOFError, OSError, RuntimeError):
                 pass
             self.proc.join(2)

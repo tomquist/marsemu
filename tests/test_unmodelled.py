@@ -55,7 +55,7 @@ def test_stm32_blocks_and_gaps_between_blocks_are_covered():
 
 def test_cli_report(b2500, capsys):     # noqa: F811
     prog = thumb(0x4801, 0x6801, 0xE7FE, 0xBF00) + struct.pack("<I", 0x70000000)
-    assert b2500(prog, "-t", "0.1", "--report-unmodelled") == 0
+    assert b2500(prog, "-t", "0.1", "--lenient", "--report-unmodelled") == 0
     assert "unmapped memory 0x70000000: read, first at t=0.000 pc=0x08000402" in capsys.readouterr().out
 
 

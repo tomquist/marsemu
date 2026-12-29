@@ -194,7 +194,7 @@ def _cli(tmp_path, program, handler, *options):
 
 
 def test_cli_exit_code_tells_a_halt(tmp_path, capsys):
-    assert _cli(tmp_path, SPIN, None, "-t", "0.5") == 0
+    assert _cli(tmp_path, SPIN, None, "-t", "0.5", "--lenient") == 0
     assert _cli(tmp_path, BKPT, UDF) == 1            # no -t: it ends by itself
     out, err = capsys.readouterr()
     assert "control MCU fault: bkpt at pc=0x08000400" in out

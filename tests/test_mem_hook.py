@@ -81,7 +81,7 @@ def test_watch_option(b2500, tmp_path, capsys):     # noqa: F811
     log = tmp_path / "j"
     # r0 = RAM ; r1 = 7 ; strh r1,[r0] ; b .
     prog = thumb(0x4801, 0x2107, 0x8001, 0xE7FE) + struct.pack("<I", RAM)
-    assert b2500(prog, "-t", "0.1", "--watch", hex(RAM) + ":2", "--json-log", str(log)) == 0
+    assert b2500(prog, "-t", "0.1", "--lenient", "--watch", hex(RAM) + ":2", "--json-log", str(log)) == 0
     assert "0x20000100: 0x0000 -> 0x0007 at pc=0x08000404" in capsys.readouterr().out
     row, = [r for r in map(json.loads, log.read_text().splitlines()) if r["kind"] == "WATCH"]
     assert row["pc"] == 0x08000404 and row["old"] == 0 and row["new"] == 7

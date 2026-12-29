@@ -310,7 +310,7 @@ class Jupiter:
                  stage: Optional[PowerStage] = None, control_kwargs: Optional[dict] = None,
                  bms_kwargs: Optional[dict] = None, slice_s: float = 0.005, realtime: bool = False,
                  mppt=None, mppt_kwargs: Optional[dict] = None, parallel: bool = True, **_ignored):
-        from ..emulator import Emulator
+        from ..emulator import Emulator, board_kwargs
         self.sim = CoSim(slice_s=slice_s, realtime=realtime)
         self.bus = CanBus(500_000)
         self.bus._now = lambda: self.sim.now
@@ -334,7 +334,7 @@ class Jupiter:
         elif parallel:
             from .remote import RemoteMcu
             from .venus3 import _build_bms
-            kw = {"profile": "aux", **(bms_kwargs or {})}
+            kw = board_kwargs(control_kwargs, bms_kwargs)
             if isinstance(bms, str):
                 bms = open(bms, "rb").read()
             p = self.pack
@@ -343,7 +343,7 @@ class Jupiter:
                 state=lambda: (p.cell_voltages, p.temp_c, p.current_a, None)))
             self.sim.add_remote(self.bms_can)
         else:
-            kw = {"profile": "aux", **(bms_kwargs or {})}
+            kw = board_kwargs(control_kwargs, bms_kwargs)
             self.bms_emu = Emulator(bms, **kw)
             self.front = CPlusBmsFrontEnd(self.bms_emu, self.pack)
             self.sim.add_emulator(self.bms_emu, "bms")
