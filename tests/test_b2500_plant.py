@@ -1,8 +1,12 @@
 """The B2500 plant as a whole, on a bare MCU and on a synthetic image (no firmware)."""
+from types import SimpleNamespace
+
 import pytest
 
+from marsemu.core.machine import Machine
+from marsemu.periph import n32g45x
 from marsemu.periph.sh367309 import CELL1
-from marsemu.plant.b2500 import HMA_V232_LAYOUT, RSENSE_OHM, out_i_to_adc, pv_i_to_adc, v_to_adc
+from marsemu.plant.b2500 import B2500Plant, HMA_LAYOUT, PackStore, RSENSE_OHM, out_i_to_adc, pv_i_to_adc, v_to_adc
 from marsemu.plant.battery import LfpPack
 
 
@@ -56,7 +60,7 @@ def test_adc_channels_carry_the_plant_signals(b2500_bench):
             "pv_i1": pv_i_to_adc(p.pv[1].i), "out_v0": v_to_adc(p.out[0].v), "out_i0": out_i_to_adc(p.out[0].i),
             "out_v1": v_to_adc(p.out[1].v), "out_i1": out_i_to_adc(p.out[1].i)}
     assert len(set(want.values())) == 8, "every signal is different"
-    for sig, (adc, ch) in HMA_V232_LAYOUT.items():
+    for sig, (adc, ch) in HMA_LAYOUT.items():
         assert p._sample(adc, ch) == want[sig], sig
 
 
@@ -516,7 +520,7 @@ def test_dashboard_server_resumes_by_default(monkeypatch, tmp_path):
 
 
 # -- faults
-ALL_ADC = [*HMA_V232_LAYOUT, "heatsink0", "heatsink1"]
+ALL_ADC = [*HMA_LAYOUT, "heatsink0", "heatsink1"]
 
 
 @pytest.mark.parametrize("name", ALL_ADC)
@@ -715,7 +719,7 @@ def test_status_tells_what_is_switched_on_and_what_the_firmware_reads(b2500_benc
     for sig, where in st["adc_layout"].items():
         adc, ch = where.split(":")
         assert st["adc"][sig] == p._sample(adc, int(ch))
-    assert set(st["adc"]) == {*HMA_V232_LAYOUT, "heatsink0", "heatsink1"}
+    assert set(st["adc"]) == {*HMA_LAYOUT, "heatsink0", "heatsink1"}
 
 
 def test_v1_status_and_dashboard_show_which_outputs_are_on(b2500_bench):
@@ -1038,3 +1042,66 @@ def test_direct_solar_skipped_stage_reserves_no_bus_power(b2500_bench):
     assert p.out[0].enabled and p.out[0].power == 0
     assert p.out[1].power == pytest.approx(output, abs=1)
     assert b.pack_power() == pytest.approx(0, abs=0.1)
+
+
+# -- the board
+def board_emu(profile="b2500-v3", family="HMA", **kw):
+    m = Machine()
+    n32g45x.build(m, uid=b"\0" * 12, flash_kb=256)
+    return SimpleNamespace(machine=m, base=0x08000000, image=family.encode() * 20, persist=[],
+                           profile=SimpleNamespace(name=profile, device_type="HMB-1" if profile == "b2500-v1" else "HMA-1"), **kw)
+
+
+@pytest.fixture
+def family_in_image(monkeypatch):
+    monkeypatch.setattr("marsemu.analysis.b2500.board_family", lambda image, base=0: image[:3].decode())
+
+
+@pytest.mark.parametrize("profile,family,device_type,board", [
+    ("b2500-v3", "HMA", None, "HMA"), ("b2500-v3", "HMJ", None, "HMJ"), ("b2500-v1", "HMB", None, "HMB"),
+    ("b2500-v3", "HMJ", "HMA-1", "HMA"), ("b2500-v3", "HMA", "HMJ-2", "HMJ"), ("b2500-v2", "HMA", "HMB-1", "HMB"),
+    ("b2500-v3", "HMA", "HMK-3", "HMA"), ("b2500-v1", "HMB", "HMD-1", "HMB")])
+def test_the_device_type_decides_the_board(family_in_image, caplog, profile, family, device_type, board):
+    p = B2500Plant(board_emu(profile, family, device_type=device_type))
+    assert p.board == p.status()["board"] == board and p.v1 == (board == "HMB")
+    assert (p.clock_chip is None) == (board == "HMB")
+    assert ("wrong pins" in caplog.text) == (board != family)
+
+
+def test_an_hmj_board_has_pv2_where_an_hma_has_its_outputs(family_in_image):
+    for device_type, pv2, out1 in (("HMA-1", ("ADC2", 5), ("ADC1", 1)), ("HMJ-2", ("ADC1", 2), ("ADC2", 5))):
+        p = B2500Plant(board_emu(device_type=device_type))
+        p.override("pv_v1", 1234)
+        p.override("out_i0", 567)
+        assert p._sample(*pv2) == 1234 and p._sample(*out1) == 567
+
+
+def test_a_device_keeps_its_board_whatever_runs_on_it(family_in_image, caplog, tmp_path):
+    def start(family, **kw):
+        emu = board_emu(family=family, state_dir=str(tmp_path), **kw)
+        p = B2500Plant(emu)
+        for x in emu.persist:
+            x.save()
+        return p.board
+
+    assert start("HMA") == "HMA" and not [r for r in caplog.records if "board" in r.message]
+    assert start("HMJ") == "HMA" and "is for an HMJ board, but this is an HMA" in caplog.text
+    assert start("HMJ", device_type="HMJ-2") == "HMJ" and "had an HMA board so far" in caplog.text
+    assert start("HMA") == "HMJ"
+    (tmp_path / "board.json").write_text('{"board": []}')
+    assert start("HMA") == "HMA" and "ignoring" in caplog.text
+
+
+@pytest.mark.parametrize("resume,soc", [(True, 30), (False, 60)])
+def test_a_device_goes_on_from_the_soc_the_firmware_stored(family_in_image, tmp_path, resume, soc):
+    from marsemu.profiles import HMA_RECORD_FLAGS, HMA_RECORD_MARKER, HMA_RECORD_PAGE, HMA_RECORD_SIZE, HMA_RECORD_SOC
+    from marsemu.profiles import write_v1_record
+    PackStore(str(tmp_path / "packs.json"), [pack(0.4)]).save()
+    emu = board_emu(state_dir=str(tmp_path))
+    cfg = bytearray(HMA_RECORD_SIZE + 4)
+    cfg[0:2] = HMA_RECORD_MARKER.to_bytes(2, "little")
+    cfg[HMA_RECORD_FLAGS], cfg[HMA_RECORD_SOC] = 1, 30
+    write_v1_record(emu, cfg, (HMA_RECORD_PAGE, HMA_RECORD_SIZE, False))
+    p = B2500Plant(emu, pack(0.6), resume=resume)
+    assert p.pack.soc == pytest.approx(0.4 if resume else 0.6)
+    assert emu.machine.read(HMA_RECORD_PAGE + HMA_RECORD_SOC, 1)[0] == soc

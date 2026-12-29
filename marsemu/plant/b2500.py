@@ -65,10 +65,14 @@ OUT_ZERO = 610
 
 
 #: ADC channels of HMA V232 (HMJ-2 V118 moves PV2 and the output currents)
-HMA_V232_LAYOUT = {
+HMA_LAYOUT = {
     "pv_v0": ("ADC1", 3), "pv_i0": ("ADC2", 4), "pv_v1": ("ADC2", 5), "pv_i1": ("ADC2", 12),
     "out_v0": ("ADC1", 6), "out_i0": ("ADC1", 1), "out_v1": ("ADC1", 7), "out_i1": ("ADC1", 2),
 }
+
+
+#: HMJ boards have PV 2 and the output currents on the respective other ADC
+HMJ_LAYOUT = {**HMA_LAYOUT, "pv_v1": ("ADC1", 2), "pv_i1": ("ADC1", 1), "out_i0": ("ADC2", 5), "out_i1": ("ADC2", 12)}
 
 
 #: B2500 v1 (HMB V121-V144): no output voltage channels; output current 31 mA/count, PV current 8 mA/count
@@ -540,6 +544,45 @@ class ExtensionPack:
         self.answered += 1
 
 
+#: board -> (ADC channel of each signal, PV current scale in mA per count).  The channels are what every
+#: published build for the board reads.  The scale is not certain: HMA builds up to V214 and from V241 on count
+#: with 8.0, the others with 8.25, on the same board
+BOARDS = {"HMB": (HMB_LAYOUT, 8.0), "HMA": (HMA_LAYOUT, 8.25), "HMJ": (HMJ_LAYOUT, 8.25)}
+
+
+def board_of_type(device_type: str) -> str:
+    """The board of a device type.  HMD is taken for an HMB and the others (HMF, HMK) for an HMA, as the
+    firmware for those lists them too; their boards were not seen."""
+    family = device_type[:3].upper()
+    return family if family in BOARDS else "HMB" if family == "HMD" else "HMA"
+
+
+class BoardStore:
+    """Keeps which board a device has in its state directory: an update does not change it."""
+
+    def __init__(self, path: str):
+        self.path, self.board = path, None
+
+    def load(self) -> Optional[str]:
+        try:
+            with open(self.path) as f:
+                board = json.load(f)["board"]
+            if board in BOARDS:
+                return board
+            raise ValueError(f"no board {board!r}")
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.warning("ignoring %s: %s", self.path, e)
+            return None
+
+    def save(self) -> None:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"board": self.board}, f)
+        os.replace(tmp, self.path)
+
+
 class PackStore:
     """Keeps the packs (charge and polarisation per cell, temperature, counters)
     in the state directory, next to the flash the firmware's settings are in."""
@@ -593,21 +636,27 @@ class B2500Plant:
         self.emu = emu
         m = emu.machine
         self.m = m
+        #: ``HMB``, ``HMA`` or ``HMJ``: what the MCU's pins are wired to, whatever firmware runs
+        self.board = self._choose_board()
         self.pack = pack or LfpPack(cells_n=14, capacity_ah=50.0, soc=0.5)
         #: extension packs on UART5, in parallel with the main pack on the battery bus
         self.ext_packs = list(extension_packs)[:2]
         for q in [self.pack] + self.ext_packs:
             if q.runaway is None:
                 q.runaway = True
+        resumed = False
         if getattr(emu, "state_dir", None):
             store = PackStore(os.path.join(emu.state_dir, "packs.json"), [self.pack] + self.ext_packs)
-            if resume and store.load():
+            resumed = resume and store.load()
+            if resumed:
                 log.info("packs resumed from %s at %.1f %%", store.path, self.pack.soc * 100)
             emu.persist.append(store)
-        # the firmware keeps its SOC in its settings record.  A restored one is set too: HMJ-2 116
-        # does not store the SOC while it runs (seen over 400 s and 4 %), so the record lags the pack
-        from ..profiles import set_b2500_soc
-        if not set_b2500_soc(emu, self.pack.soc * 100):
+        # the firmware keeps its SOC in its settings record.  A device that goes on from a run before has its
+        # own, right or not: HMJ-2 116 does not store the SOC while it runs (seen over 400 s and 4 %)
+        from ..profiles import set_b2500_soc, stored_b2500_record
+        if resumed and stored_b2500_record(emu) and not getattr(emu, "v1_record", None):
+            log.info("the firmware goes on from the SOC in its settings record")
+        elif not set_b2500_soc(emu, self.pack.soc * 100):
             log.warning("no settings record to put the pack's SOC in: the firmware starts from its own idea of it, "
                         "not from %.0f %%", self.pack.soc * 100)
         m.bus.get("UART5").line_baud = 9600             # the pack bus, on every version (see b2500bus)
@@ -620,7 +669,7 @@ class B2500Plant:
         m.bus.get("GPIOA").drive_watchers.append((VPRO_PIN, lambda level: self.afe.set_vpro(level == 1)))
         #: the clock chip; None on hardware v1, whose firmware (HMB) uses none
         self.clock_chip: Optional[Ds1302] = None
-        if emu.profile.name != "b2500-v1":
+        if self.board != "HMB":
             self.clock_chip = Ds1302(m, path=os.path.join(state, "ds1302.json") if state else None)
             self.clock_chip.attach(m.bus.get("GPIOB"), *DS1302_PINS)
             if state:
@@ -634,7 +683,7 @@ class B2500Plant:
         self.pv = [PvConverter(a) for a in self.arrays]
         self.inverters = [MicroInverterInput(w) for w in inverter_w]
         #: B2500 v1 (HMB): switched outputs, no DAC, no output voltage sensing
-        self.v1 = emu.profile.name == "b2500-v1"
+        self.v1 = self.board == "HMB"
         #: PV1 to output 1 (PB13) and PV2 to output 2 (PB12), past the converters.  Each shares its
         #: inverter with the output stage of the same number; only one of the two advances it.
         if self.v1 and direct_pv:
@@ -651,12 +700,9 @@ class B2500Plant:
         #: the faults in force, name -> value (see :meth:`override`)
         self.overrides: Dict[str, Union[float, str]] = {}
         self.adc = {}
-        #: signal -> (ADC, channel); resolved from the image once the ADC DMA runs
-        self.layout: Optional[dict] = HMB_LAYOUT if self.v1 else None
-        #: PV current scale, mA per ADC count (8.0 in HMB and in HMA V119-V214, V241-V255; else 8.25)
-        self.pv_i_ma = [8.0, 8.0] if self.v1 else [8.25, 8.25]
-        self._layout_pending = not self.v1
-        getattr(emu, "program_hooks", []).append(self._program_changed)
+        #: signal -> (ADC, channel), and the PV current scale, mA per ADC count
+        self.layout, scale = BOARDS[self.board]
+        self.pv_i_ma = [scale, scale]
         self._refresh_adc()
         for name in ("ADC1", "ADC2"):
             m.bus.get(name).provider = self._sample
@@ -667,6 +713,28 @@ class B2500Plant:
         self.dt = 0.01
         self._sense(self.afe)
         self._schedule()
+
+    def _choose_board(self) -> str:
+        """The board of the device type that was asked for, else the one of the run before, else the one
+        that the firmware is for."""
+        from ..profiles import default_device_type
+        emu = self.emu
+        want = getattr(emu, "device_type", None)
+        image = getattr(emu, "image", b"")
+        fits = board_of_type(default_device_type(image, emu.base, emu.profile)) if image else \
+            "HMB" if emu.profile.name == "b2500-v1" else "HMA"
+        store = BoardStore(os.path.join(emu.state_dir, "board.json")) if getattr(emu, "state_dir", None) else None
+        before = store.load() if store else None
+        board = board_of_type(want) if want else before or fits
+        if store:
+            store.board = board
+            emu.persist.append(store)
+        if before and before != board:
+            log.warning("this device had an %s board so far; with --device-type %s it gets an %s board", before, want, board)
+        if board != fits:
+            log.warning("the firmware is for an %s board, but this is an %s: it reads some signals from the wrong pins",
+                        fits, board)
+        return board
 
     # -- MCU side
     def _sample(self, adc: str, ch: int) -> Optional[int]:
@@ -679,8 +747,6 @@ class B2500Plant:
         return tuple(t) if isinstance(t, (tuple, list)) else (t, t)
 
     def _refresh_adc(self) -> None:
-        if self.layout is None and self._layout_pending:
-            self._resolve_layout()
         pv, out = list(self.pv), list(self.out)
         for k, path in enumerate(self.direct):
             if path.enabled:            # one line from the panel to the inverter: both sides' sensors see it
@@ -701,53 +767,8 @@ class B2500Plant:
 
     @property
     def adc_layout(self) -> Dict[str, Tuple[str, int]]:
-        """Signal -> (ADC, channel), as far as it is known by now."""
-        return {**(self.layout or HMA_V232_LAYOUT), **HEATSINK_LAYOUT}
-
-    def _program_changed(self) -> None:
-        """An update runs now: its build may read the signals from other channels."""
-        if not self.v1:                                 # its layout is a fixed one
-            self.layout = None
-            self._layout_pending = True
-            self._refresh_adc()
-
-    def _resolve_layout(self) -> None:
-        """Which ADC channel carries which signal in this build (see
-        :mod:`marsemu.analysis.b2500`), once the firmware has set up the
-        ADC DMA so the buffers and channel sequences are known."""
-        dma = self.m.bus.peripherals.get("DMA1")
-        if dma is None:
-            self._layout_pending = False
-            return
-        bufs = {}
-        for i in range(8):
-            pa = dma.regs.get(0x10 + 0x14 * i, 0)
-            for name, dr in (("ADC1", 0x4002084C), ("ADC2", 0x40020C4C)):
-                if pa == dr and dma.regs.get(0x08 + 0x14 * i, 0) & 1:
-                    bufs[dma.regs.get(0x14 + 0x14 * i, 0)] = name
-        if len(bufs) < 2:
-            return
-        self._layout_pending = False
-        from ..analysis.b2500 import find_adc_slots
-        scales: dict = {}
-        try:
-            slots = find_adc_slots(self.emu.image, self.emu.base, tuple(bufs), scales)
-        except Exception as e:                                  # pragma: no cover - analysis failure
-            log.warning("B2500 ADC layout analysis failed (%s); using the HMA V232 layout", e)
-            return
-        layout = {}
-        for (buf, slot), sig in slots.items():
-            seq = self.m.bus.get(bufs[buf]).sequence()
-            if slot < len(seq):
-                layout[sig] = (bufs[buf], seq[slot])
-        if set(layout) != set(HMA_V232_LAYOUT):
-            log.warning("B2500 ADC layout incomplete (%s); using the HMA V232 layout for the rest", sorted(layout))
-            layout = {**HMA_V232_LAYOUT, **layout}
-        self.layout = layout
-        for k in range(2):
-            self.pv_i_ma[k] = scales.get(f"pv_i{k}", self.pv_i_ma[k])
-        log.info("B2500 ADC layout: %s; PV current %s mA/count",
-                 ", ".join(f"{k}={a}:{c}" for k, (a, c) in sorted(layout.items())), self.pv_i_ma)
+        """Signal -> (ADC, channel)."""
+        return {**self.layout, **HEATSINK_LAYOUT}
 
     #: full scale of the references: the counts per PWM period the firmware uses (auto-reload 3999)
     PWM_COUNTS = 4000
@@ -1038,6 +1059,7 @@ class B2500Plant:
             "afe": {"bstatus": list(self.afe.regs[BSTATUS1:BSTATUS3 + 1]), "balance": self.afe.balancing(),
                     "bad_crc": self.afe.bad_crc},
             "adc": {sig: self.adc[pin] for sig, pin in layout.items()},
+            "board": self.board,
             "adc_layout": {sig: f"{adc}:{ch}" for sig, (adc, ch) in layout.items()},
             **({"direct_on": [path.enabled for path in self.direct],
                 "direct_w": [round(path.power, 1) for path in self.direct]} if self.direct else {}),
