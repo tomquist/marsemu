@@ -840,3 +840,37 @@ def test_an_output_without_a_load_keeps_its_voltage_beside_one_that_takes_all(b2
     b.run(60)
     first, second = (b.plant.out[::-1] if b.plant.out[0].power == 0 else b.plant.out)
     assert first.power > 200 and second.power == 0 and second.v > 40
+
+
+def test_direct_solar_switches(b2500_bench):
+    b = b2500_bench(pv=[300, 180], direct_pv=True)
+    b.pins(13, 12)
+    b.run(60)
+    s = b.plant.status()
+    assert s["direct_on"] == [True, True]
+    assert s["direct_w"] == pytest.approx([300, 180], abs=6)
+    assert s["pv_w"] == s["out_w"] == [0, 0]
+    assert s["ac_w"] == pytest.approx(sum(s["direct_w"]) * 0.955, abs=1)
+    assert b.pack_power() == pytest.approx(-4, abs=0.1)
+    b.pins(6, 12)
+    b.run(5)
+    assert b.plant.status()["direct_w"] == pytest.approx([0, 180], abs=6)
+    assert b.pack_power() == pytest.approx(300 * 0.97 - 4, abs=2)
+    b.pins()
+    b.run(2)
+    assert b.plant.status()["direct_w"] == [0, 0]
+    assert b.plant.ac_power == 0
+
+
+def test_direct_solar_opt_in_and_conflict(b2500_bench):
+    assert "direct_on" not in b2500_bench().plant.status()
+    b = b2500_bench(direct_pv=True)
+    p = b.plant
+    p.m.strict = True
+    from marsemu.core.strict import ClockGate
+    p.m.bus.gate = ClockGate(p.m)
+    p.gpiob.regs.update({0: 0x33333333, 4: 0x33333333})
+    b.pins(13, 15, 7, 12)
+    b.run(0.1)
+    for k in (1, 2):
+        assert f"PV{k} direct switch and converter both on" in str(p.m.violations())

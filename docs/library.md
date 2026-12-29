@@ -22,6 +22,18 @@ b.run(30)
 b.close()
 ```
 
+For experiments on HMA-1 V230.7 and V232.2, `B2500(..., direct_pv=True)`
+models PB13 connecting PV1 to the PB15 inverter input and PB12 connecting
+PV2 to PB14. The firmware switch routines suggest this wiring. It has
+not been confirmed on hardware. The option defaults to off. V1 already
+has its own PV2 switch model.
+
+`status()["direct_on"]` shows the two switch positions in panel order.
+`direct_w` gives their DC power. A closed switch in darkness delivers zero.
+Direct power contributes to `ac_w` without going through the converter
+current sensors or the battery bus. Strict mode reports simultaneous
+converter and direct switch enables on the same leg at plant ticks.
+
 `VenusE3`, `VenusD`, `VenusA`, `VenusCE` (control + BMS image), `VenusMini` (control image) and `Jupiter`
 work the same way.
 
