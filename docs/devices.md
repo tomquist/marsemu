@@ -545,12 +545,24 @@ How the bootloaders decide, what an interruption does to them and what changed f
 HMA V221.1 (HMJ V101 is the same file) leads from the old one to the new one: it goes in like an
 old image, replaces the bootloader, and is no application itself. The device then
 reports version 222.1 and waits for an image of the new generation, also after a power cycle.
-HMA V223.1 is built the same way, but where its program takes the new bootloader from, the file holds none.
-marsemu refuses it: in the emulator, a device that accepts it does not start again.
+HMA V223.1 is built the same way, but where its program takes the new bootloader from, the file holds none:
+the device accepts it and does not start again.
 
-marsemu refuses a file before sending any of it if the application does not match the size and
-checksum that the image carries, if it is larger than the device has room for, or if it is for the other
-generation. An update takes about a minute of the device's time and one or two of yours.
+marsemu sends whatever file it is given and leaves the decision to the device, as in reality. It
+only notes what does not fit. Seen in the emulator:
+
+| Image | What the device does |
+|---|---|
+| new generation (V224.1) on the old bootloader (V220.12) | takes it all, refuses it at the end, and keeps running |
+| old generation (V220.12) on the new bootloader (V224.1) | accepts it; its application then crashes at every start |
+| V219.8 filled up to 224 KB, on V220.12 | takes it all, refuses it at the end, and keeps running |
+| HMA V223.1 on V220.12 | accepts it, erases its bootloader, and does not start again |
+| firmware of something else (a Venus battery board's), on either | accepts it, and does not start again |
+
+The device looks at the size and the checksum only, and whoever sends the file names both. For a file that is no
+B2500 image marsemu works them out itself; whether the official app would send one is not known.
+
+An update takes about a minute of the device's time and one or two of yours.
 A new-generation bootloader refuses an unfinished transfer and waits for the next one. When the power goes while the
 old one copies, it starts the copy again.
 

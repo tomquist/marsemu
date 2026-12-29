@@ -30,7 +30,6 @@ def published(generation="old", size=0x1000, extra=b""):
 def migration():
     """Like HMA V221.1: a small old-generation application, more behind it, and a record for that too."""
     img = bytearray(published("old", 0x2800)[0]) + bytes(range(256)) * 0x120
-    img[0xF000:0xF008] = struct.pack("<2I", 0x20008000, 0x08000401)       # the new bootloader
     img[0x7000:0x7008] = struct.pack("<2I", 0x2000, checksum(img[0x7800:0x9800]))
     app = img[0x2800:0x5000]
     struct.pack_into("<2I", img, 0x2000, len(app), checksum(app))
@@ -50,27 +49,26 @@ def test_an_image_that_replaces_the_bootloader_is_sent_whole():
     assert u.migration and u.generation == "old" and u.payload == img[0x2800:]
 
 
-def test_an_image_that_would_replace_the_bootloader_by_nothing_is_refused():
-    img = bytearray(migration())
-    img[0xF000:0xF008] = b"\xff" * 8
-    with pytest.raises(UpdateError, match="would not start again"):
-        UpdateImage(bytes(img))
-
-
 @pytest.mark.parametrize("gen", ["old", "new"])
-def test_a_damaged_or_foreign_image_is_refused(gen):
-    img = bytearray(published(gen)[0])
-    img[-1] ^= 1
-    for bad in (bytes(img), bytes(img[:-0x100]), b"", b"\xff" * 0x20000):
-        with pytest.raises(UpdateError, match="size and checksum"):
-            UpdateImage(bad)
+def test_a_damaged_image_is_sent_with_the_numbers_it_carries(gen):
+    img, app = published(gen)
+    img, start = bytearray(img), len(img) - len(app)
+    struct.pack_into("<2I", img, start, 0x20008000, 0x08000000 + start + 0x201)
+    u = UpdateImage(img)
+    assert not u.intact and u.generation == gen and u.payload == img[start:]
+    assert (u.size, u.checksum) == (len(app), checksum(app))
+    cut = UpdateImage(img[:-0x100])
+    assert cut.size == len(app) and len(cut.payload) == len(app) - 0x100
 
 
-@pytest.mark.parametrize("gen, room", [("old", 0x1B800), ("new", 0x2D000)])
-def test_an_image_without_room_on_the_device_is_refused(gen, room):
-    assert len(UpdateImage(published(gen, room)[0]).payload) == room
-    with pytest.raises(UpdateError, match="room"):
-        UpdateImage(published(gen, room + 0x800)[0])
+def test_a_foreign_file_is_sent_as_it_is():
+    foreign = bytes(range(256)) * 0x90
+    d, said = FakeDevice(accept=False), []
+    with pytest.raises(UpdateError, match="refused command 52"):
+        install_update(d, foreign, said.append)
+    assert d.stored == foreign and any("no B2500 image" in line for line in said)
+    with pytest.raises(UpdateError, match="empty"):
+        UpdateImage(b"")
 
 
 def test_frames():
@@ -182,10 +180,8 @@ def test_an_update_of_the_new_generation_goes_to_the_bootloader():
 
 
 @pytest.mark.parametrize("dev, gen, text", [
-    (dict(vtor=0x08002800), "new", "needs HMA V221.1"),
-    (dict(vtor=0x08007800), "old", "has the new one"),
-    (dict(vtor=0x08000000), "old", "has the new one"),
-    (dict(vtor=0x08000000, uboot=False), "new", "no bootloader that takes updates"),
+    (dict(vtor=0x08002800, accept=False), "new", "refused command 52"),
+    (dict(vtor=0x08007800, comes_up_as=0x08000000), "old", "after the restart the device runs its bootloader"),
     (dict(vtor=0x08007800, restarts=False), "new", "did not restart into its bootloader"),
     (dict(accept=False), "old", "refused command 52"),
     (dict(mute_at=256), "old", "no answer to command 51 at 0x100"),
@@ -198,11 +194,20 @@ def test_an_update_that_can_not_work_says_why(dev, gen, text):
     assert not d.machine.reset_hooks and not any(d.listeners.values())
 
 
-def test_a_wrong_generation_is_not_sent_at_all():
-    d = FakeDevice()
-    with pytest.raises(UpdateError):
-        install_update(d, published("new")[0])
-    assert d.stored == b"" and all(f[2] == 0x23 for f in d.frames)
+def test_the_device_decides_about_another_generation():
+    d, said = FakeDevice(accept=False), []
+    img, app = published("new")
+    with pytest.raises(UpdateError, match="refused command 52"):
+        install_update(d, img, said.append)
+    assert d.stored == app and any("for the new bootloader" in line for line in said)
+
+
+def test_a_last_block_without_an_answer_leaves_it_to_the_device():
+    img, app = published("old", 0x1001)
+    d, said = FakeDevice(mute_at=0x1000), []
+    assert install_update(d, img, said.append).ok
+    assert any(f[2] == 0x52 for f in d.frames)
+    assert any("not confirmed" in line for line in said)
 
 
 def test_a_restart_in_the_middle_ends_the_update():
@@ -260,7 +265,8 @@ def test_the_command_tells_of_updates_that_did_not_finish(tmp_path, capsys):
     assert cli.main([*args, "--update", str(new), "--update", str(new)]) == 1
     err = capsys.readouterr().err
     assert "new.bin: not finished" in err and "new.bin: not started" in err
-    assert cli.main([*args, "--update", str(dev)]) == 2
+    new.write_bytes(b"")
+    assert cli.main([*args, "--update", str(new)]) == 2
 
 
 # ----------------------------------------------------------------- a program that replaces itself
@@ -534,6 +540,28 @@ def test_the_old_bootloader_finishes_an_update_after_a_power_cut(tmp_path):
         b.control.on("mqtt_subscribe", subs.append)
         b.run(40, until=lambda: bool(subs))
         assert subs and app() == img.payload and m.fault is None and m.reset_count == 2
+    finally:
+        b.close()
+
+
+@pytest.mark.firmware
+@pytest.mark.parametrize("old, new", [("HMA-1/V220/*.bin", "B2500V23_All_V223.1.bin"), ("HMA-1/V224/*V224.1.bin", "HMA-1/V220/*.bin")])
+def test_an_image_that_the_device_accepts_can_leave_it_dead(old, new, tmp_path):
+    """V223.1 brings no bootloader, and an old application does not start behind a new one."""
+    old, said = found(old), []
+    kw = dict(control_kwargs=dict(state_dir=str(tmp_path)))
+    b = B2500(old, **kw)
+    try:
+        with pytest.raises(UpdateError, match="the device halted"):
+            install_update(b, found(new), said.append)
+        assert "the device accepted it" in said
+    finally:
+        b.close()
+    b, advertising = B2500(old, **kw), []                   # nor after a power cycle
+    try:
+        b.control.on("ble_adv", advertising.append)
+        b.run(20, until=lambda: bool(advertising))
+        assert b.control.machine.fault and not any(advertising)
     finally:
         b.close()
 

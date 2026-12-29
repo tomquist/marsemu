@@ -14,7 +14,11 @@ Two generations of bootloader exist, and an image fits one of them (:class:`Upda
 
 HMA V221.1 (HMJ V101 is the same file) leads from one to the other: an update for the old
 generation that replaces the bootloader.  The device then waits for an image of the new one.
-HMA V223.1 is built like it, but its bootloader is not where its program takes it from: refused.
+HMA V223.1 is built like it, but its bootloader is not where its program takes it from.
+
+Whether an image fits is for the device to decide, as in reality.  It accepts some that it
+can't start afterwards, and so does the emulated one: V223.1, an old image on a new bootloader,
+or the firmware of something else: it looks at the size and the checksum only.
 
 The protocol was read from the firmwares and tried with them in the emulator; no app was
 recorded.  What is known is therefore what the firmware accepts, not what an app sends.
@@ -31,7 +35,7 @@ cmd   payload                            answer
 ====  =================================  ==============================================
 
 The checksum is the complement of the sum of all bytes.  Every image carries both numbers
-in front of its application, and an image whose content does not match them is not sent.
+in front of its application, and those are what is sent, also if the content does not match them.
 """
 from __future__ import annotations
 
@@ -44,16 +48,14 @@ from typing import Callable, Dict, Generator, List, Optional, Tuple, Union
 log = logging.getLogger("emu.update")
 
 BLOCK = 128
-#: generation -> (offset of the image's size and checksum, offset of the application, room for it)
-LAYOUTS = {"old": (0x2000, 0x2800, 0x1B800), "new": (0x7000, 0x7800, 0x2D000)}
-#: where an image that replaces the bootloader holds the new one
-NEW_BOOTLOADER = 0xF000
+#: generation -> (offset of the image's size and checksum, offset of the application)
+LAYOUTS = {"old": (0x2000, 0x2800), "new": (0x7000, 0x7800)}
 #: a phone's next write leaves with the next connection event (assumed; 15 to 30 ms are usual)
 ROUND_TRIP_MS = 20.0
 
 
 class UpdateError(Exception):
-    """The image can't be installed (on this device); the text says why."""
+    """The update did not go through; the text says why."""
 
 
 def checksum(data: bytes) -> int:
@@ -70,38 +72,34 @@ class UpdateImage:
             with open(image, "rb") as f:
                 image = f.read()
         image = bytes(image)
-        sizes: Dict[str, int] = {}
-        for gen, (record, start, _room) in LAYOUTS.items():
-            if len(image) < start:
-                continue
-            size, check = struct.unpack_from("<2I", image, record)
-            if 0 < size <= len(image) - start and checksum(image[start:start + size]) == check:
-                sizes[gen] = size
-        if not sizes:
-            raise UpdateError(f"{self.name}: no B2500 image with a bootloader and an application whose size and "
-                              "checksum match the ones it carries")
+        records = {gen: struct.unpack_from("<2I", image, record)
+                   for gen, (record, start) in LAYOUTS.items() if len(image) >= start + 8}
+        good = [gen for gen, (size, check) in records.items()
+                if 0 < size <= len(image) - LAYOUTS[gen][1] and checksum(image[LAYOUTS[gen][1]:][:size]) == check]
+        #: does the content match the size and the checksum that the image carries?
+        self.intact = bool(good)
+        # a damaged one: by where an application starts
+        gens = good or [gen for gen in records if self._has_application(image, LAYOUTS[gen][1])]
         #: replaces the bootloader: it has the records of both generations, each for one part of it
-        self.migration = len(sizes) == 2
-        self.generation = "old" if "old" in sizes else "new"
-        _, start, room = LAYOUTS[self.generation]
-        if self.migration and not self._has_bootloader(image):
-            raise UpdateError(f"{self.name}: it replaces the bootloader but holds none where it takes it from "
-                              f"(0x{NEW_BOOTLOADER:X}), as HMA V223.1: the device would not start again")
-        self.payload = image[start:] if self.migration else image[start:start + sizes[self.generation]]
-        if len(self.payload) > room:
-            raise UpdateError(f"{self.name}: {len(self.payload)} bytes, more than the {room} the device has room for")
+        self.migration = len(good) == 2
+        #: the bootloader it is for; None for a file that is no B2500 image, which is sent as it is
+        self.generation: Optional[str] = gens[0] if gens else None
+        if not gens:
+            if not image:
+                raise UpdateError(f"{self.name}: the file is empty")
+            self.payload, self.size, self.checksum = image, len(image), checksum(image)
+            return
+        size, check = records[self.generation]
+        start = LAYOUTS[self.generation][1]
+        self.payload = image[start:] if self.migration else image[start:start + size]
+        #: what the device is told to expect
+        self.size, self.checksum = (len(self.payload), checksum(self.payload)) if self.migration else (size, check)
 
     @staticmethod
-    def _has_bootloader(image: bytes) -> bool:
-        """Is there a vector table: a stack in the RAM and a start address in the bootloader's flash?"""
-        if len(image) < NEW_BOOTLOADER + 8:
-            return False
-        sp, reset = struct.unpack_from("<2I", image, NEW_BOOTLOADER)
-        return sp >> 20 == 0x200 and 0x08000000 < reset < 0x08000000 + LAYOUTS["new"][0]
-
-    @property
-    def checksum(self) -> int:
-        return checksum(self.payload)
+    def _has_application(image: bytes, start: int) -> bool:
+        """Is there a vector table: a stack in the RAM and a start address behind the table?"""
+        sp, reset = struct.unpack_from("<2I", image, start)
+        return sp >> 20 == 0x200 and 0x08000000 + start < reset < 0x08080000
 
 
 def frame(cmd: int, payload: bytes = b"") -> bytes:
@@ -198,7 +196,7 @@ class FirmwareUpdate:
     def running(self) -> str:
         """What the MCU runs: "old" or "new" (an application of that generation) or "bootloader"."""
         vtor = self.emu.machine.nvic.vtor & 0x000FFFFF
-        return next((gen for gen, (_, start, _room) in LAYOUTS.items() if vtor == start), "bootloader")
+        return next((gen for gen, (_, start) in LAYOUTS.items() if vtor == start), "bootloader")
 
     # ------------------------------------------------------------- driver
     def _notified(self, _uuid, data) -> None:
@@ -296,12 +294,14 @@ class FirmwareUpdate:
         yield from self._link()
         self.before = yield from self._identify()
         where = self.running
-        if where == "bootloader" and "uboot_version" not in self.before:
-            raise UpdateError("the device has no bootloader that takes updates (HMB before V131)")
         self._tell(f"{self._describe(self.before)}; sending {img.name} ({len(img.payload)} bytes)")
-        if where != img.generation and (where, img.generation) != ("bootloader", "new"):
-            raise UpdateError(f"{img.name} is for the {img.generation} bootloader, and the device has the "
-                              + ("old one: it needs HMA V221.1 (HMJ V101) first" if where == "old" else "new one"))
+        if img.generation is None:
+            self._tell("note: this is no B2500 image; the whole file is sent, with its own size and checksum")
+        elif not img.intact:
+            self._tell("note: the image does not match the size and checksum it carries")
+        if img.generation and where != img.generation and (where, img.generation) != ("bootloader", "new"):
+            self._tell(f"note: the image is for the {img.generation} bootloader"
+                       + ("; HMA V221.1 (HMJ V101) leads there" if where == "old" else ""))
         if where == "new":
             adverts, count = self._adverts, m.reset_count
             got = yield from self._ask(app_frame(0x2B), resets=True)
@@ -319,21 +319,27 @@ class FirmwareUpdate:
         self._tell("restarting")
         yield from self._link(adverts)
         self.after = yield from self._identify()
-        want = "bootloader" if img.migration else img.generation
+        want = "bootloader" if img.migration else img.generation or ("old" if where == "old" else "new")
         if self.running != want:
             raise UpdateError(f"after the restart the device runs its {self.running}, not the "
                               + ("bootloader" if img.migration else "application"))
         self._tell(f"done: {self._describe(self.after)}"
-                   + ("; its new bootloader waits for an update of the new generation" if img.migration else ""))
+                   + ("; its new bootloader waits for an update of the new generation" if img.migration
+                      else "; the bootloader is the one it had"))
 
     def _transfer(self):
         img = self.image
         self._expect(0x3A, (yield from self._ask(frame(0x3A, b"\x00\x02"))), b"\x01")
-        self._expect(0x50, (yield from self._ask(frame(0x50, struct.pack("<2I", len(img.payload), img.checksum)))), b"OK")
+        self._expect(0x50, (yield from self._ask(frame(0x50, struct.pack("<2I", img.size, img.checksum)))), b"OK")
         for at in range(0, len(img.payload), BLOCK):
             offset = struct.pack("<I", at)
             block = img.payload[at:at + BLOCK]
-            self._expect(0x51, (yield from self._ask(frame(0x51, offset + block))), offset, f" at 0x{at:x}")
+            got = yield from self._ask(frame(0x51, offset + block))
+            if got is None and at and at + BLOCK >= len(img.payload):
+                # a last block of a few bytes only gets no answer from some; the device still has it
+                self._tell("the last block was not confirmed; asking the device to install it all the same")
+            else:
+                self._expect(0x51, got, offset, f" at 0x{at:x}")
             before, self.sent = self.sent, at + len(block)
             if self.sent * 10 // len(img.payload) != before * 10 // len(img.payload):
                 self._tell(f"{self.sent * 100 // len(img.payload)} %")
