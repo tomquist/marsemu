@@ -22,6 +22,10 @@ b.run(30)
 b.close()
 ```
 
+`B2500(..., direct_pv=True)` models the [PV pass-through](devices.md#b2500) of HMA and HMJ; the firmware
+decides when to use it. `status()` then has `direct_on` and `direct_w` (W, DC), PV1 first. `pv_w` and `ac_w`
+include that power, `out_w` only counts the output converters.
+
 `VenusE3`, `VenusD`, `VenusA`, `VenusCE` (control + BMS image), `VenusMini` (control image) and `Jupiter`
 work the same way.
 

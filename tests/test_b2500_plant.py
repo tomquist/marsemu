@@ -891,3 +891,150 @@ def test_the_firmware_reads_what_the_last_conversion_left(b2500_bench):
     assert not b.afe_read(0x71, 1)[0] & 0x10, "the flag comes with the next conversion"
     b.run(0.2)
     assert b.afe_read(0x71, 1)[0] & 0x10 and b.afe_read(CELL1, 2) != old
+
+
+def test_direct_solar_switches(b2500_bench):
+    b = b2500_bench(pv=[300, 180], direct_pv=True)
+    b.pins(13, 12)
+    b.run(60)
+    s = b.plant.status()
+    assert s["direct_on"] == [True, True]
+    assert s["direct_w"] == pytest.approx([300, 180], abs=6)
+    assert s["pv_w"] == s["direct_w"]
+    assert s["out_w"] == [0, 0]
+    assert all(i > 0 for i in s["pv_a"])
+    for k, path in enumerate(b.plant.direct):
+        assert s["adc"][f"pv_v{k}"] == s["adc"][f"out_v{k}"] == v_to_adc(path.v)
+        assert s["adc"][f"pv_i{k}"] == pv_i_to_adc(path.i) and s["adc"][f"out_i{k}"] == out_i_to_adc(path.i) > 0
+    assert s["ac_w"] == pytest.approx(sum(s["direct_w"]) * 0.955, abs=1)
+    assert b.pack_power() == pytest.approx(-4, abs=0.1)
+    b.pins(6, 12)
+    b.run(5)
+    assert b.plant.status()["direct_w"] == pytest.approx([0, 180], abs=6)
+    assert b.pack_power() == pytest.approx(300 * 0.97 - 4, abs=2)
+    b.pins()
+    b.run(2)
+    assert b.plant.status()["direct_w"] == [0, 0]
+    assert b.plant.ac_power == 0
+
+
+def test_direct_solar_opt_in_and_conflict(b2500_bench):
+    assert "direct_on" not in b2500_bench().plant.status()
+    b = b2500_bench(direct_pv=True)
+    p = b.plant
+    p.m.strict = True
+    from marsemu.core.strict import ClockGate
+    p.m.bus.gate = ClockGate(p.m)
+    p.gpiob.regs.update({0: 0x33333333, 4: 0x33333333})
+    b.pins(13, 15, 7, 12)
+    b.run(0.1)
+    for k in (1, 2):
+        assert f"PV{k} direct switch and converter both on" in str(p.m.violations())
+
+
+def test_an_output_starts_afresh_after_pass_through(b2500_bench):
+    b = b2500_bench(pv=[300, 0], direct_pv=True)
+    b.output_ma(8000)
+    b.pins(15)
+    b.run(60)
+    assert b.plant.out[0].power > 100
+    b.pins(13)
+    b.run(5)
+    b.pins(15)
+    b.run(5)
+    assert b.plant.out[0].enabled and b.plant.out[0].power == 0, "the inverter waits before it draws power"
+    b.run(60)
+    assert b.plant.out[0].power > 100
+
+
+def test_strict_mode_tells_that_pass_through_is_not_modelled(b2500_bench):
+    from marsemu.core.strict import ClockGate
+    b = b2500_bench()
+    m = b.plant.m
+    m.strict = True
+    m.bus.gate = ClockGate(m)
+    b.plant.gpiob.regs.update({0: 0x33333333, 4: 0x33333333})
+    b.pins(12)
+    b.run(0.1)
+    assert [(v["note"], "PV2 straight to output 2" in v["text"]) for v in m.violations()] == [(True, True)]
+
+
+def test_direct_solar_inverter_pairing_and_handoff(b2500_bench):
+    # PB13 feeds the same inverter as PB15, output 1. PB14 remains independent.
+    b = b2500_bench(pv=[300, 180], inverter_w=[240, 90], direct_pv=True)
+    b.pins(13, 12)
+    b.run(60)
+    p = b.plant
+    assert p.status()["direct_w"] == pytest.approx([240, 90], abs=1)
+    p.override("inverter1", "off")
+    b.run(1)
+    assert p.status()["direct_w"] == pytest.approx([0, 90], abs=1)
+    assert p.pv[0].v == p.arrays[0].voc
+    p.override("inverter1")
+    b.output_ma(8000)
+    b.pins(13, 14)
+    b.run(60)
+    s = p.status()
+    assert s["direct_w"] == pytest.approx([240, 0], abs=1)
+    assert s["out_w"] == pytest.approx([0, 90], abs=1)
+    assert s["ac_w"] == pytest.approx(330 * 0.955, abs=1)
+    b.pins(14, 15)
+    b.run(60)
+    s = p.status()
+    assert s["direct_w"] == [0, 0]
+    assert s["out_w"] == pytest.approx([240, 90], abs=1)
+
+
+def test_direct_solar_dark_panel(b2500_bench):
+    b = b2500_bench(pv=[0, 180], direct_pv=True)
+    b.pins(13, 12)
+    b.run(60)
+    assert b.plant.status()["direct_on"] == [True, True]
+    assert b.plant.status()["direct_w"] == pytest.approx([0, 180], abs=6)
+    b.plant.set_pv([300, 0])
+    b.run(60)
+    assert b.plant.status()["direct_w"] == pytest.approx([300, 0], abs=6)
+    assert b.plant.ac_power == pytest.approx(300 * 0.955, abs=6)
+    assert b.pack_power() == pytest.approx(-4, abs=0.1)
+
+
+def test_direct_solar_low_power_restart(b2500_bench):
+    b = b2500_bench(pv=[4, 180], direct_pv=True)
+    b.pins(13, 12)
+    b.run(30)  # both trackers have finished their initial sweep
+    weak, strong = b.plant.direct
+    assert 0 < weak.power < weak.inv.drop_w
+    samples = []
+    for _ in range(40):
+        b.run(1)
+        assert weak.enabled and strong.power > 170
+        samples.append(weak.power)
+    # The inverter stops drawing, waits through startup, then sweeps again.
+    assert samples.count(0) >= int(weak.inv.start_s) - 1
+    assert max(samples[samples.index(0):]) > 3
+
+
+def test_v1_pass_through_keeps_drawing_at_low_power(b2500_bench):
+    b = b2500_bench("b2500-v1", pv=[0, 4])
+    b.pins(12)
+    b.run(30)
+    for _ in range(40):
+        b.run(1)
+        assert b.plant.out[1].power > 3
+
+
+def test_direct_solar_skipped_stage_reserves_no_bus_power(b2500_bench):
+    b = b2500_bench(pv=[180, 300], direct_pv=True)
+    b.afe_write(0x40, 0x10)  # allow charging only
+    b.output_ma(8000)
+    b.pins(13, 7, 14)
+    b.run(60)
+    p = b.plant
+    output = p.out[1].power
+    assert output > 270
+    # In non-strict mode PB13 still takes precedence if PB15 is also high.
+    b.pins(13, 7, 14, 15)
+    b.run(5)
+    assert p.out[0].enabled and p.out[0].power == 0
+    assert p.out[1].power == pytest.approx(output, abs=1)
+    assert b.pack_power() == pytest.approx(0, abs=0.1)

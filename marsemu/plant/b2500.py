@@ -386,7 +386,9 @@ class OutputStage:
 class SwitchedOutput:
     """B2500 v1 (HMB) output: no converter, just switches.  The battery
     (PB15 output 1 / PB14 output 2) or, on output 2, the PV2 panel in
-    pass-through mode (PB12) is connected straight to the microinverter."""
+    pass-through mode (PB12) is connected straight to the microinverter.
+    HMA and HMJ have such a path for each panel, next to their converters
+    (:attr:`B2500Plant.direct`); ``battery_on`` stays False there."""
 
     def __init__(self, inverter: MicroInverterInput, ramp_w_per_s: float = 50.0):
         self.inv = inverter
@@ -403,7 +405,7 @@ class SwitchedOutput:
 
     @property
     def enabled(self) -> bool:
-        """The firmware has connected the battery or the PV2 panel to it."""
+        """The firmware has connected the battery or a panel to it."""
         return self.battery_on or self.passthrough is not None
 
     @property
@@ -414,6 +416,11 @@ class SwitchedOutput:
 
     def set_dac(self, dac: int, zero: int = OUT_ZERO) -> None:
         pass
+
+    def disconnect(self) -> None:
+        """Hand the inverter back to its output converter without ticking it twice."""
+        self._source = None
+        self.p = self.i = self.v = self.powered_s = 0.0
 
     def step(self, dt: float, v_batt: float = 0.0, dc_max: float = math.inf) -> None:
         """``dc_max``: what the battery bus can supply, W (pass-through does not use it)."""
@@ -581,7 +588,8 @@ class B2500Plant:
 
     def __init__(self, emu, pack: Optional[LfpPack] = None, pv: Sequence[float] = (0.0, 0.0),
                  inverter_w: Sequence[float] = (400.0, 400.0), heatsink_c: Union[float, Sequence[float], None] = None,
-                 extension_packs: Sequence[LfpPack] = (), afe_protection: bool = True, resume: bool = False):
+                 extension_packs: Sequence[LfpPack] = (), afe_protection: bool = True, resume: bool = False,
+                 direct_pv: bool = False):
         self.emu = emu
         m = emu.machine
         self.m = m
@@ -627,6 +635,11 @@ class B2500Plant:
         self.inverters = [MicroInverterInput(w) for w in inverter_w]
         #: B2500 v1 (HMB): switched outputs, no DAC, no output voltage sensing
         self.v1 = emu.profile.name == "b2500-v1"
+        #: PV1 to output 1 (PB13) and PV2 to output 2 (PB12), past the converters.  Each shares its
+        #: inverter with the output stage of the same number; only one of the two advances it.
+        if self.v1 and direct_pv:
+            raise ValueError("v1 already models its single PV2 switch")
+        self.direct = [SwitchedOutput(inv) for inv in self.inverters] if direct_pv else []
         if self.v1:
             self.out = [SwitchedOutput(inv) for inv in self.inverters]
         else:
@@ -667,7 +680,10 @@ class B2500Plant:
     def _refresh_adc(self) -> None:
         if self.layout is None and self._layout_pending:
             self._resolve_layout()
-        pv, out = self.pv, self.out
+        pv, out = list(self.pv), list(self.out)
+        for k, path in enumerate(self.direct):
+            if path.enabled:            # one line from the panel to the inverter: both sides' sensors see it
+                pv[k] = out[k] = path
 
         values = {
             "pv_v0": v_to_adc(pv[0].v), "pv_i0": pv_i_to_adc(pv[0].i, self.pv_i_ma[0]),
@@ -764,6 +780,15 @@ class B2500Plant:
                                  f"references ({pwm[k][1]})")
                 c.enabled = False
         pins = [(6, "PV converter 1"), (7, "PV converter 2"), (15, "output 1"), (14, "output 2")]
+        for k, path in enumerate(self.direct):
+            pins.append((13 - k, "direct PV"))
+            if path.enabled and (self._pin(6 + k) or self._pin(15 - k)):
+                self.m.violation("power stage", f"direct{k}", f"PV{k + 1} direct switch and converter both on")
+        if not self.v1 and not self.direct:
+            for k in range(2):
+                if self._pin(13 - k):
+                    self.m.violation("power stage", f"direct{k}", f"PB{13 - k} connects PV{k + 1} straight to output "
+                                     f"{k + 1}; without direct_pv=True the panel gives nothing", note=True)
         for pin, what in pins + ([(12, "pass-through")] if self.v1 else []):
             if gb.pin_out(pin) and not self._pin(pin):
                 self.m.violation("power stage", f"pb{pin}", f"PB{pin} ({what}) is set, but is no output")
@@ -792,6 +817,8 @@ class B2500Plant:
         else:
             for k in range(2):
                 self.out[k].enabled = self._pin(15 - k)     # PB15: output 1, PB14: output 2
+        for k, path in enumerate(self.direct):              # PB13: PV1 to output 1, PB12: PV2 to output 2
+            path.passthrough = self.arrays[k] if self._pin(13 - k) else None
         if self.m.strict:
             self._check_pins()
 
@@ -813,7 +840,21 @@ class B2500Plant:
         self._read_refs()
         vb = self.pack.voltage
         through = self.passthrough_on
-        for c in self.pv:
+        for k, path in enumerate(self.direct):
+            if path.enabled:
+                path.step(dt)
+                # The same inverter can drop out on weak sunlight even
+                # while the firmware keeps the direct switch closed.
+                if path.powered_s >= path.inv.start_s and path.inv.starved(dt, path.power):
+                    path.powered_s = 0.0
+                self.pv[k].v, self.pv[k].i = path.v, 0.0
+                stage = self.out[k]
+                stage.i = stage.v = stage.powered_s = 0.0
+            else:
+                path.disconnect()
+        for k, c in enumerate(self.pv):
+            if self.direct and self.direct[k].enabled:
+                continue
             if not (through and c is self.pv[1]):
                 c.step(dt, vb)
         if through:
@@ -822,10 +863,14 @@ class B2500Plant:
         # no pack to discharge: the outputs share what the PV leaves
         spare = math.inf if self._packs(charge=False) else max(0.0, solar - self.STANDBY_W)
         alive = 1e-6 if spare > 0 else 0.0
-        for k, o in enumerate(self.out):
+        # A bypassed stage neither draws nor reserves power from the bus.
+        outputs = self.out
+        if self.direct:
+            outputs = [o for k, o in enumerate(self.out) if not self.direct[k].enabled]
+        for k, o in enumerate(outputs):
             # an even share, and what the outputs after it cannot use; one that takes
             # nothing keeps its voltage as long as there is any PV
-            rest = self.out[k + 1:]
+            rest = outputs[k + 1:]
             dc_max = max(spare / (1 + len(rest)), spare - sum(x.demand for x in rest), alive)
             o.step(dt, vb, dc_max) if self.v1 else o.step(dt, dc_max)
             spare += o.dc_power
@@ -937,10 +982,16 @@ class B2500Plant:
         """v1: the PV2 panel is feeding output 2 directly (PB12), past its converter."""
         return self.v1 and self.out[1].passthrough is not None and self.arrays[1].isc > 0
 
+    def _panel_loads(self):
+        """What each panel feeds: its converter, or an output past it."""
+        if self.direct:
+            return [path if path.enabled else c for path, c in zip(self.direct, self.pv)]
+        return [self.pv[0], self.out[1] if self.passthrough_on else self.pv[1]]
+
     @property
     def pv_power(self) -> List[float]:
-        """What each panel gives, W, to its converter or straight to output 2."""
-        return [self.pv[0].power, self.out[1].power if self.passthrough_on else self.pv[1].power]
+        """What each panel gives, W, to its converter or directly to the inverter."""
+        return [load.power for load in self._panel_loads()]
 
     @property
     def ac_power(self) -> float:
@@ -949,7 +1000,7 @@ class B2500Plant:
     @property
     def pv_current(self) -> List[float]:
         """What each panel gives, A (see :attr:`pv_power`)."""
-        return [self.pv[0].i, self.out[1].i if self.passthrough_on else self.pv[1].i]
+        return [load.i for load in self._panel_loads()]
 
     def status(self) -> dict:
         """The plant's truth, except ``adc`` and ``afe``: what the firmware can read.
@@ -980,6 +1031,8 @@ class B2500Plant:
                     "bad_crc": self.afe.bad_crc},
             "adc": {sig: self.adc[pin] for sig, pin in layout.items()},
             "adc_layout": {sig: f"{adc}:{ch}" for sig, (adc, ch) in layout.items()},
+            **({"direct_on": [path.enabled for path in self.direct],
+                "direct_w": [round(path.power, 1) for path in self.direct]} if self.direct else {}),
             **({"passthrough": self.passthrough_on} if self.v1 else {}),
             **({"faults": dict(self.overrides)} if self.overrides else {}),
             **({"ext": [{"soc": round(x.pack.soc * 100, 2), "pack_v": round(x.pack.voltage, 2),
@@ -1004,12 +1057,13 @@ class B2500:
                  inverter_w: Sequence[float] = (400.0, 400.0), control_kwargs: Optional[dict] = None,
                  slice_s: float = 0.02, realtime: bool = False, extension_packs: Sequence = (),
                  afe_protection: bool = True, heatsink_c: Union[float, Sequence[float], None] = None,
-                 resume: Optional[bool] = None, stage=None, parallel: bool = True):
+                 resume: Optional[bool] = None, stage=None, parallel: bool = True, direct_pv: bool = False):
         """``extension_packs``: up to two :class:`LfpPack`, or a number (packs like the main one, same SOC).
         ``afe_protection``: the front end trips on its own thresholds (see :mod:`marsemu.periph.sh367309`).
         ``heatsink_c``: heatsink temperature, one or (side 1, side 2); default: the pack's ``ambient_c``.
         ``resume``: with a ``state_dir``, take the packs' charge and temperature from the run before
         (default: only if no ``pack`` is given).
+        ``direct_pv``: HMA and HMJ can connect the panels straight to the outputs (PB13, PB12); see docs/devices.md.
         ``stage`` and ``parallel`` belong to the Venus boards and do nothing here."""
         from ..emulator import Emulator
         from .cosim import CoSim
@@ -1023,7 +1077,7 @@ class B2500:
                                for _ in range(extension_packs)]
         self.plant = B2500Plant(self.control, pack, list(pv) + [0.0] * (2 - len(pv)), inverter_w,
                                 heatsink_c=heatsink_c, extension_packs=extension_packs, afe_protection=afe_protection,
-                                resume=pack is None if resume is None else resume)
+                                resume=pack is None if resume is None else resume, direct_pv=direct_pv)
         self.pack = self.plant.pack
         from ..b2500bus import BusMonitor
         #: the battery status the firmware broadcasts on its extension-pack bus (UART5)
