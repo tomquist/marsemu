@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from collections import deque
 import logging
+import re
 import struct
 from typing import Callable, Dict, List, NamedTuple, Optional
 
@@ -39,6 +40,8 @@ ALL_REGS = tuple(getattr(A, f"UC_ARM_REG_R{i}") for i in range(13)) + (A.UC_ARM_
 ENTRY_REGS = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_CONTROL, A.UC_ARM_REG_SP) + FRAME_REGS + (A.UC_ARM_REG_XPSR,)
 #: ICI/IT in the xPSR
 IT_BITS = 0x0600FC00
+#: cpsie i, or msr primask|basepri|basepri_max|faultmask, rn
+UNMASK = re.compile(rb"(?=(\x62\xb6|[\x80-\x8f]\xf3[\x10-\x13]\x88))")
 IPSR_LR = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_LR)
 PRIVILEGE_REGS = (A.UC_ARM_REG_IPSR, A.UC_ARM_REG_CONTROL)
 MASK_REGS = (A.UC_ARM_REG_PRIMASK, A.UC_ARM_REG_BASEPRI, A.UC_ARM_REG_FAULTMASK)
@@ -134,6 +137,8 @@ class Machine:
         self.exc_count = 0           # exceptions taken (for the idle-loop check)
         #: heads of wait loops that reload the IWDG every iteration (see set_idle_loop)
         self.watchdog_waits: set = set()
+        #: idle and wait loops slept through: address -> hook (None: the guard watches it)
+        self._idle_hooks: Dict[int, Optional[int]] = {}
         self._idle_stop = False
         self.idle_sleeps = 0
         self.reset_count = 0
@@ -432,8 +437,20 @@ class Machine:
                 mark[0] = m.exc_count
         if feeds_watchdog:
             self.watchdog_waits.add(addr)
-        if not (self.guard and self.guard.watch(addr, lambda: hit(self))):
-            self.add_code_hook(addr, hit)
+        self._idle_hooks[addr] = (None if self.guard and self.guard.watch(addr, lambda: hit(self))
+                                  else self.add_code_hook(addr, hit))
+
+    def remove_idle_loop(self, addr: int) -> None:
+        """Undo :meth:`set_idle_loop`, e.g. because other code is there now."""
+        if addr not in self._idle_hooks:
+            return
+        hook = self._idle_hooks.pop(addr)
+        self.watchdog_waits.discard(addr)
+        if hook is None:
+            self.guard.unwatch(addr)
+        else:
+            self.uc.hook_del(hook)
+            self.uc.ctl_flush_tb()
 
     def feeding_watchdog(self) -> bool:
         """Asleep in a loop that reloads the watchdog on every iteration."""
@@ -1084,15 +1101,15 @@ class Machine:
         Unicorn "exits" cost nothing until they are hit, unlike code hooks.
         """
         table = {}
-        for off in range(0, len(image) - 4, 2):
-            hw = image[off] | (image[off + 1] << 8)
-            if hw == 0xB662:  # cpsie i
+        for hit in UNMASK.finditer(image, 0, len(image) & ~1):
+            off = hit.start()
+            if off & 1:
+                continue
+            if hit[1] == b"\x62\xb6":      # cpsie i
                 table[base + off] = ("cpsie", 0, 2)
-            elif hw & 0xFFF0 == 0xF380:
-                hw2 = image[off + 2] | (image[off + 3] << 8)
-                if hw2 in (0x8810, 0x8811, 0x8812, 0x8813):
-                    table[base + off] = (("primask", "basepri", "basepri_max", "faultmask")[hw2 - 0x8810],
-                                         hw & 0xF, 4)
+            else:                           # msr primask|basepri|basepri_max|faultmask, rn
+                table[base + off] = (("primask", "basepri", "basepri_max", "faultmask")[hit[1][2] - 0x10],
+                                     hit[1][0] & 0xF, 4)
         if not self.counter.ok:
             return 0
         self._unmask_image = (base, bytes(image))
@@ -1112,8 +1129,10 @@ class Machine:
         one would skip instructions of the new one."""
         base, old = self._unmask_image
         if old:
-            code = bytes(self.uc.mem_read(base, len(old)))
-            if code != old:
+            room = self.flash_base + self.flash_size - base
+            # to the end of the flash: the new program can be longer
+            code = bytes(self.uc.mem_read(base, room if 0 < room <= self.flash_size else len(old)))
+            if code[:len(old)] != old or code[len(old):].strip(b"\xff"):
                 self.install_unmask_exits(code, base)
 
     def _set_exits(self, on: bool) -> None:
@@ -1218,7 +1237,6 @@ class Machine:
         uc = self.uc
         cpi = self.cpi
         counter = self.counter
-        table = self.unmask_table
         PC = A.UC_ARM_REG_PC
         while not self._stop:
             if self._reset_req:
@@ -1281,6 +1299,7 @@ class Machine:
                 budget = min(budget, max(1, end - clock.cycles))
             insns = max(1, budget // cpi)
             pc = self.rr(PC)
+            table = self.unmask_table       # a reset may have replaced it
             if pc in table:
                 self._emulate_unmask(pc)
                 clock.advance(cpi)

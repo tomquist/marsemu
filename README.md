@@ -214,6 +214,8 @@ supported firmware versions and how faithful the models are:
 * [Use cases](docs/use-cases.md): examples by task, with the options that do them
 * [Devices](docs/devices.md): each device's real firmware and models, stacked
   packs, supported firmware versions, and how well each part is modelled
+* [B2500 bootloaders](docs/b2500-bootloaders.md): the versions, how an update
+  goes in, and what an interruption does
 * [Interfaces](docs/interfaces.md): MQTT broker, BLE, interactive mode and
   GDB, the HTTP house, Modbus, serial ports, the Wi‑Fi module's own firmware,
   a real Wi‑Fi module, AstraMeter

@@ -181,8 +181,13 @@ factory data (e.g. the device-type index the B2500 derives its MQTT topics
 from). A B2500 v2 build accepts every type in its table (HMA, HMJ, HMK, ...), so
 the image alone doesn't say which unit it ran on: builds for the HMJ board
 (recognised by their ADC wiring) get HMJ-2, the others HMA-1, and
-`--device-type` picks another. `--state-dir` keeps flash, the settings EEPROM or SPI flash and module state between runs, so a device can
-be "upgraded" by running an older and then a newer image on the same state.
+`--device-type` picks another. `--state-dir` keeps flash, the settings EEPROM or SPI flash and module state between runs.
+With the same image file the device goes on with what is in its flash, so it keeps an
+update it has received; `device.json` in the state directory remembers the file (a hash) and the chip's
+id. Another image file is written over the program in the flash, as a programmer would do it, so a device can
+be "upgraded" by running an older and then a newer image on the same state. To start over, use an empty directory.
+On a B2500, `install_update(b, "NEW.bin", say=print)` takes the real way instead: the image goes in over
+Bluetooth, and the device's own code installs it ([details](devices.md#firmware-updates-over-bluetooth)).
 N32G45x boards have a 4 MB serial NOR flash on the QSPI controller
 (`emu.qspi_flash`, content in `emu.qspi_flash.mem`), also readable at
 `0x90000000` like the real memory-mapped mode.  Venus firmware keeps staged

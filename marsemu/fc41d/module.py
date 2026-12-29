@@ -592,7 +592,7 @@ class Fc41d(UartDevice):
         self.powered = True
         self.buf.clear()
         self.raw_wait = None
-        self.reset_state()
+        self._restart()
         if self.cfg.boot_banner:
             self.urc(self.cfg.boot_banner, self.cfg.boot_ms)
         self.booted = True
@@ -667,8 +667,15 @@ class Fc41d(UartDevice):
         for s in self.mqtt.values():
             self.net.mqtt_close(s)
         self.powered = False
-        self.reset_state()
+        self._restart()
         self.emit("wifi", "off")
+
+    def _restart(self) -> None:
+        """All of the module's state is lost; a connected phone notices."""
+        linked = self.ble_connected
+        self.reset_state()
+        if linked:
+            self.emit("ble_state", "disconnected")
 
     def power_from_gpio(self, gpio, pin: int) -> None:
         """Let the MCU switch the module's power with a GPIO (``gpio`` a GPIO
@@ -887,6 +894,9 @@ class Fc41d(UartDevice):
 
     # driven by the outside world
     def ble_connect(self) -> None:
+        if not self.powered:
+            log.info("no BLE connection: the module is off")
+            return
         self.ble_connected = True
         self.ble_connect_t = self.m.clock.seconds
         self.urc("+QBLESTAT:CONNECTED")
@@ -902,6 +912,8 @@ class Fc41d(UartDevice):
         """The phone writes ``data`` to the GATT characteristic."""
         if not self.ble_connected:
             self.ble_connect()
+        if not self.ble_connected:
+            return
         wait = self.ble_connect_t + BLE_SETTLE_S - self.m.clock.seconds
         if wait > 0 or self._ble_held:
             # too soon after connecting: hold it, and what follows, in order

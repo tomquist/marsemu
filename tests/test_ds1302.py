@@ -26,7 +26,7 @@ class Port:
                     fn(level)
 
     def read(self, pin):
-        return self.levels[pin] if self.levels.get(pin) is not None else self.inputs.get(pin, 1)
+        return self.inputs[pin] if pin in self.inputs else self.levels.get(pin, 1)     # as the real one: inputs first
 
 
 class Bus:

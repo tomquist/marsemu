@@ -520,6 +520,59 @@ the firmware stops the main pack), and the others take over its share; `fets` in
 different charge do not equalise through each other: what flows between them
 depends on the connection in the real device, which is not known.
 
+### Firmware updates over Bluetooth
+
+`--update FILE` sends the device a published image over its emulated Bluetooth once it is up,
+the way an app does. The firmware that runs receives it, and its bootloader checks and starts it;
+marsemu writes nothing into the flash itself. The option can be repeated, and with
+`--state-dir` the device keeps the update for the next run with the same image file:
+
+```bash
+marsemu b2500 B2500V23_All_V220.12.bin --state-dir state/hma \
+    --update B2500V23_All_V221.1.bin --update B2500V23_All_V224.1.bin
+```
+
+There are two generations of bootloader, and an image fits one of them:
+
+| Bootloader | Application at | Images | How an update goes in |
+|---|---|---|---|
+| old | 0x08002800 | HMB V131–V144, HMA V119–V220, V221.2–V221.7 and V241–V255, HMJ V100 | the running application stores it in the upper half of the flash; the bootloader copies it after a restart |
+| new (107, 108) | 0x08007800 | HMA V222.1 and V224–V232, HMJ V104–V118 | the application restarts into the bootloader, which writes it over the old application |
+
+How the bootloaders decide, what an interruption does to them and what changed from 107 to 108 is in
+[B2500 bootloaders](b2500-bootloaders.md).
+
+HMA V221.1 (HMJ V101 is the same file) leads from the old one to the new one: it goes in like an
+old image, replaces the bootloader, and is no application itself. The device then
+reports version 222.1 and waits for an image of the new generation, also after a power cycle.
+HMA V223.1 is built the same way, but where its program takes the new bootloader from, the file holds none.
+marsemu refuses it: in the emulator, a device that accepts it does not start again.
+
+marsemu refuses a file before sending any of it if the application does not match the size and
+checksum that the image carries, if it is larger than the device has room for, or if it is for the other
+generation. An update takes about a minute of the device's time and one or two of yours.
+A new-generation bootloader refuses an unfinished transfer and waits for the next one. When the power goes while the
+old one copies, it starts the copy again.
+
+An update that failed, or that `-t` cut off, is reported and makes the command exit with 1.
+
+These went through with the unmodified images: V220.12 → V221.1 → V224.1 → V232.2 on one HMA,
+V221.1 → V226.5, V220.12 → V219.8, HMB V144 → V142, and HMJ-2 V118 → V116; V220.12 → V221.1 → V224.1 also in strict
+mode, and V221.1 → V224.1 also with the Wi-Fi module's own firmware.
+
+How sure is this? What the firmware accepts was read from its code and tried. What an app
+sends was not recorded: it can use other block sizes, delays or repetitions. Updates over
+the cable are not covered, and the HMB builds before
+V131 have no bootloader of this kind. Command 2B on the new generation, which starts the bootloader, gets no answer:
+the device restarts.
+
+The Wi-Fi module's firmware is updated separately: Bluetooth command 24 gives the B2500 a web address,
+it passes that on (`AT+QWLANOTA`), and the module downloads and installs the package itself. With
+`--fc41d-firmware` that runs as well (see [the module's own firmware](interfaces.md#the-wi-fi-modules-own-firmware)):
+HMA V232, HMB V144 and HMJ-2 V118 went from module version 202409090159 to 202512040635 and came online again, with
+their own program unchanged and without a restart. If the download fails, HMA V232 asks for it again about every
+3.4 s until it is restarted.
+
 ## Saturn M microinverter (HMI)
 
 ```mermaid
@@ -617,8 +670,8 @@ started the way the bootloader would; full images run the bootloader first.
 | Profile | Devices | MCU | FC41D UART | Status |
 |---|---|---|---|---|
 | `b2500-v1` | B2500 v1 (HMB, V121–V144) | N32G452 | USART1 | reaches MQTT; whole device |
-| `b2500-v2` | B2500 v2 old layout (HMA V119–V220, V241–V255; HMJ V100) | N32G452 | USART1 | reaches MQTT; whole device |
-| `b2500-v3` | B2500 v2 new layout (HMA V222+, HMJ V104+) | N32G452 | USART1 | reaches MQTT; whole device (V221.1 and HMJ V101 are bootloader-migration images and wait for an OTA) |
+| `b2500-v2` | B2500 v2 old layout (HMA V119–V220, V221.2–V221.7, V241–V255; HMJ V100) | N32G452 | USART1 | reaches MQTT; whole device |
+| `b2500-v3` | B2500 v2 new layout (HMA V222+, HMJ V104+) | N32G452 | USART1 | reaches MQTT; whole device (V221.1 and HMJ V101 replace the bootloader and then [wait for an update](#firmware-updates-over-bluetooth)) |
 | `venus` | Venus C/E (HMG) control | STM32G474 | LPUART1 | reaches MQTT (~40 s for V153+, ~80–95 s before); whole device V154 |
 | `venus3` | Venus E 3.0 / A / D control | N32G457 | UART6 | reaches MQTT; whole device |
 | `jupiter` | Jupiter C/E (HMM/HMN), C Plus (JPLS-8H) | N32G45x | USART1 | reaches MQTT; whole device |

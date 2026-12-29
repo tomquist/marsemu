@@ -73,8 +73,8 @@ same link over WebSocket: each binary message the client sends is one write
 to FF01, and each notification on FF02 comes back as one binary message. A
 TCP stream cannot keep notifications apart when a reply's length byte is
 wrong, as some B2500 replies' are; WebSocket messages can. Text messages
-carry JSON about the device, when the client connects and whenever it
-changes:
+carry JSON about the device, when the client connects, whenever it
+changes, and when the link drops because the module restarts (`advertising` is then false):
 
 ```json
 {"type": "device", "name": "MST_VNSE3_0002", "advertising": true, "mac": "c8:47:8c:00:00:02", "services": ["ff00"]}

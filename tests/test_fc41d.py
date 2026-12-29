@@ -605,3 +605,20 @@ def test_spi_nor_flash_stays_busy_for_the_configured_time():
     tx(0x06)
     tx(0xC7)                                   # chip erase takes erase_ms too
     assert busy()
+
+
+def test_a_phone_notices_when_the_module_restarts_or_goes_off():
+    m, f, u = module()
+    states = []
+    f.on("ble_state", states.append)
+    f.ble_connect()
+    f.power_off()
+    assert states == ["connected", "disconnected"] and not f.ble_connected
+    f.ble_connect()
+    f.ble_write(b"lost")                        # nobody is there
+    assert states == ["connected", "disconnected"] and not f.ble_connected
+    f.power_on()
+    f.ble_connect()
+    f.on_tx(b"AT+QRST\r\n")
+    m.advance(0.2)
+    assert states == ["connected", "disconnected"] * 2
