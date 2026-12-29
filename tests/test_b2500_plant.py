@@ -916,3 +916,45 @@ def test_direct_solar_dark_panel(b2500_bench):
     assert b.plant.status()["direct_w"] == pytest.approx([300, 0], abs=6)
     assert b.plant.ac_power == pytest.approx(300 * 0.955, abs=6)
     assert b.pack_power() == pytest.approx(-4, abs=0.1)
+
+
+def test_direct_solar_low_power_restart(b2500_bench):
+    b = b2500_bench(pv=[4, 180], direct_pv=True)
+    b.pins(13, 12)
+    b.run(30)  # both trackers have finished their initial sweep
+    weak, strong = b.plant.direct
+    assert 0 < weak.power < weak.inv.drop_w
+    samples = []
+    for _ in range(40):
+        b.run(1)
+        assert weak.enabled and strong.power > 170
+        samples.append(weak.power)
+    # The inverter stops drawing, waits through startup, then sweeps again.
+    assert samples.count(0) >= int(weak.inv.start_s) - 1
+    assert max(samples[samples.index(0):]) > 3
+
+
+def test_v1_pass_through_keeps_drawing_at_low_power(b2500_bench):
+    b = b2500_bench("b2500-v1", pv=[0, 4])
+    b.pins(12)
+    b.run(30)
+    for _ in range(40):
+        b.run(1)
+        assert b.plant.out[1].power > 3
+
+
+def test_direct_solar_skipped_stage_reserves_no_bus_power(b2500_bench):
+    b = b2500_bench(pv=[180, 300], direct_pv=True)
+    b.afe_write(0x40, 0x10)  # allow charging only
+    b.output_ma(8000)
+    b.pins(13, 7, 14)
+    b.run(60)
+    p = b.plant
+    output = p.out[0].power
+    assert output > 270
+    # In non-strict mode PB13 still takes precedence if PB15 is also high.
+    b.pins(13, 7, 14, 15)
+    b.run(5)
+    assert p.out[1].enabled and p.out[1].power == 0
+    assert p.out[0].power == pytest.approx(output, abs=1)
+    assert b.pack_power() == pytest.approx(0, abs=0.1)
