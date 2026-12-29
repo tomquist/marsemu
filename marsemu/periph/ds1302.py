@@ -115,16 +115,17 @@ class Ds1302:
     # -- pins
     def attach(self, gpio, ce: int, clk: int, io: int) -> None:
         """Connect the chip; it holds the three lines low while nobody drives them (its own pull-downs)."""
-        self._gpio, self._io = gpio, io
+        self._gpio, self._io, self._pins = gpio, io, (ce, clk, io)
         gpio.drive_watchers += [(ce, self._on_ce), (clk, self._on_clk), (io, lambda level: self._drive())]
         self._drive()
 
     def _drive(self) -> None:
-        """What the MCU reads on the data line, unless it drives it itself."""
-        if self._gpio.driven(self._io) is None:
-            self._gpio.inputs[self._io] = self._level
-        else:
-            self._gpio.inputs.pop(self._io, None)
+        """What the MCU reads on the lines that it does not drive: the chip's level on the data line, low on the others."""
+        for pin in self._pins:
+            if self._gpio.driven(pin) is not None:
+                self._gpio.inputs.pop(pin, None)
+            else:
+                self._gpio.inputs[pin] = self._level if pin == self._io else 0
 
     def _on_ce(self, level: Optional[int]) -> None:
         level = level or 0
@@ -144,6 +145,7 @@ class Ds1302:
         if level == self._clk:
             return
         self._clk = level
+        self._drive()
         if self._ce:
             self._rise() if level else self._fall()
 

@@ -118,7 +118,11 @@ def test_a_transfer_that_ce_cuts_short_does_nothing():
     b.port.drive(CE, None)                                           # a reset of the MCU releases the pins
     assert b.chip.regs[SECONDS] == 0x80
     b.port.drive(IO, None)
-    assert b.port.read(IO) == 0, "its pull-down"
+    b.port.drive(CLK, 1)
+    b.port.drive(CLK, None)
+    assert [b.port.read(pin) for pin in (CE, CLK, IO)] == [0, 0, 0], "its pull-downs"
+    b.port.drive(CE, 1)
+    assert b.port.read(CE) == 1
 
 
 def test_a_command_of_the_other_kind_is_ignored():
