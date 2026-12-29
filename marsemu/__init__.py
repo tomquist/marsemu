@@ -40,6 +40,8 @@ _EXPORTS = {
     "configure_self_consumption": ".plant.venus3_cli",
     "ModbusGateway": ".modbus",
     "UartBridge": ".uartbridge",
+    "install_update": ".update",
+    "FirmwareUpdate": ".update",
 }
 __all__ = sorted(_EXPORTS)
 

@@ -150,6 +150,14 @@ class Guard:
         s.watches += 1
         return True
 
+    def unwatch(self, addr: int) -> None:
+        """Undo :meth:`watch`; an address that is not watched is ignored."""
+        self._watched.pop(addr, None)
+        s = self.state
+        s.watches = len(self._watched)
+        for i, a in enumerate(self._watched):
+            s.watch[i] = a
+
     def rewatch(self) -> None:
         """The code may have changed: find the watched addresses by what is there now."""
         s = self.state

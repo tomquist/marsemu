@@ -184,13 +184,17 @@ class BleLink:
             except WebSocketClosed:
                 pass
 
+        def state(what):
+            if what == "disconnected":      # the module went off, e.g. for a restart: it does not advertise now
+                info()
+
         def notify(uuid, data):
             try:
                 ws.send(bytes(data))
             except WebSocketClosed:
                 pass
 
-        handlers = (("ble_notify", notify), ("ble_name", info), ("ble_adv", info))
+        handlers = (("ble_notify", notify), ("ble_name", info), ("ble_adv", info), ("ble_state", state))
         for event, fn in handlers:
             module.on(event, fn)
         info()

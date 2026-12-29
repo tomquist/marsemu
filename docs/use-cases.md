@@ -62,7 +62,9 @@ Examples by task, with the options that do it. `CONTROL.bin`, `BMS.bin` and
   temperature sensor or a silent battery front end: `--fault 60:cell1=2000`
   ([names](interfaces.md#faults-b2500)).
 * *Upgrade paths*: run an old image, then a new one on the same `--state-dir`,
-  and see what survives in flash and EEPROM.
+  and see what survives in flash and EEPROM. A B2500 also takes a real update over
+  Bluetooth (`--update NEW.bin`), with its own bootloader at work
+  ([details](devices.md#firmware-updates-over-bluetooth)).
 * *Firmware regressions*: run two versions through the same scenario with
   `--json-log` and diff what they publish (the `MQTT>` lines), or put them in a CI job with the
   Docker image.

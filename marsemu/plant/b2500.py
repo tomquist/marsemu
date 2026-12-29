@@ -656,6 +656,7 @@ class B2500Plant:
         #: PV current scale, mA per ADC count (8.0 in HMB and in HMA V119-V214, V241-V255; else 8.25)
         self.pv_i_ma = [8.0, 8.0] if self.v1 else [8.25, 8.25]
         self._layout_pending = not self.v1
+        getattr(emu, "program_hooks", []).append(self._program_changed)
         self._refresh_adc()
         for name in ("ADC1", "ADC2"):
             m.bus.get(name).provider = self._sample
@@ -702,6 +703,12 @@ class B2500Plant:
     def adc_layout(self) -> Dict[str, Tuple[str, int]]:
         """Signal -> (ADC, channel), as far as it is known by now."""
         return {**(self.layout or HMA_V232_LAYOUT), **HEATSINK_LAYOUT}
+
+    def _program_changed(self) -> None:
+        """An update runs now: its build may read the signals from other channels."""
+        if not self.v1:                                 # its layout is a fixed one
+            self.layout = None
+            self._layout_pending = True
 
     def _resolve_layout(self) -> None:
         """Which ADC channel carries which signal in this build (see

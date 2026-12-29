@@ -535,6 +535,9 @@ def _add(sub, cmd: str, model: str) -> None:
                        help="from T virtual seconds on, let a sensor or part fail, e.g. 60:cell1=2000 (mV), "
                             "60:ntc1=open, 60:afe=nack, 60:ext1=off; 90:cell1=clear ends it (repeatable; "
                             "names in docs/interfaces.md)")
+        v.add_argument("--update", metavar="FILE", action="append", default=[],
+                       help="once the emulated device is up, send it this firmware image over its Bluetooth, as an app "
+                            "would (repeatable: one after the other); with --state-dir the device keeps it")
     v.add_argument("-t", "--seconds", type=float, default=None, help="virtual seconds to run (default: forever)")
     v.add_argument("--state-dir", help="persist control flash/EEPROM and module state here")
     resumed = "; a B2500 with --state-dir goes on from the last run" if cmd == "b2500" else ""
@@ -727,6 +730,17 @@ def cmd_venus3(args) -> int:
         e.on("at", lambda line: print(f"[{v.time:8.1f}] AT  {line}", flush=True))
         e.on("at_rx", lambda line, ms=None: print(
             f"[{v.time:8.1f}] AT< {line}" + ("" if ms is None else f"  (+{ms:.0f} ms)"), flush=True))
+    if getattr(args, "update", None):
+        from ..update import FirmwareUpdate, UpdateError
+        try:
+            updates = [FirmwareUpdate(v, name, say=lambda text: print(f"[{v.time:8.1f}] update: {text}", flush=True))
+                       for name in args.update]
+        except (OSError, UpdateError) as exc:
+            print(f"--update: {exc}", file=sys.stderr)
+            return 2
+        for first, then in zip(updates, updates[1:]):
+            first.on_done = lambda ok, then=then: ok and then.start()
+        updates[0].start()
     if not args.no_setup:
         configure_self_consumption(v, args.ct_mac, say=lambda text: print(f"[{v.time:8.1f}] {text}", flush=True))
     if args.cmd == "venusmini" and args.mqtt == "offline":
