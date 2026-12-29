@@ -128,6 +128,26 @@ def test_a_whole_b2500_passes_strict_mode(version):
 
 
 @pytest.mark.firmware
+@pytest.mark.parametrize("version", ["V110", "V116"])
+def test_a_strict_b2500_programs_its_front_end_once(version, tmp_path):
+    """The EEPROM takes the settings with VPRO on, keeps them, and the next start leaves it alone."""
+    from marsemu import B2500
+    files = sorted(glob.glob(f"{FW}/HMJ-2/{version}/*.bin"))
+    if not files:
+        pytest.skip(f"B2500 HMJ-2 {version} not available")
+    for wrote in (True, False):
+        b = B2500(files[0], control_kwargs=dict(strict=True, state_dir=str(tmp_path)))
+        try:
+            b.run(12)
+            afe, m = b.plant.afe, b.control.machine
+            assert afe.wear == [1] * 0x19 and any(r > 1 for r in afe.writes if r < 0x19) == wrote
+            assert afe.regs[:0x1A] == afe.eeprom and not afe.eeprom[1] & 0x10 and afe.fets() == 3
+            assert [v["note"] for v in m.violations() if v["kind"] == "front end"] == [True]
+        finally:
+            b.close()
+
+
+@pytest.mark.firmware
 def test_venus_mini_answers_a_two_digit_command():
     """The Venus E Mini control (an OTA image with a header, uC/OS-III) reports
     its state on ``cd=01``; it ignores ``cd=1``, which the other devices take."""
