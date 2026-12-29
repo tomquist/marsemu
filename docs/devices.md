@@ -452,7 +452,13 @@ inputs. With both panels at 35 V and the pack full flag set, the firmware
 turns the converters off after 10 seconds. It waits another 30 seconds before
 raising PB13 and PB12. In split mode only PB13 rises and the first panel
 must qualify. Either `tc_dis=1` or `fktc=1` opens the direct switches on
-the next decision. A reported 100% charge alone did not start the sequence.
+the next decision.
+
+The stock firmware checks both the pack full flag and the charge percentage.
+With only the 100% reading it stays in normal operation. With the full flag
+set at 76% it starts the change, then cancels it on the next decision. Once
+pass-through is active, clearing the flag at 100% leaves it active. Changing
+the charge reading to 99% then opens both switches.
 
 The firmware establishes the pin order and timing. The electrical model
 assumes a direct connection to the same channel's inverter and zero current

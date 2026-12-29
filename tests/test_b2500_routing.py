@@ -137,3 +137,18 @@ def test_stock_panel_qualification(stock, split, mv, switches):
         assert trace[3:] == [(1, 0), (2, switches)]
     else:
         assert trace[3:] == [(3, 0), (1, 0)]
+
+
+def test_stock_full_flag_cannot_hold_pass_through_below_100(stock):
+    # The flag starts the change, then a different check reads the numeric SOC.
+    assert stock(1, soc=76) == (4, CONVERTERS)
+    assert stock(10001, soc=76) == (1, 0)
+    assert stock(10002, soc=76) == (0, 0)
+
+
+def test_stock_pass_through_ends_when_soc_falls(stock):
+    assert stock(1) == (4, CONVERTERS)
+    assert stock(10001) == stock(10002) == (1, 0)
+    assert stock(40002) == (2, BOTH)
+    assert stock(40003, full=False) == (2, BOTH)
+    assert stock(40004, full=False, soc=99) == (0, 0)
