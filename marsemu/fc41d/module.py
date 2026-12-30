@@ -263,6 +263,9 @@ class Fc41d(UartDevice):
         #: network and password in the module's flash
         self.stored: Optional[Tuple[str, str]] = \
             (self.cfg.stored or (self.cfg.ssid, self.cfg.password)) if self.cfg.wifi_provisioned else None
+        if self.stored and self.cfg.stored is None:
+            logging.getLogger("marsemu.setup").info("the Wi-Fi module knows the network %r already, as after the "
+                                                    "setup with the app", self.cfg.ssid)
         #: the access point is gone (:meth:`wifi_disconnect`)
         self.ap_down = False
         #: a phone waits for the device to advertise, and what it wants to write then

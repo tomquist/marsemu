@@ -33,6 +33,8 @@ from ..fc41d.module import Fc41dConfig
 from ..fc41d.options import add_network_options, forward_ports, network_config
 
 log = logging.getLogger("emu.venus3")
+#: what marsemu does in place of the app, the user or the factory
+setup_log = logging.getLogger("marsemu.setup")
 
 SOH, STX, ETX = 1, 2, 3
 PHASES = "ABC"
@@ -331,15 +333,21 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
     """Once the device has subscribed to its MQTT command topic, send the
     commands the app would: self-consumption with the CT ``ct_mac`` (B2500 v2:
     adaptive mode; HMB and old-layout HMA have no CT support and are left on
-    their own outputs/timers)."""
+    their own outputs/timers).
+
+    Some firmwares lose a command.  It is then sent again, as a user would have
+    to; each time and a final failure are reported, because they are the
+    firmware's.  ``say``: takes the reports (default: the log ``marsemu.setup``,
+    failures and repeats as warnings)."""
     from .b2500 import B2500
     from .jupiter import Jupiter
     e = device.control
-    say = say or (lambda text: None)
+    lost = say or setup_log.warning                 # what a user would have had to notice
+    say = say or setup_log.info
     topics: List[str] = []
 
     def send_until_answered(cmd: str, t: str, answer: str, tries: int = 4) -> None:
-        """Send a command, again until the device answers it.  Control 147 and 148 of the Venus lose one
+        """Send a command, again if the device does not answer it.  Control 147 and 148 of the Venus lose one
         that arrives right after they subscribed, the Jupiter C Plus 143 one right after its meter poll.
         The same command from someone else is a later choice and counts."""
         got: List[bool] = []
@@ -351,11 +359,15 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
         def send(left: int) -> None:
             if got:
                 return
+            if not left:
+                lost(f"the device did not answer {cmd!r} ({tries} times); it may not be set up")
+                return
+            if left < tries:
+                lost(f"the device did not answer {cmd!r}; sending it again, as a user would have to")
             own.append(True)
             e.mqtt_inject(t, cmd)               # reports the message before it returns
             own.clear()
-            if left > 1:
-                device.sim.after(5.0, lambda: send(left - 1))
+            device.sim.after(5.0, lambda: send(left - 1))
         send(tries)
 
     def setup():
@@ -421,8 +433,12 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     device.sim.after(40.0, lambda: watch(8, 2))
                     return
                 if not left:
-                    say("the B2500 did not take the setup commands")
+                    lost("the B2500 did not take the setup commands")
                     return
+                if left < tries:
+                    shown = ", ".join(f"{k}={status[k]}" for k in ("md", "cs", "ct_t") if k in status)
+                    lost(f"the B2500's status shows {shown or 'nothing'} instead of the setup's md=1, cs=0, ct_t=3; "
+                         "sending the commands again, as a user would have to")
                 e.mqtt_inject(t, "cd=3,md=0")
                 device.sim.after(2.0, meter)
                 device.sim.after(4.0, lambda: mode(1))
@@ -437,9 +453,9 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     return
                 if state == "11":
                     if not again:
-                        say("the phase detection failed again: the outputs stay off")
+                        lost("the phase detection failed again: the outputs stay off")
                         return
-                    say("the phase detection failed and the outputs stay off; selecting the mode again "
+                    lost("the phase detection failed and the outputs stay off; selecting the mode again "
                         "(cd=18,md=0, then cd=18,md=1), as a user would have to")
                     status.clear()
                     mode(0)
@@ -448,7 +464,8 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
                     return
                 e.mqtt_inject(t, "cd=1")
                 device.sim.after(15.0, lambda: watch(left - 1, again))
-            send(6)
+            tries = 6
+            send(tries)
             return
         # Jupiter: automatic = md=1, meter via cd=16; Venus: md=0, cd=18
         mode, meter_cd = ("1", 16) if isinstance(device, Jupiter) else ("0", 18)
@@ -756,6 +773,7 @@ def cmd_venus3(args) -> int:
     if args.cmd == "venusmini" and args.mqtt == "offline":
         # offline nobody asks for its state: poll like the app, for its SOC in the status line
         topics: List[str] = []
+        print("offline: asking the device for its status (cd=01) every 30 s, as the app does", flush=True)
         e.on("mqtt_subscribe", topics.append)
         v.sim.every(30.0, lambda now: topics and e.mqtt_inject(topics[0], "cd=01"))
     printer = EventPrinter(e, args, echo=False)

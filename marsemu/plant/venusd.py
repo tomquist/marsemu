@@ -54,6 +54,8 @@ from .canbus import Frame, Node
 from .venus3 import AMPS_PER_COUNT, MICRO_D_116, BmsFrontEnd, MicroSpec, VenusBoard
 
 log = logging.getLogger(__name__)
+#: what marsemu does in place of the app, the user or the factory
+setup_log = logging.getLogger("marsemu.setup")
 
 MPPT_ADDR = 0x21
 #: BMS v117/v118 current scale, A per AFE count: 54931.64 / 250 x 0.1 mA (180 mV
@@ -67,8 +69,10 @@ class MpptNode(Node):
 
     name = "mppt"
 
-    #: word 26 of the status block (Modbus 30036, 0.01 V)
+    #: word 26 of the status block (Modbus 30036, 0.01 V): a reading of real units, always the same
     REF_WORD = 219
+    #: for the log: what else it answers with a constant
+    MADE_UP = " is a constant"
     #: (min, max) of the commanded PV power (None: not clamped)
     POWER_CLAMP = None
     #: the PV limit command's voltage field is the charge voltage limit (D) or not (A)
@@ -95,6 +99,7 @@ class MpptNode(Node):
         self.vmax: Optional[float] = None
         self.mode = 0
         self.polls = 0
+        setup_log.info("the MPPT board is a model: its reference voltage%s", self.MADE_UP)
 
     # -- CAN
     def deliver(self, f: Frame) -> None:
@@ -251,6 +256,12 @@ class VenusD(VenusBoard):
         else:
             self.mppt = self.bus.attach(MpptNode(self.sim, self.terminals, pv))
         self.dc_sources.append(self.mppt)
+        if coded_stack:
+            setup_log.info("every pack's BMS EEPROM comes with the stack flag, as after a factory reset, and the first "
+                           "pack's key is held for %g s from %g s on, which codes the stack", *reversed(self.CODING_KEY_PRESS))
+        elif len(self.packs) > 1:
+            setup_log.info("the packs behind the first come with the slave flag in their BMS EEPROM, as after coding "
+                           "the stack")
         if coded_stack:
             delay, secs = self.CODING_KEY_PRESS
             self.press_bms_key(secs, delay=delay)

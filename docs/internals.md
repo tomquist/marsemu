@@ -499,6 +499,28 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
 * GDB single-steps in thread context; exceptions taken while stopped are
   delivered on the next continue.
 
+## What marsemu does for the firmware
+
+A device comes to marsemu as it leaves the factory, and nobody holds a phone next to it. What marsemu does
+in place of the factory, the app or the user is logged once, at info level (`-v`), as `marsemu.setup`,
+`marsemu.wifi` or by the profile that seeds the flash:
+
+| What | In place of | Avoid it with |
+|---|---|---|
+| Wi-Fi network in the module, or sent over Bluetooth | the app | `--no-wifi` (`marsemu run`) |
+| operating mode, meter, phase detection (`configuring …`) | the app | `--no-setup` |
+| `cd=01` every 30 s on a device that is offline (Venus E Mini) | the app's page | |
+| B2500: device type, settings record | the factory | your own flash (`--state-dir`) |
+| Venus A: master marker (EEPROM 0x1F6) in the first pack, stack flag (0x202) in every pack of a stack | the factory, the coding of the stack | |
+| Venus D: slave flag (0x202) in the packs behind the first, or in all with `coded_stack=True` and a press of the BMS key | the coding of the stack, the user | |
+| Jupiter C Plus: address of the master pack in the BMS EEPROM | the coding | |
+| MPPT models: reference voltage, on a Jupiter also PE voltage and temperature, are constants | the board | `--mppt` with its firmware |
+
+A command that the firmware loses is sent again, as a user would do, but that is the firmware's failure and
+no help: each repeat is a **warning**, and so is a device that never answers. (Venus control 147 and 148 lose the first
+command after their subscription, C Plus 143 one that follows its meter poll.) A B2500's phase detection that
+fails is started again once, with a warning.
+
 ## Repository layout
 
 ```text
