@@ -87,11 +87,8 @@ class Fc41dFirmware(Fc41d):
     #: how far (virtual ms) the two processors run apart
     STEP_MS = 1.0
 
-    def __init__(self, machine, network, config, image: bytes, state_dir: Optional[str] = None,
-                 wifi: Optional[Tuple[str, str]] = None):
+    def __init__(self, machine, network, config, image: bytes, state_dir: Optional[str] = None):
         image = load_image(image)
-        #: network and password for a build with its own, whatever the saved state says
-        self._wifi = wifi
         self.chip: Optional[Bk7231n] = None
         self.brokers: Dict[int, MqttServer] = {}
         super().__init__(machine, network, config)
@@ -134,8 +131,6 @@ class Fc41dFirmware(Fc41d):
         app = self.chip.updated or self.image
         #: an ESPHome build: it has its own Wi-Fi settings, and checks the servers' certificates
         self.libretiny = is_libretiny(app)
-        if self.libretiny and self._wifi:
-            self.cfg.ssid, self.cfg.password = self._wifi
         self.cfg.version = image_version(app) or self.cfg.version
 
     # ----------------------------------------------------------- the module's flash
@@ -194,7 +189,7 @@ class Fc41dFirmware(Fc41d):
         if self.libretiny:
             return                              # its settings are part of the build
         c = self.cfg
-        want = [c.ssid, c.password] if c.wifi_provisioned else None
+        want = list(self.stored) if self.stored else None
         claims = sorted(c.preloaded_certs.items())
         if self._setup == [want, [list(x) for x in claims]]:
             return
@@ -228,14 +223,14 @@ class Fc41dFirmware(Fc41d):
                 ask(kind, b'AT+QSSLCERT="%s",2,%d\r\n' % (kind.encode(), len(data)), b"CONNECT")
                 ask(kind, data, b"OK")
             if want:                            # last: the module starts to look for it at once
-                line = f"AT+QSTAAPINFODEF={c.ssid}" + (f",{c.password}" if c.password else "")
+                line = f"AT+QSTAAPINFODEF={want[0]}" + (f",{want[1]}" if want[1] else "")
                 ask("the Wi-Fi network", line.encode("utf-8", "surrogateescape") + b"\r\n", b"OK")
             chip.m.run(seconds=1.0)             # let it finish writing
         finally:
             chip.uart1.on_tx = forward
         if not failed:                          # (else it is tried again at the next start)
             self._setup = [want, [list(x) for x in claims]]
-            log.info("module set up for the network %r", c.ssid if want else None)
+            log.info("module set up for the network %r", want[0] if want else None)
 
     # ------------------------------------------------------------- co-simulation
     def reset_state(self) -> None:
@@ -258,7 +253,6 @@ class Fc41dFirmware(Fc41d):
             return
         self._provision()
         self.powered = True
-        self.ap.configure(self.cfg.ssid, self.cfg.password)
         chip = self.chip
         self._offset = 0
         chip.power_on()
@@ -299,11 +293,11 @@ class Fc41dFirmware(Fc41d):
         if self.chip.updated:
             self._firmware_changed()
         self.chip.ble.central.link_lost()
-        self.ap.configure(self.cfg.ssid, self.cfg.password)
         for b in list(self.brokers.values()):
             b._closed()
         for s in self.sockets.values():
             self.net.socket_close(s)
+        self.sockets.clear()
         self.lan.reset()
         self.ap.lost()
         self.brokers.clear()
@@ -375,12 +369,10 @@ class Fc41dFirmware(Fc41d):
             return
         atlog.debug(">> %s", line)
         self.emit("at", line)
-        self.last_cmd_t = self.m.clock.seconds
         if network and not self.libretiny:
             # taken literally, as the module does: blanks, quotes, any encoding
             ssid, password = (x.encode("latin1").decode("utf-8", "surrogateescape") for x in network.group(2, 3))
             self._new_network = ssid, password, bool(network.group(1))
-            self.ap.configure(ssid, password)
             return
         m = re.match(r"AT\+([A-Z0-9_]+)=(?!\?)(.*)$", line, re.I | re.S)
         fn = getattr(self, "see_" + m.group(1).upper(), None) if m else None
@@ -399,10 +391,13 @@ class Fc41dFirmware(Fc41d):
     def _network_set(self, ok: bool) -> None:
         (ssid, password, keep), self._new_network = self._new_network, None
         if not ok:
-            self.ap.configure(self.cfg.ssid, self.cfg.password)
             return
-        self.cfg.ssid, self.cfg.password = ssid, password
+        self.joining = ssid, password
+        if self.joining != (self.cfg.ssid, self.cfg.password):
+            log.warning("the module is to join the Wi-Fi network %r, but there is only %r%s (--ssid, --wifi-password)",
+                        ssid, self.cfg.ssid, " with another password" if ssid == self.cfg.ssid else "")
         if keep:
+            self.stored = self.cfg.stored = self.joining
             self._setup = [[ssid, password]] + (self._setup[1:] or [[]])
         log.info("firmware configured Wi-Fi: ssid=%r", ssid)
         self.emit("wifi_config", ssid, password)
@@ -453,6 +448,9 @@ class Fc41dFirmware(Fc41d):
     def see_QIOPEN(self, a):
         num = [int(x) if x.isdigit() else 0 for x in a[3:6]] + [0, 0, 0]
         s = Socket(int(a[0]), unq(a[1]).upper(), unq(a[2]) if len(a) > 2 else "", *num[:3])
+        old = self.sockets.get(s.sid)
+        if old is not None and (s.sid in self._tcp_of or old.kind != "TCP" and old.conn is not None):
+            return                              # still open: the module refuses, and keeps the old one
         self.sockets[s.sid] = s
         self.emit("tcp_open", s)
 
@@ -524,7 +522,6 @@ class Fc41dFirmware(Fc41d):
 
     def _leased(self) -> None:
         self.got_ip = True
-        self.ip_t = self.m.clock.seconds
         self.emit("wifi", "got_ip")
 
     def wifi_disconnect(self) -> None:
@@ -532,7 +529,7 @@ class Fc41dFirmware(Fc41d):
         self.ap.enabled = False
         self.lan.reset()
 
-    def _wifi_connected(self) -> None:
+    def wifi_restore(self) -> None:
         """The access point is back; the module finds it again by itself."""
         self.ap.enabled = True
 

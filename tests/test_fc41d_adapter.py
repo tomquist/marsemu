@@ -415,21 +415,19 @@ def test_an_upload_that_ends_early_leaves_the_next_commands_alone(answer):
     assert b"".join(sent) == b"AT+QMTOPEN?\r\n" and f.raw_wait is None
 
 
-def test_an_update_to_a_build_with_its_own_network_gets_the_asked_one():
-    f = module(wifi=("MyNetwork", "MyPassword"))
-    assert f.cfg.ssid == Fc41dConfig.ssid
-    f.chip.updated = image(b"LibreTiny v1")
-    f._chip_reset()
-    assert (f.cfg.ssid, f.cfg.password) == ("MyNetwork", "MyPassword")
+def test_the_network_is_the_asked_one_whatever_the_module_is_set_to():
+    f = module()
+    f.command("AT+QSTAAPINFODEF=Elsewhere,12345678")
+    f._network_set(True)
+    assert f.ap.ssid == f.cfg.ssid == Fc41dConfig.ssid and f.stored == ("Elsewhere", "12345678")
 
 
-def test_the_default_network_can_be_asked_for():
+def test_network_options():
     parser = argparse.ArgumentParser()
     add_network_options(parser)
-    assert network_config(parser.parse_args([])) == {"ssid": Fc41dConfig.ssid, "password": Fc41dConfig.password,
-                                                     "network_given": False}
-    asked = network_config(parser.parse_args(["--ssid", Fc41dConfig.ssid]))
-    assert asked["network_given"] and Fc41dConfig(**asked).ssid == Fc41dConfig.ssid
+    assert network_config(parser.parse_args([])) == {"ssid": Fc41dConfig.ssid, "password": Fc41dConfig.password}
+    asked = network_config(parser.parse_args(["--ssid", "MyNetwork"]))
+    assert Fc41dConfig(**asked).ssid == "MyNetwork"
 
 
 def test_a_client_that_connects_while_the_ports_close_is_let_go():
@@ -514,3 +512,32 @@ def test_http_server():
     assert conn.closed
 
 
+def test_a_connection_number_in_use_keeps_its_connection():
+    from marsemu.fc41d.firmware import Fc41dFirmware
+    f = Fc41dFirmware.__new__(Fc41dFirmware)
+    f.sockets, f._tcp_of, f.emit = {}, {}, lambda *a: None
+    f.see_QIOPEN(["0", '"TCP"', '"192.0.2.1"', "80", "0", "1"])
+    first = f.sockets[0]
+    f._tcp_of[0] = object()
+    f.see_QIOPEN(["0", '"TCP"', '"192.0.2.2"', "81", "0", "1"])
+    assert f.sockets[0] is first
+    del f._tcp_of[0]                            # closed, or it never opened
+    f.see_QIOPEN(["0", '"TCP"', '"192.0.2.2"', "81", "0", "1"])
+    assert f.sockets[0].port == 81
+    f.see_QIOPEN(["1", '"UDP SERVICE"', '"192.0.2.1"', "0", "9000", "1"])
+    f.sockets[1].conn = object()
+    f.see_QIOPEN(["1", '"UDP SERVICE"', '"192.0.2.1"', "0", "9001", "1"])
+    assert f.sockets[1].local_port == 9000
+
+
+@pytest.mark.parametrize("record,stored", [({}, None), ({"new": False}, ("EmuNet", "emulator"))])
+def test_a_stored_network_is_kept_also_when_it_is_the_default(tmp_path, record, stored):
+    import json
+    from types import SimpleNamespace
+    from marsemu.emulator import Emulator
+    path = tmp_path / "fc41d.json"
+    path.write_text(json.dumps({"ssid": "EmuNet", "password": "emulator", **record}))
+    cfg = Fc41dConfig(ssid="Other", password="other-network")
+    before = cfg.stored
+    Emulator._read_module_state(SimpleNamespace(_paths=lambda: (None, str(path))), cfg)
+    assert cfg.stored == (stored or before)

@@ -207,8 +207,11 @@ def test_networks_and_secrets(package, tmp_path):
     assert t.f.cfg.ssid == t.f.ap.ssid == "EmuNet"
     name = "Büro \u2603"
     t.ask(f"AT+QSTAAPINFODEF={name},päss wörd".encode())
-    assert (t.f.cfg.ssid, t.f.cfg.password) == (name, "päss wörd")
-    t.wait(lambda: not t.f.got_ip, 10).wait(lambda: t.f.got_ip, 30)
+    assert t.f.stored == (name, "päss wörd")
+    t.wait(lambda: not t.f.got_ip, 10).run(15)
+    assert not t.f.got_ip                       # there is no such network
+    t.f.save()
+    t = Mcu(package, state_dir=str(tmp_path), ssid=name, password="päss wörd").online()
     t.f.save()
     t = Mcu(package, state_dir=str(tmp_path), wifi_provisioned=False).run(8)
     assert not t.f.wifi_up
@@ -230,7 +233,7 @@ def test_reconnects_restarts_and_remembers(package, tmp_path):
     t.f.wifi_disconnect()
     t.wait(b"WLAN_DISCONNECTED", 30)
     assert not t.f.got_ip
-    t.f._wifi_connected()
+    t.f.wifi_restore()
     t.wait(lambda: t.f.got_ip, 60)
     t.rx.clear()
     t.f.on_tx(b"AT+QRST\r\n")

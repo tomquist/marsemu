@@ -416,7 +416,7 @@ there. What to know:
   202512040649, and answers `ERROR` to others.
 * The module is on the network about three seconds after it starts, and firmware
   that misses the message goes online at its own next try. The Jupiter's (143)
-  takes about 95 virtual seconds for that; with the model, marsemu repeats the message.
+  takes about 95 virtual seconds for that.
 * The first start of a module takes a few seconds longer: marsemu stores the
   Wi-Fi network with the module's own commands, as the app would have.
 * The module adds about 0.4 s of computing per virtual second while it joins
