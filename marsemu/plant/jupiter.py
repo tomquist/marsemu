@@ -67,7 +67,7 @@ from __future__ import annotations
 import struct
 from typing import Optional, Sequence
 
-from .battery import LfpPack
+from .battery import LfpPack, TemperatureLimits
 from .canbus import CanBus, Frame, Node
 from .cosim import CoSim, EmulatorCanNode
 from .node import BatteryNode
@@ -241,6 +241,7 @@ class PylonBms(Node):
         self.max_current_a = max_current_a
         self.charge_voltage = charge_voltage
         self.full = False
+        self.temperature = TemperatureLimits()
         self.answers = 0
 
     def deliver(self, f: Frame) -> None:
@@ -258,7 +259,9 @@ class PylonBms(Node):
             self.full = False
         chg = 0.0 if self.full else self.max_current_a * (0.5 if soc > 95 else 1.0)
         dis = 0.0 if vmin <= 2.80 or soc <= 1 else self.max_current_a
-        return chg, dis
+        t = self.temperature
+        t.update(self.pack.temp_c)
+        return chg if t.charge else 0.0, dis if t.discharge else 0.0
 
     def _answer(self) -> None:
         p = self.pack

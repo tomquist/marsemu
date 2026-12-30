@@ -302,7 +302,8 @@ per-unit calibration.
 [    70.0] ac   395.0 W  ref   395.0 W  pv  600.0 W  grid     5.0 W  soc  50.1% …  3.2 A
 ```
 
-The BMS model's limits (50 A, half above 95 % SOC, off when full or at 2.8 V)
+The BMS model's limits (50 A, half above 95 % SOC, off when full, at 2.8 V, and
+for charging outside 0 to 55 °C, discharging outside -20 to 60 °C)
 are simple rules, not firmware.
 
 ## Inverter board (Venus D, Venus E 3.0)
@@ -550,8 +551,10 @@ voltage, current and temperatures in `cd=26`).
 
 The packs share the current by capacity. An extension pack stops discharging
 below 2.60 V and charging above 3.65 V in any cell (assumed limits, near where
-the firmware stops the main pack), and the others take over its share; `fets` in
-`status()["ext"]` shows what it allows (1 discharge, 2 charge). Packs of
+the firmware stops the main pack), nor does it charge outside 0 to 55 °C or
+discharge outside -20 to 60 °C (assumed, usual for LFP cells). The others take
+over its share; `fets` in `status()["ext"]` shows what it allows (1 discharge,
+2 charge). Packs of
 different charge do not equalise through each other: what flows between them
 depends on the connection in the real device, which is not known.
 

@@ -50,7 +50,7 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from ..periph.ds1302 import Ds1302
 from ..periph.sh367309 import BALANCE_DUTY, BALANCE_OHM, BSTATUS1, BSTATUS3, Sh367309
-from .battery import LfpPack
+from .battery import LfpPack, TemperatureLimits
 
 log = logging.getLogger(__name__)
 
@@ -487,9 +487,10 @@ class ExtensionPack:
     carries is shared out by :class:`B2500Plant` (packs in parallel on the bus).
 
     Its own protection stops the discharge at ``CUT_LOW_V`` and the charge at
-    ``CUT_HIGH_V`` of any cell, until the cell is back at the release voltage.  The
-    limits of a real extension pack are not known: these are close to where HMJ-2
-    116 stops the main pack."""
+    ``CUT_HIGH_V`` of any cell, until the cell is back at the release voltage, and
+    outside the :class:`~.battery.TemperatureLimits`.  The limits of a real
+    extension pack are not known: the voltages are close to where HMJ-2 116 stops
+    the main pack."""
 
     REPLY_MS = 20.0
     CUT_LOW_V, RELEASE_LOW_V = 2.60, 3.00
@@ -506,19 +507,24 @@ class ExtensionPack:
         self.connected = True
         #: what the pack allows: bit 0 discharge, bit 1 charge
         self.fets = 3
+        self._volts = 3
+        self.temperature = TemperatureLimits()
         self.protect()
         self.uart.tx_listeners.append(self._on_tx)
 
     def protect(self) -> None:
         lo, hi = self.pack.min_cell_v(), self.pack.max_cell_v()
         if lo < self.CUT_LOW_V:
-            self.fets &= ~1
+            self._volts &= ~1
         elif lo > self.RELEASE_LOW_V:
-            self.fets |= 1
+            self._volts |= 1
         if hi > self.CUT_HIGH_V:
-            self.fets &= ~2
+            self._volts &= ~2
         elif hi < self.RELEASE_HIGH_V:
-            self.fets |= 2
+            self._volts |= 2
+        t = self.temperature
+        t.update(self.pack.temp_c)
+        self.fets = self._volts & (t.discharge | t.charge << 1)
 
     def _on_tx(self, data: bytes) -> None:
         for f in self.parser.feed(data):

@@ -900,3 +900,19 @@ def test_a_long_step_ends_at_the_runaway_limit():
         moved = p.charged_ah if amps > 0 else p.discharged_ah
         assert moved == pytest.approx(room * 50, abs=1e-6) and abs(p.current_a) == pytest.approx(moved)
         assert abs(p.cells[0].over) == pytest.approx(OVERCHARGE_MAX if amps > 0 else OVERDISCHARGE_MAX)
+
+
+def test_models_of_a_bms_stop_outside_their_temperature_limits():
+    from types import SimpleNamespace
+    from marsemu.plant.b2500 import ExtensionPack
+    from marsemu.plant.jupiter import PylonBms
+    pack = LfpPack(cells_n=16, capacity_ah=50, soc=0.5)
+    bms = PylonBms(None, pack)
+    uart = SimpleNamespace(tx_listeners=[])
+    ext = ExtensionPack(SimpleNamespace(machine=SimpleNamespace(bus=SimpleNamespace(get=lambda n: uart))), 1, pack)
+    for temp, charge, discharge in ((25, 1, 1), (-1, 0, 1), (4, 0, 1), (6, 1, 1), (56, 0, 1), (52, 0, 1), (49, 1, 1),
+                                    (61, 0, 0), (56, 0, 0), (-25, 0, 0), (-16, 0, 0), (-14, 0, 1), (25, 1, 1)):
+        pack.temp_c = temp
+        ext.protect()
+        assert ext.fets == discharge | charge << 1, temp
+        assert [x > 0 for x in bms.limits()] == [charge, discharge], temp

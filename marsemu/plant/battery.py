@@ -200,3 +200,23 @@ class LfpPack:
         heat = current_a * current_a * sum(c.r_ohm + c.rc_r for c in self.cells)
         self.temp_c += dt * (heat - self.cooling_w_per_k * (self.temp_c - self.ambient_c)) / self.thermal_mass_j_per_k
         self.soc = self.mean_soc
+
+
+class TemperatureLimits:
+    """Where a pack's own protection forbids charging and discharging by the cells'
+    temperature.  Assumed values, usual for LFP cells: for models of a BMS whose
+    limits are not known."""
+
+    CHARGE_C = (0.0, 55.0)
+    DISCHARGE_C = (-20.0, 60.0)
+    #: how far back inside it must be before the pack may go on
+    RELEASE_K = 5.0
+
+    def __init__(self):
+        self.charge = self.discharge = True
+
+    def update(self, temp_c: float) -> None:
+        def ok(now, limits):
+            k = 0.0 if now else self.RELEASE_K
+            return limits[0] + k <= temp_c <= limits[1] - k
+        self.charge, self.discharge = ok(self.charge, self.CHARGE_C), ok(self.discharge, self.DISCHARGE_C)
