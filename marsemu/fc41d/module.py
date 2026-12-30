@@ -72,7 +72,7 @@ def unq(s: str) -> str:
 #: every build advertises again by itself when the phone has gone, but these report DISCONNECTED then, and
 #: take an AT+QBLEADVSTART (202501211626 and later report ADVERTISING and reject it)
 DISCONNECTED_BUILDS = ("202406141323", "202409090159")
-OLD_CERT_FORMAT_BUILDS = ("202406141323", "202409090159")
+OLD_CERT_FORMAT_BUILDS = ("202406141323", "202409090159", "202501211626")
 #: virtual seconds between a central connecting and its first write reaching
 #: the firmware: a phone discovers the services and enables notifications
 #: first, which takes about this long. Firmware drops a write that comes too
@@ -105,6 +105,8 @@ class Fc41dConfig:
     #: from there to the address (as with the module's own firmware)
     dhcp_ms: int = 1000
     echo: bool = False
+    #: the version the module has updated itself to (AT+QWLANOTA); kept in the state directory
+    updated: str = ""
     #: BSSID reported by AT+QGETWIFISTATE (devices report it as wifi_mac)
     bssid: str = "02:00:00:00:00:01"
     #: how long the module takes to answer a command
@@ -159,6 +161,10 @@ class MqttSession:
     #: the broker connection being made or in use (net.mqtt_connect)
     client: object = None
     msgid: int = 0
+    #: the network is gone, and the module has not noticed what that means for this connection
+    lost: bool = False
+    #: when the broker was heard last, s
+    heard: float = 0.0
 
 
 @dataclass
@@ -207,6 +213,7 @@ MQTT_MAX, SEND_MAX = 1500, 1460
 #: command -> the forms the module knows, where it does not know all that the handler does
 FORMS = {"QVERSION": "exec", "QGETIP": "set", "QWLMAC": "exec", "QSTAST": "exec", "QGETWIFISTATE": "exec query",
          "QSTAAPINFO": "set", "QSTAAPINFODEF": "set query", "QSTADHCP": "set", "QWSCAN": "exec query", "QNTP": "exec",
+         "QTIME": "exec", "QPING": "exec set", "QWLANOTA": "set", "HMIOPEN": "set",
          "QBLEADDR": "query", "QBLENAME": "set query", "QBLESTAT": "exec", "QBLETRANMODE": "set",
          "QBLEINIT": "set query", "QBLEADVPARAM": "set", "QBLEGATTSSRV": "set", "QBLEGATTSCHAR": "set",
          "QBLEGATTSNTFY": "set", "QMTCFG": "set", "QMTOPEN": "set query", "QMTCONN": "set query", "QMTSUB": "set",
@@ -217,7 +224,7 @@ FORMS = {"QVERSION": "exec", "QGETIP": "set", "QWLMAC": "exec", "QSTAST": "exec"
 MQTT_OPTIONS = {"datatype": (), "keepalive": ((1, 3600),), "session": ((0, 1),), "version": ((3, 4),),
                 "ssl": ((0, 1), (0, MAX_ID)), "timeout": ((1, 60), (1, 10), (0, 1)), "will": ((0, 1), (0, 2), (0, 1))}
 SSL_OPTIONS = {"version": (0, 4), "verify": (0, 2), "ciphersuite": None, "sni": (0, 1)}
-SOCKET_OPTIONS = {"accept/mode": (0, 1, 1), "udp/broadcast": (0, 1, 0), "transpktsize": (1, 1460, 1024),
+SOCKET_OPTIONS = {"accept/mode": (0, 1, 0), "udp/broadcast": (0, 1, 0), "transpktsize": (1, 1460, 1024),
                   "transwaittm": (0, 20, 0)}            # lowest, highest, default
 CIPHER_SUITES = {0x0004, 0x0005, 0x002F, 0x0035, 0x003C, 0x003D, 0x009C, 0x009D, 0xC007, 0xC009, 0xC00A, 0xC011,
                  0xC013, 0xC014, 0xC023, 0xC024, 0xC027, 0xC028, 0xC02B, 0xC02C, 0xC02F, 0xC030, 0xFFFF}
@@ -240,6 +247,8 @@ class Fc41d(UartDevice):
         self.buf = bytearray()
         self._skip_lf = False
         self.raw_wait: Optional[Tuple[int, Callable[[bytes], None]]] = None
+        #: how much of that was echoed; None: this one is not
+        self._raw_echoed: Optional[int] = None
         self.events: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self.listeners: Dict[str, List[Callable]] = {}
         self.transcript: List[Tuple[float, str, bytes]] = []
@@ -277,6 +286,10 @@ class Fc41d(UartDevice):
         self._results: List[Tuple[bytes, Optional[Callable[[], bool]]]] = []     # see send_after_reply
         self.wifi_up = False
         self.got_ip = False
+        self._ap_lost = False       # the access point went, not the module
+        self._busy = False          # it loads an update, and takes no command
+        #: the network a command of the MCU has brought it into
+        self._told: Optional[Tuple[str, str]] = None
         self.ble_init = 0
         self.ble_name = "Quec_BLE"
         self.ble_adv = False
@@ -293,7 +306,7 @@ class Fc41d(UartDevice):
         self.http_cfg: Dict[str, object] = {"headers": {}, "url": "", "output": 0}
         self.http_resp: Optional[bytes] = None
         self.socket_cfg: Dict[str, int] = {}
-        self.ssl_cfg: Dict[str, List[str]] = {}
+        self.ssl_cfg: Dict[Tuple[str, int], str] = {}
         self.certs: Dict[str, bytes] = getattr(self, "certs", {})  # persisted by the module (flash)
         self.urc_cfg: List[str] = []
         self.booted = False
@@ -400,9 +413,10 @@ class Fc41d(UartDevice):
         """How long a round trip that usually takes ``ms`` takes this time (the spread is a guess)."""
         return ms if self.cfg.latency_seed is None else ms * self._latency.uniform(0.3, 4.0)
 
-    def line(self, text: str, delay_ms: Optional[float] = None) -> None:
+    def line(self, text: str, delay_ms: Optional[float] = None, blank: bool = False) -> None:
+        """A line of a reply; ``blank``: with an empty line before it, as the module sends results and CONNECT."""
         atlog.debug("<< %s", text)
-        self.send(b"\r\n" + text.encode("latin1") + b"\r\n", delay_ms)
+        self.send((b"\r\n" if blank else b"") + text.encode("latin1") + b"\r\n", delay_ms)
 
     def ok(self, delay_ms: Optional[float] = None) -> None:
         self.line("OK", delay_ms)
@@ -410,13 +424,14 @@ class Fc41d(UartDevice):
     def error(self, delay_ms: Optional[float] = None) -> None:
         self.line("ERROR", delay_ms)
 
-    def urc(self, text: str, delay_ms: float = 0.0) -> None:
+    def urc(self, text: str, delay_ms: float = 0.0, blank: bool = True,
+            valid: Optional[Callable[[], bool]] = None) -> None:
         delay = (delay_ms or self.cfg.reply_ms) + self._extra_ms
         if self.cfg.reply_ms:
             atlog.debug("<< %s", text)
-            self.send_after_reply(b"\r\n" + text.encode("latin1") + b"\r\n", delay)
+            self.send_after_reply((b"\r\n" if blank else b"") + text.encode("latin1") + b"\r\n", delay, valid)
         else:
-            self.line(text, delay)
+            self.line(text, delay, blank)
 
     def on_tx(self, data: bytes) -> None:
         if not self.powered:
@@ -436,7 +451,7 @@ class Fc41d(UartDevice):
         self._parse()
 
     def _parse(self) -> None:
-        while self.buf:
+        while self.buf and not self._busy:
             if self._skip_lf:
                 # the LF of the CR LF that ended the previous command line
                 self._skip_lf = False
@@ -445,8 +460,13 @@ class Fc41d(UartDevice):
                     continue
             if self.raw_wait is not None:
                 n, cb = self.raw_wait
+                if self._raw_echoed is not None:
+                    new = bytes(self.buf[self._raw_echoed:n])
+                    self._raw_echoed += len(new)
+                    self.send(new, 0.1)
                 if len(self.buf) < n:
                     return
+                self._raw_echoed = None
                 chunk = bytes(self.buf[:n])
                 del self.buf[:n]
                 self.raw_wait = None
@@ -623,7 +643,7 @@ class Fc41d(UartDevice):
             with self._rejecting(line):
                 raise Rejected("unknown")
             return
-        with self._rejecting(line), self._answering(name):
+        with self._rejecting(line), self._answering(name if mode != "query" or name == "QWSCAN" else ""):
             need(mode in FORMS.get(name, mode), "no such form of the command")
             fn(mode, args)
 
@@ -633,7 +653,7 @@ class Fc41d(UartDevice):
         try:
             yield
         except (IndexError, ValueError) as e:
-            self.raw_wait = None
+            self.raw_wait = self._raw_echoed = None
             (log.info if isinstance(e, Rejected) else log.warning)("module rejects %s: %s", line[:100], e)
             self.emit("at_error", line, str(e))
             self.error()
@@ -641,7 +661,8 @@ class Fc41d(UartDevice):
     #: ms from the end of a command to its reply, where it is not about ``reply_ms``: measured with the
     #: module's own firmware (FC41D 202512040635) on the emulated BK7231N, not on a device
     SLOW_REPLIES = {"QMTPUB": 36.0, "QBLENAME": 56.0, "QIOPEN": 8.5, "QBLEADVSTART": 8.5, "QMTSUB": 7.5,
-                    "QMTCONN": 6.5, "QISEND": 5.5, "QHTTPGET": 5.5, "QMTOPEN": 5.0}
+                    "QMTCONN": 6.5, "QISEND": 5.5, "QHTTPGET": 5.5, "QMTOPEN": 5.0, "QWSCAN": 1330.0,
+                    "QBLEDEINIT": 199.0, "QSTAAPINFODEF": 113.0, "QSTAAPINFO": 13.0, "QSOFTAP": 1450.0}
 
     @contextmanager
     def _answering(self, name: str):
@@ -658,7 +679,7 @@ class Fc41d(UartDevice):
         """Module powered up (MCU toggled its enable/reset line, or at start)."""
         self.powered = True
         self.buf.clear()
-        self.raw_wait = None
+        self.raw_wait = self._raw_echoed = None
         self._restart()
         if self.cfg.boot_banner:
             self.urc(self.cfg.boot_banner, self.cfg.boot_ms)
@@ -676,7 +697,7 @@ class Fc41d(UartDevice):
         if self.ap_down or ssid != self.cfg.ssid:
             if not self.ap_down:
                 log.warning("the module looks for the Wi-Fi network %r, but there is only %r (--ssid)", ssid, self.cfg.ssid)
-            self.urc("+QSTASTAT:SCAN_NO_AP")
+            self.urc("+QSTASTAT:SCAN_NO_AP", blank=False)
             self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
         elif password != self.cfg.password:         # the module says nothing about that
             log.warning("the module has another password than the Wi-Fi network %r (--wifi-password)", ssid)
@@ -689,15 +710,20 @@ class Fc41d(UartDevice):
 
     def _associated(self) -> None:
         self.wifi_up = True
-        self.urc("+QSTASTAT:WLAN_CONNECTED")
+        self.urc("+QSTASTAT:WLAN_CONNECTED", blank=False)
         self.emit("wifi", "connected")
+        # (202409090159 finds out by its keepalive only, and every build if the MCU has left the network)
+        if self._ap_lost and self.build >= "202501":
+            for s in list(self.mqtt.values()):
+                if s.lost:
+                    self._mqtt_drop(s, 1)
         self._link += 1
         link = self._link
         self.later(self.cfg.dhcp_ms, lambda: self.wifi_up and link == self._link and self._got_ip(), "dhcp")
 
     def _got_ip(self) -> None:
         self.got_ip = True
-        self.urc("+QSTASTAT:GOT_IP")
+        self.urc("+QSTASTAT:GOT_IP", blank=False)
         self.emit("wifi", "got_ip")
 
     def wifi_disconnect(self) -> None:
@@ -705,17 +731,21 @@ class Fc41d(UartDevice):
         self.ap_down = True
         if self.wifi_up:
             self._leave()
+            self._ap_lost = True
             join = self._join
             self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
 
     def _leave(self) -> None:
-        self.wifi_up = self.got_ip = False
-        self.urc("+QSTASTAT:WLAN_DISCONNECTED")
+        self.wifi_up = self.got_ip = self._ap_lost = False
+        self.urc("+QSTASTAT:WLAN_DISCONNECTED", blank=False)
         for sid in list(self.sockets):
             self.socket_closed(sid)
         for s in list(self.mqtt.values()):
             s.epoch += 1                    # what is under way ends without success
-            if s.open:
+            if s.connected:
+                self.net.mqtt_close(s)
+                self._mqtt_lost(s)
+            elif s.open:
                 self.net.mqtt_close(s)
                 self._mqtt_drop(s, 1)
             elif s.opening:
@@ -765,12 +795,10 @@ class Fc41d(UartDevice):
 
     def at_QRST(self, mode, args):
         self.ok()
-        for s in self.mqtt.values():
-            self.net.mqtt_close(s)
-        self.m.clock.after_ms(50, self.power_on, "fc41d-reset")
+        self._reboot()
 
     def at_QVERSION(self, mode, args):
-        self.line(f"+QVERSION: {self.cfg.version}")
+        self.line(f"+QVERSION:{self.cfg.version}")
         self.ok()
 
     def at_QECHO(self, mode, args):
@@ -783,49 +811,99 @@ class Fc41d(UartDevice):
         self.ok()
 
     def at_QWLMAC(self, mode, args):
-        self.line(f"+QWLMAC: {self.cfg.wifi_mac}")
+        self.line(f"+QWLMAC:{self.cfg.wifi_mac}")
         self.ok()
 
     def at_QGETIP(self, mode, args):
         need(args == ["station"], "no such interface")
         c = self.cfg
-        # no blank line before it: the Venus C/E keeps the IP only if the first
-        # CRLF of the answer comes after "ip:" (else it asks again on every pass
-        # of its meter task, and that command's 300 ms read swallows CT replies)
         ip, gate, mask, dns = (c.ip, c.gateway, c.netmask, c.dns) if self.got_ip else ["0.0.0.0"] * 4
-        text = f"+QGETIP:ip:{ip},gate:{gate},mask:{mask},dns:{dns}"
-        atlog.debug("<< %s", text)
-        self.send(text.encode() + b"\r\n")
+        self.line(f"+QGETIP:ip:{ip},gate:{gate},mask:{mask},dns:{dns}")
         self.ok()
 
+    @property
+    def build(self) -> str:
+        """When the module's firmware was built: ``202409090159``."""
+        return self.cfg.version[-12:]
+
     def at_QWLANOTA(self, mode, args):
-        url = unq(args[0]) if args else ""
+        url = unq(args[0])
+        need(url, "no address")
         log.warning("firmware asked the module to OTA-update itself from %s", url)
         self.emit("ota", url)
-        self.ok()
+        need(self.got_ip, "no network")
+        self._busy, epoch = True, self.epoch
+        self.net.http("GET", url, {}, b"", lambda status, data: self.post(
+            lambda: epoch == self.epoch and self._update(status, data)))
+
+    def _update(self, status: Optional[int], data: bytes) -> None:
+        """What the module does with a package, as its own firmware does it: from 2025-06 on it takes only signed
+        ones (``QLSECFOTA``), and says so; before, it takes whatever it gets and restarts, but its bootloader
+        does not install a signed one."""
+        from .firmware import UnsupportedModuleFirmware, image_version, load_image
+        signed, signs = data.startswith(b"QLSECFOTA"), self.build >= "202506"
+        try:
+            version = image_version(load_image(data)) if status == 200 and signed == signs else ""
+        except UnsupportedModuleFirmware:
+            version = ""
+        taken = status == 200 and bool(data) and (bool(version) or not signs)
+
+        def done() -> None:
+            self._busy = False
+            if not taken:
+                log.warning("the module does not take the update: %s", f"HTTP {status}" if status != 200 else
+                            "the package is not signed" if not signed else "it is no firmware for it")
+                self.error()
+                self._parse()
+                return
+            self.ok()
+            if version:
+                log.info("the module updates itself to %s", version)
+                self.cfg.version = self.cfg.updated = version
+            else:
+                log.warning("the module restarts without the update: it cannot be installed")
+            self._reboot()
+        self.later(320 + (len(data) / 71.5 if status == 200 else 0), done, "ota")       # about 70 kB/s
+
+    def _reboot(self) -> None:
+        for s in self.mqtt.values():
+            self.net.mqtt_close(s)
+        self.m.clock.after_ms(50, self.power_on, "fc41d-reset")
 
     def at_QSETBAUD(self, mode, args):
         if mode == "set":
             m = re.match(r"\d+", args[0])
             need(m and 2400 <= int(m.group()) <= 2_000_000, "no such baud rate")
+        elif mode == "query":
+            self.send(b"baud=115200 \n")
         self.ok()
 
-    at_QSETBAND = at_QSETBAUD
+    def at_QSETBAND(self, mode, args):
+        if mode == "query":
+            self.send(b"band=115200 \n")
+            self.ok()
+        else:
+            self.at_QSETBAUD(mode, args)
 
     def at_QSTASTOP(self, mode, args):
         self._join += 1                                 # one that is under way ends too
-        self.joining = None
+        self.joining = self._told = None
         self.ok()
         if self.wifi_up:
             self._leave()
 
-    def at_QSTAAPINFO(self, mode, args):
+    def at_QSTAAPINFO(self, mode, args, keep=False):
         need(mode == "set", "only with a network")
         need(args[0] and len(args) <= 2, "bad arguments")
         need(len(args) < 2 or 8 <= len(unq(args[1])) <= 64, "a Wi-Fi password has 8 to 64 characters")
         # (the command is Latin-1 text here, one character per byte)
         ssid, password = unq(args[0]), unq(args[1]) if len(args) > 1 else ""
-        self.joining = tuple(x.encode("latin1").decode("utf-8", "surrogateescape") for x in (ssid, password))
+        network = tuple(x.encode("latin1").decode("utf-8", "surrogateescape") for x in (ssid, password))
+        if self.wifi_up and network == self._told:      # it is in there already, and stays
+            need(keep, "joined already")
+            self.ok()
+            return
+        self.joining = self._told = network
         self.emit("wifi_config", *self.joining)
         log.info("firmware configured Wi-Fi: ssid=%r", self.joining[0])
         self.ok()
@@ -839,11 +917,12 @@ class Fc41d(UartDevice):
         if mode != "set":
             if self.stored:
                 ssid, password = (x.encode("utf-8", "surrogateescape").decode("latin1") for x in self.stored)
-                hidden = self.cfg.version[-12:] >= "202512"     # (when that began is not known: 202409090159 shows it)
+                hidden = self.build >= "202506"         # (202501211626 shows it)
                 self.line(f'+QSTAAPINFODEF: "{ssid}","{"********" if hidden else password}"')
+                self.send(b"\r\n")
             self.ok()
             return
-        self.at_QSTAAPINFO(mode, args)
+        self.at_QSTAAPINFO(mode, args, keep=True)
         self.stored = self.cfg.stored = self.joining    # it keeps this one over a restart
 
     def at_QSTAST(self, mode, args):
@@ -855,13 +934,16 @@ class Fc41d(UartDevice):
             # the Hame module firmware answers in key=value form (not the
             # manual's positional one); the device firmwares look for "ssid="
             # and "rssi=", and keep asking every 80 ms when they don't find them
-            self.line(f'+QGETWIFISTATE: ssid={self.cfg.ssid},bssid={self.cfg.bssid},rssi={self.cfg.rssi},channel=6')
+            self.line(f"+QGETWIFISTATE:ssid={self.cfg.ssid},bssid={self.cfg.bssid},rssi={self.cfg.rssi},channel=6,"
+                      f"cipher_type={'CCMP' if self.cfg.password else 'OPEN'}")
         else:
             raise Rejected("not connected")
         self.ok()
 
     def at_QWSCAN(self, mode, args):
-        self.line(f'+QWSCAN:"{self.cfg.ssid}",3,{self.cfg.rssi},"aa:bb:cc:dd:ee:ff",6')
+        if not self.ap_down:
+            self.line(f'+QWSCAN:"{self.cfg.ssid}",{"WPA2_AES_PSK" if self.cfg.password else "OPEN"},'
+                      f'{100 + self.cfg.rssi},{self.cfg.bssid},6')
         self.ok()
 
     def at_QSTADHCP(self, mode, args):
@@ -877,21 +959,33 @@ class Fc41d(UartDevice):
     at_QSOFTAPSTOP = at_QSOFTAP
 
     def at_QPING(self, mode, args):
+        if not args:
+            return                                      # the module gives no answer at all
+        need(len(args[0]) > 2 and args[0][0] == args[0][-1] == '"', "the address is not in quotes")
         self.ok()
-        self.urc("+QPING: 0,4,4,0,1,1,1", 20)
+        host = unq(args[0])
+        if not self.got_ip:
+            self.urc("ping: unknown host", 5, blank=False)
+            return
+        ip = host if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", host) else "198.18.0.1"      # as with its own firmware
+        for k in range(4):
+            self.later(5 + 980 * k, lambda k=k: self.urc(f"60 bytes from {ip} icmp_seq={k} ttl=64 time=0 ticks",
+                                                         blank=False), "ping")
 
     def at_QNTP(self, mode, args):
+        need(self.got_ip, "no network")
         self.ok()
+        self.urc(time.strftime('+QNTP: 0,"%Y/%m/%d,%H:%M:%S"', time.gmtime(time.time() + 8 * 3600)), 35)
 
     def at_QTIME(self, mode, args):
-        t = time.gmtime()
-        self.line(time.strftime('+QTIME: "%Y-%m-%d %H:%M:%S"', t))
+        need(self.got_ip, "no network")
         self.ok()
+        self.urc(f"+QTIME:{int(time.time())}", blank=False)
 
     # ---- BLE -----------------------------------------------------------
     def at_QBLEINIT(self, mode, args):
         if mode == "query":
-            self.line(f"+QBLEINIT: {self.ble_init}")
+            self.line(f"+QBLEINIT:{self.ble_init}")
             self.ok()
             return
         need(not self.ble_init, "BLE is initialized already")
@@ -1015,7 +1109,13 @@ class Fc41d(UartDevice):
         self.ble_wanted = False
         self.ble_connected = True
         self.ble_connect_t = self.m.clock.seconds
-        self.urc("+QBLESTAT:CONNECTED")
+        self.urc("+QBLESTAT:CONNECTED", blank=False)
+        # what a phone does next, as the module's own firmware passes it on: it agrees on the longest
+        # packet, and subscribes to the notifications
+        for _ in range(2):
+            self.urc("+QBLEMTU:<512>", 30, blank=False, valid=lambda: self.ble_connected)
+        if self.cfg.ble_rx_mode != "urc" and self.cfg.reply_ms:
+            self.send_after_reply(b"\x01\x00", 200, lambda: self.ble_connected)
         self.emit("ble_state", "connected")
         waiting, self._ble_waiting = self._ble_waiting, []
         for data, uuid in waiting:
@@ -1028,7 +1128,7 @@ class Fc41d(UartDevice):
         self.ble_connected = False
         self._ble_held = []
         self.ble_left = self.ble_adv and self.cfg.version.endswith(DISCONNECTED_BUILDS)
-        self.urc("+QBLESTAT:DISCONNECTED")
+        self.urc("+QBLESTAT:DISCONNECTED", blank=False)
         self.emit("ble_state", "disconnected")
 
     def ble_write(self, data: bytes, uuid: str = "ff01") -> None:
@@ -1084,7 +1184,7 @@ class Fc41d(UartDevice):
                 else:
                     lines.append(f'+QSSLCERT: "{kind}",{1 if data or claim else 0}')
             atlog.debug("<< %s", lines)
-            self.send(("\r\n" + "\r\n".join(lines) + "\r\n").encode("latin1"))
+            self.send(("\r\n".join(lines) + "\r\n").encode("latin1"))
             self.ok()
             return
         kind = unq(args[0])
@@ -1095,23 +1195,20 @@ class Fc41d(UartDevice):
             self.ok()
         elif op == 1:
             data = self.certs.get(kind)
-            if data is None:
-                self.line(f'+QSSLCERT: "{kind}",0')
-                self.ok()
-                return
-            self.line("CONNECT")
-            self.send(data)
+            self.line(f'+QSSLCERT: "{kind}",{len(data or b"")}')
+            if data:
+                self.send(data)
             self.ok()
         elif op == 2:
             n = int(args[2])
-            self.line("CONNECT")
+            self.line("CONNECT", blank=True)
 
             def got(data: bytes):
                 self.certs[kind] = data
                 log.info("firmware uploaded SSL %s (%d bytes)", kind, len(data))
                 self.emit("cert", kind, data)
                 self.ok()
-            self.raw_wait = (n, got)
+            self.raw_wait, self._raw_echoed = (n, got), 0       # (the module echoes an upload)
         else:
             self.error()
 
@@ -1124,7 +1221,10 @@ class Fc41d(UartDevice):
                 need(args[2].startswith("0x") and int(args[2], 16) in CIPHER_SUITES, "no such cipher suite")
             else:
                 number(args[2], *SSL_OPTIONS[key], what=key)
-        self.ssl_cfg[key] = args[1:]
+            self.ssl_cfg[(key, int(args[1]))] = args[2].upper() if key == "ciphersuite" else str(int(args[2]))
+        else:
+            default = {"version": "4", "ciphersuite": "0XFFFF"}.get(key, "0")
+            self.line(f'+QSSLCFG: "{key}",{int(args[1])},{self.ssl_cfg.get((key, int(args[1])), default)}')
         self.ok()
 
     # ---- MQTT ----------------------------------------------------------
@@ -1144,6 +1244,10 @@ class Fc41d(UartDevice):
                     number(value, low, high, key)
                 need(len(args) >= {"ssl": 4, "will": 7}.get(key, 0) or args[2] == "0", "too few arguments")
                 s.cfg[key] = args[2:]
+            else:
+                default = {"keepalive": ["120"], "version": ["4"], "timeout": ["5", "3", "1"]}.get(key, ["0"])
+                value = [str(int(x)) if x.isdigit() else x for x in s.cfg.get(key, default)]
+                self.line(f'+QMTCFG: "{key}",{s.idx},{",".join(value)}')
         self.ok()
 
     def at_QMTOPEN(self, mode, args):
@@ -1181,7 +1285,7 @@ class Fc41d(UartDevice):
             self.ok()
             return
         s = self._sess(args[0])
-        need(s.open and not s.connected, "connected already" if s.open else "not open")
+        need(s.open and not s.connected and not s.lost, "connected already" if s.open else "not open")
         s.client_id = unq(args[1])
         s.user = unq(args[2]) if len(args) > 2 else ""
         s.password = unq(args[3]) if len(args) > 3 else ""
@@ -1191,7 +1295,7 @@ class Fc41d(UartDevice):
         self.net.mqtt_connect(s, lambda rc: s.epoch == epoch and self._mqtt_connected(s, rc))
 
     def _mqtt_connected(self, s: MqttSession, rc: int) -> None:
-        s.connected = rc == 0
+        s.connected, s.heard = rc == 0, self.m.clock.seconds
         if rc == 0:
             self.urc(f"+QMTCONN: {s.idx},0,0", 20)
             self.emit("mqtt_connect", s)
@@ -1212,6 +1316,9 @@ class Fc41d(UartDevice):
         qos = [number(args[i], 0, 2, "QoS") for i in range(3, len(args), 2)]
         need(topics and len(topics) == len(qos), "topics and QoS don't match")
         self.ok()
+        if s.lost:
+            return
+        s.heard = self.m.clock.seconds
         for t in topics:
             if t not in s.subs:
                 s.subs.append(t)
@@ -1225,6 +1332,9 @@ class Fc41d(UartDevice):
         s = self._sess(args[0])
         need(s.connected, "not connected")
         msgid = number(args[1], 1, 65535, "message id")
+        if s.lost:
+            self.ok()
+            return
         for a in args[2:]:
             t = unq(a)
             if t in s.subs:
@@ -1245,6 +1355,11 @@ class Fc41d(UartDevice):
         need(1 <= len(payload) <= MQTT_MAX, f"{len(payload)} bytes are not 1 to {MQTT_MAX}")
         topic = unq(header[4])
         self.ok()
+        if s.lost:
+            log.info("MQTT publish #%d %s: lost with the network", s.idx, topic)
+            if not qos:                     # nobody acknowledges that, so it went well
+                self.urc(f"+QMTPUB: {s.idx},{msgid},0", 10)
+            return
         log.info("MQTT publish #%d %s (%d bytes)", s.idx, topic, len(payload))
         self.emit("mqtt_publish", topic, payload)
         if s.connected:
@@ -1263,10 +1378,7 @@ class Fc41d(UartDevice):
         s = self._sess(args[0])
         need(s.connected, "not connected")
         self.ok()
-        self.net.mqtt_close(s)
-        s.connected = s.open = False
-        s.epoch += 1
-        self.urc(f"+QMTDISC: {s.idx},0", 10)
+        self._mqtt_end(s, "QMTDISC")
 
     def at_QMTCLOSE(self, mode, args):
         s = self._sess(args[0])
@@ -1275,10 +1387,7 @@ class Fc41d(UartDevice):
             return
         need(s.open, "not open")
         self.ok()
-        self.net.mqtt_close(s)
-        s.connected = s.open = False
-        s.epoch += 1                        # also ends a connect that is under way
-        self.urc(f"+QMTCLOSE: {s.idx},0", 10)
+        self._mqtt_end(s, "QMTCLOSE")
 
     def at_QMTRECV(self, mode, args):
         self.ok()
@@ -1292,8 +1401,9 @@ class Fc41d(UartDevice):
         for s in self.mqtt.values():
             if idx is not None and s.idx != idx:
                 continue
-            if not s.connected:
+            if not s.connected or s.lost:
                 continue
+            s.heard = self.m.clock.seconds
             matches = [p for p in s.subs if topic_matches(p, topic)]
             if matches:
                 # A QoS-0 message has no packet identifier: the FC41D reports
@@ -1315,8 +1425,43 @@ class Fc41d(UartDevice):
             log.info("MQTT message for %s dropped (not subscribed/connected)", topic)
         return delivered
 
+    def _mqtt_lost(self, s: MqttSession) -> None:
+        """The network is gone.  The module still calls the connection open and takes what the MCU publishes,
+        until the access point is back (builds of 2025) or a ping has got no answer for a keepalive time."""
+        if s.lost:
+            return
+        s.lost = True
+        now, keepalive, epoch = self.m.clock.seconds, int((s.cfg.get("keepalive") or ["120"])[0]), s.epoch
+        heard = now - (now - s.heard) % keepalive           # the last ping that was answered
+
+        def unanswered() -> None:
+            if s.lost and s.epoch == epoch:
+                s.connected = False
+                self.urc(f"+QMTCONN: {s.idx},1")
+                self.later(self.GIVE_UP_MS, lambda: s.lost and s.epoch == epoch and self._mqtt_drop(s, 2), "mqtt")
+        self.later((heard + 2 * keepalive - now) * 1000.0, unanswered, "mqtt")
+
+    #: ms the module tries to reach a broker that does not answer, before it gives up
+    GIVE_UP_MS = 10_300.0
+
+    def _mqtt_end(self, s: MqttSession, command: str) -> None:
+        """The MCU closes the connection."""
+        if s.lost:                          # the module says goodbye, and waits in vain
+            s.epoch += 1
+            epoch = s.epoch
+            self.later(self.GIVE_UP_MS, lambda: s.epoch == epoch and self._mqtt_ended(s, command), "mqtt")
+            return
+        self.net.mqtt_close(s)
+        self._mqtt_ended(s, command)
+
+    def _mqtt_ended(self, s: MqttSession, command: str) -> None:
+        s.connected = s.open = s.lost = False
+        s.epoch += 1                        # also ends a connect that is under way
+        self.urc(f"+{command}: {s.idx},0", 10)
+
     def _mqtt_drop(self, s: MqttSession, reason: int) -> None:
-        s.connected = s.open = False
+        s.connected = s.open = s.lost = False
+        s.epoch += 1
         self.urc(f"+QMTSTAT: {s.idx},{reason}")
 
     # ---- HTTP ----------------------------------------------------------
@@ -1324,7 +1469,10 @@ class Fc41d(UartDevice):
         if mode == "set":
             key = unq(args[0])
             if key == "url":
-                self.http_cfg["url"] = unq(",".join(args[1:])) if len(args) > 1 else self.http_cfg["url"]
+                if len(args) > 1:
+                    self.http_cfg["url"] = unq(",".join(args[1:]))
+                elif self.http_cfg["url"]:
+                    self.line(f'+QHTTPCFG: "url","{self.http_cfg["url"]}"')
             elif key == "header":
                 if len(args) > 2:
                     self.http_cfg["headers"][unq(args[1])] = unq(",".join(args[2:]))
@@ -1349,7 +1497,7 @@ class Fc41d(UartDevice):
         n = int(args[0])
         url = self.http_cfg["url"]
         need(url, "no URL")
-        self.line("CONNECT")
+        self.line("CONNECT", blank=True)
 
         def got(body: bytes):
             self.ok()
@@ -1382,7 +1530,7 @@ class Fc41d(UartDevice):
     def at_QHTTPREAD(self, mode, args):
         need(self.http_resp, "nothing to read")
         data, self.http_resp = self.http_resp, None
-        self.line("CONNECT")
+        self.line("CONNECT", blank=True)
         self.send(data)
         self.ok()
         self.urc("+QHTTPREAD: 0", 5)
@@ -1406,6 +1554,9 @@ class Fc41d(UartDevice):
         port = int(args[3]) if len(args) > 3 and args[3] else 0
         lport = int(args[4]) if len(args) > 4 and args[4] else 0
         amode = int(args[5]) if len(args) > 5 and args[5] else 0
+        if kind == "TCP" and amode == 2:
+            log.warning("AT+QIOPEN: this model has no transparent mode (--fc41d-firmware runs the module's own firmware)")
+        need(amode in (0, 1), "no such access mode")
         sock = Socket(sid, kind, host, port, lport, amode)
         if sid in self.sockets:
             self.ok()
@@ -1433,8 +1584,9 @@ class Fc41d(UartDevice):
         for s in self.sockets.values():
             if mode == "set" and s.sid != int(args[0]):
                 continue
-            self.line(f'+QISTATE: {s.sid},"{s.kind}","{s.host}",{s.port},{s.local_port},'
-                      f'{2 if s.conn is not None or s.kind != "TCP" else 0},{s.mode}')
+            state = 3 if s.kind == "TCP LISTENER" else 2 if s.conn is not None or s.kind != "TCP" else 0
+            host = self.cfg.ip if s.kind == "UDP SERVICE" else s.host
+            self.line(f'+QISTATE: {s.sid},"{s.kind}","{host}",{s.port},{s.local_port},{state}')
         self.ok()
 
     def at_QISEND(self, mode, args):
@@ -1473,18 +1625,18 @@ class Fc41d(UartDevice):
             self.line(f"+QIRD: {s.rx_total},{s.rx_total - len(s.rxbuf)},{len(s.rxbuf)}")
             self.ok()
             return
+        need(s.mode == 0, "what it receives is output already")
         if s.kind == "UDP SERVICE" and s.datagrams:
-            # one datagram per read, with the address it came from (FC41D AT
-            # manual: +QIRD: <len>,<remote IP>,<remote port> for UDP service)
+            # one datagram per read, with the address it came from; what does not fit is lost
             data, addr = s.datagrams.pop(0)
-            data = data[:n]
             del s.rxbuf[:len(data)]
+            data = data[:n]
             head = f'+QIRD: {len(data)},"{addr[0]}",{addr[1]}' if addr else f"+QIRD: {len(data)}"
-            self.send(f"\r\n{head}\r\n".encode() + data + b"\r\nOK\r\n")
+            self.send(f"{head}\r\n".encode() + data + b"\r\nOK\r\n")
             return
         data = bytes(s.rxbuf[:n])
         del s.rxbuf[:n]
-        self.send(f"\r\n+QIRD: {len(data)}\r\n".encode() + data + b"\r\nOK\r\n")
+        self.send(f"+QIRD: {len(data)}\r\n".encode() + data + (b"\r\n" if data else b"") + b"OK\r\n")
 
     def at_QICLOSE(self, mode, args):
         sid = int(args[0])
@@ -1493,12 +1645,15 @@ class Fc41d(UartDevice):
         sock.dropped = True
         self.net.socket_close(sock)
         self.ok()
+        self.urc(f'+QIURC: "closed",{sid}')
 
     def socket_received(self, sid: int, data: bytes, addr: Optional[Tuple[str, int]] = None) -> None:
         s = self.sockets.get(sid)
         if s is None:
             return
         s.rx_total += len(data)
+        if addr and addr[0].endswith(".255"):       # (marsemu's meter answers from where the poll was sent to)
+            addr = (self.cfg.gateway, addr[1])
         if s.mode == 1:
             hdr = f'+QIURC: "recv",{sid},{len(data)}'
             if s.kind == "UDP SERVICE" and addr:
@@ -1508,8 +1663,6 @@ class Fc41d(UartDevice):
                 self.send_after_reply(urc, self.cfg.reply_ms, lambda: not s.dropped)
             else:
                 self.send(urc)
-        elif s.mode == 2:
-            self.send(data)
         else:
             s.rxbuf.extend(data)
             if s.kind == "UDP SERVICE":
@@ -1526,8 +1679,9 @@ class Fc41d(UartDevice):
 
     # ---- Hame extension -------------------------------------------------
     def at_HMIOPEN(self, mode, args):
+        need(args == ["1"], "bad arguments")
         self.ok()
-        self.urc("+HMIOPEN FAIL", 50)
+        self.urc("+HMIOPEN SUCCESS ", 50)
 
     # ------------------------------------------------------------- utilities
     def dump_transcript(self, limit: int = 0) -> str:

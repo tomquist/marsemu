@@ -6,6 +6,7 @@ runs with ``MARSEMU_ARCHIVE=... pytest -m firmware``.  The test plays the MCU.
 import glob
 import hashlib
 import os
+import re
 import socket
 import time
 
@@ -13,7 +14,7 @@ import pytest
 
 from marsemu.core.machine import Machine
 from marsemu.fc41d.firmware import SERVER_KEY, Fc41dFirmware, UnsupportedModuleFirmware, load_image, server_certificate
-from marsemu.fc41d.module import Fc41dConfig, cert_checksum
+from marsemu.fc41d.module import Fc41d, Fc41dConfig, cert_checksum
 from marsemu.fc41d.net import Network
 from marsemu.periph import n32g45x
 
@@ -273,3 +274,77 @@ def test_keeps_real_time(package):
     t0 = time.process_time()
     t.run(10)
     assert time.process_time() - t0 < 5.0
+
+
+#: what the device firmwares send, and what they ask for
+CONVERSATION = [
+    b"AT", b"AT+QVERSION", b"AT+QWLMAC", b"AT+QSTAST", b"AT+QGETWIFISTATE", b"AT+QGETIP=station", b"AT+QSTAAPINFODEF?",
+    b"AT+QWSCAN", b"AT+QTIME", b"AT+QNTP", b'AT+QPING="192.168.1.1"', b"AT+QPING=192.168.1.1", b"AT+QNOSUCH", b"AT+QSETBAUD?",
+    b"AT+QBLENAME=X", b"AT+QBLENAME?", b"AT+QBLEADDR?", b"AT+QBLESTAT", b"AT+QBLEINIT=2", b"AT+QBLEINIT?",
+    b"AT+QBLEGATTSSRV=ff00", b"AT+QBLEGATTSCHAR=ff02", b"AT+QBLEADVSTART", b"AT+QBLESTAT", b"AT+QBLEGATTSNTFY=ff02,1,61",
+    b"AT+QBLEADVSTOP", b"AT+QBLEDEINIT", b'AT+QSSLCERT="CA",2,5', b"abcde", b'AT+QSSLCERT="CA",1', b"AT+QSSLCERT?",
+    b'AT+QSSLCERT="CA",0', b'AT+QSSLCERT="CA",1', b'AT+QSSLCFG="version",0', b'AT+QSSLCFG="ciphersuite",0',
+    b'AT+QSSLCFG="ciphersuite",0,0x0005', b'AT+QSSLCFG="ciphersuite",0',
+    b'AT+QSSLCFG="ciphersuite",0,0xffff', b'AT+QSSLCFG="verify",0,2', b'AT+QSSLCFG="verify",0',
+    b'AT+QMTCFG="ssl",0', b'AT+QMTCFG="ssl",0,1,0', b'AT+QMTCFG="ssl",0', b'AT+QMTCFG="keepalive",0',
+    b'AT+QMTCFG="keepalive",0,060', b'AT+QMTCFG="keepalive",0', b'AT+QMTCFG="version",0', b'AT+QMTCFG="datatype",0',
+    b'AT+QMTCFG="session",0', b'AT+QMTCFG="timeout",0', b'AT+QMTCFG="will",0', "mqtt", b"AT+QMTOPEN?", b"AT+QMTCONN?",
+    b'AT+QMTOPEN=0,"h",8883', b'AT+QMTSUB=0,1,"a/b",1', b'AT+QMTPUB=0,1,1,0,"t",2,"xy"', b'AT+QMTPUB=0,0,0,0,"t",2,"xy"',
+    b'AT+QMTUNS=0,2,"a/b"', b"AT+QMTDISC=0", b"AT+QMTCLOSE=0", b"AT+QMTCONN?",
+    b'AT+QHTTPCFG="url","http://www.example.com/getDate?x=1"', b'AT+QHTTPCFG="url"', b"AT+QHTTPGET=60", b"AT+QHTTPREAD=60",
+    b"AT+QHTTPPOST=5,60,60", b"hello", b"AT+QHTTPREAD=60", b"AT+QHTTPREAD=60", b'AT+QHTTPCFG="response/output",1',
+    b"AT+QHTTPGET=60",
+    b'AT+QICFG="accept/mode"', b'AT+QICFG="transpktsize"', b'AT+QICFG="udp/broadcast"',
+    b'AT+QIOPEN=1,"UDP SERVICE","192.168.1.255",12345,22222,0', b"AT+QISTATE?", b"AT+QISTATE=1",
+    b'AT+QISEND=1,5,"poll1","192.168.1.255",12345', b"AT+QIRD=1,0", b"AT+QIRD=1,5", b"AT+QIRD=1,1500", b"AT+QISEND=1,0",
+    b"AT+QICLOSE=1", b"AT+QICLOSE=1", b'AT+QIOPEN=1,"UDP SERVICE","192.168.1.255",12345,22222,1',
+    b'AT+QISEND=1,5,"poll1","192.168.1.255",12345', b"AT+QIRD=1,0", b"AT+QIRD=1,5", b"AT+QICLOSE=1",
+    b'AT+QIOPEN=1,"UDP SERVICE","192.168.1.255",12345,22222,2', b'AT+QIOPEN=3,"UDP","192.168.1.9",9,0,1',
+    b'AT+QISEND=3,2,"hi"', b"AT+QICLOSE=3", b'AT+QIOPEN=2,"TCP LISTENER","192.168.1.50",0,80,0', b"AT+QISTATE?",
+    b"AT+QICLOSE=2", b'AT+QIOPEN=2,"TCP","192.168.1.250",81,0,0', b"AT+QISTATE?",
+    b'AT+QWLANOTA="http://fw.example.com/none.rbl"', b"AT+QWLANOTA=",
+    "mqtt", b"AT+QSTASTOP", b"AT+QGETWIFISTATE", b"AT+QGETIP=station", b"AT+QSTAST", b"AT+QMTCONN?", b"AT+QTIME",
+    b'AT+QIOPEN=2,"TCP","192.168.1.250",81,0,0', b"AT+QSTAAPINFODEF=EmuNet,emulator", b"AT+QMTCONN?",
+]
+
+
+class Model(Mcu):
+    """The behavioural model in the module's place."""
+
+    def __init__(self, version, net):
+        self.m = Machine()
+        n32g45x.build(self.m)
+        self.rx = bytearray()
+        self.f = Fc41d(self.m, net, Fc41dConfig(version=version))
+        self.f.attach(self)
+        self.f.power_on()
+
+
+def test_the_model_answers_byte_for_byte_the_same(package):
+    def lan():
+        net = Network()
+        net.udp_handler = lambda s, data, dest: net.udp_reply(s, b"answer to " + data, dest)
+        net.add_http_rule("getDate", 200, b"_2026_01_02")
+        net.add_http_rule("none", 404, b"")
+        return net
+    real = Mcu(package, lan()).online()
+    if real.f.libretiny:
+        pytest.skip("not the maker's firmware")
+    model = Model(real.f.cfg.version, lan()).online()
+    different = []
+    for line in CONVERSATION:
+        said = []
+        for t in real, model:
+            t.rx.clear()
+            if line == "mqtt":
+                t.mqtt()
+            else:
+                t.f.on_tx(line + b"\r\n" * line.startswith(b"AT"))
+            slow = line != "mqtt" and line.split(b"=")[0] in (
+                b"AT+QPING", b"AT+QHTTPGET", b"AT+QIOPEN", b"AT+QHTTPPOST", b"hello", b"AT+QTIME", b"AT+QWSCAN", b"AT+QSTAAPINFODEF")
+            t.run(6 if slow and b"INFO" in line else 4 if slow and b"PING" in line else 1.6 if slow else 0.5)
+            said.append(re.sub(rb"QTIME:\d+|\d{4}/\d\d/\d\d,[\d:]{8}|(?<=time=)\d+|(\+QSTASTAT:WLAN_DISCONNECTED\r\n)+",
+                               lambda f: b"" if f.group().isdigit() else f.group()[:6], bytes(t.rx).lstrip(b"\r\n" if line == "mqtt" else b"")))
+        if said[0] != said[1]:
+            different.append((line, *said))
+    assert not different, "\n".join(map(str, different))

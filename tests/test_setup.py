@@ -192,6 +192,6 @@ def test_the_module_answers_a_publish_slowly_and_everything_else_after_it():
     for _ in range(400):
         wait(0.5)
     text = [d for _, d in out]
-    assert abs(out[0][0] - 36) < 1 and text[0] == b"\r\nOK\r\n"
-    assert b"+QVERSION" in text[1] and text[2] == b"\r\nOK\r\n" and b'"recv"' in text[3] and b'"closed"' in text[4]
+    assert abs(out[0][0] - 36) < 1 and text[0] == b"OK\r\n"
+    assert b"+QVERSION" in text[1] and text[2] == b"OK\r\n" and b'"recv"' in text[3] and b'"closed"' in text[4]
     assert out[3][0] - out[2][0] >= 6

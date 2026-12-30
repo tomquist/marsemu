@@ -451,6 +451,8 @@ class Emulator:
             st = json.load(open(mod_path))
             self._module_certs = {k: bytes.fromhex(v) for k, v in st.get("certs", {}).items()}
             wifi = st.get("ssid"), st.get("password", "")
+            if st.get("module"):
+                config.version = config.updated = st["module"]
             # (older versions, whose files have no "new", saved the default network without being told to)
             if wifi[0] is not None and ("new" in st or wifi != (Fc41dConfig.ssid, Fc41dConfig.password)):
                 config.stored = wifi
@@ -475,6 +477,7 @@ class Emulator:
                 wifi = self.fc41d.cfg.stored    # set by the MCU
                 self._write_json(mod_path, {"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
                                             **({"ssid": wifi[0], "password": wifi[1]} if wifi else {}),
+                                            **({"module": self.fc41d.cfg.updated} if self.fc41d.cfg.updated else {}),
                                             "new": self.wifi_setup.pending})
                 if keeps and self._record != record:
                     self._write_json(self._record_path(), record)
