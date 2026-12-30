@@ -374,6 +374,20 @@ length-prefixed payloads (`AT+QISEND`, `AT+QMTPUB`, `AT+QBLEGATTSNTFY`,
 system, Wi‑Fi, BLE (GATT, advertising, notifications), SSL, MQTT, HTTP,
 sockets and Hame's `AT+HMIOPEN`.
 
+The model rejects what the module rejects: unknown commands and forms, values out of range,
+and commands in the wrong order (a second `AT+QBLEINIT`, advertising without a service, `AT+QMTSUB` before
+`AT+QMTCONN`, more than 1500 bytes in one `AT+QMTPUB`, closing what is not open). This was read off five builds of
+the module's own firmware (202409090159 to 202512040647) on the emulated chip, not off a device;
+`tests/test_fc41d.py` holds the sequences. `Emulator.fc41d.on("at_error", fn)` reports each rejection with its reason,
+and the log shows it (`-v`). A command that only the model lacks is an `ERROR` too, with a warning.
+A connection that failed, was closed by its peer, was refused by the broker or went with
+the network leaves its number free. When the phone has gone the module advertises again by itself; up to 202409090159 (the model's
+default) it reports `DISCONNECTED` all the same and takes another `AT+QBLEADVSTART`, later builds do not.
+
+Not like the module yet: the password of the network is not checked, the framing of the replies
+(the module sends no empty line before them) and the format of `AT+QTIME`, `AT+QPING`, `AT+QWSCAN` and
+`AT+QWLANOTA`, and the connection being announced again when the firmware ignores it.
+
 Two details only show up after minutes of running. The Hame module answers
 `AT+QGETWIFISTATE` as `ssid=…,bssid=…,rssi=…,channel=…`, not in the manual's
 positional form; and the `+QHTTPGET`/`+QHTTPPOST` result comes a network round

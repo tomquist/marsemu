@@ -304,6 +304,7 @@ class MqttServer:
             self._reply(0xD0, b"")
         elif kind == 14:
             self._closed()
+            self.stream.close()                 # the module waits for this
 
     def _connect(self, p: bytes) -> None:
         sess, mod = self.sess, self.module

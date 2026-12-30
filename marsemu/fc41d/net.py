@@ -241,7 +241,7 @@ class Network:
                 log.info("socket %d: %s", s.sid, e)
                 if s.conn is None:
                     mod.post(lambda: cb(566))
-            mod.post(lambda: mod.socket_closed(s.sid))
+            mod.post(lambda: mod.socket_closed(s.sid, s))
         self._thread(run)
 
     def _listen(self, s) -> None:

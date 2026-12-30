@@ -144,6 +144,8 @@ class FirmwareUpdate:
     #: how long the device may take, in emulated seconds, to answer / to be back after a restart
     REPLY_S = 5.0
     RESTART_S = 90.0
+    #: from hearing the device to being connected (0.3 s with the module's own firmware on the emulated chip)
+    CONNECT_S = 0.5
 
     def __init__(self, device, image, say: Optional[Callable[[str], None]] = None,
                  on_done: Optional[Callable[[bool], None]] = None):
@@ -277,6 +279,9 @@ class FirmwareUpdate:
         if not (yield there, self.RESTART_S):
             raise UpdateError(f"the device did not advertise within {self.RESTART_S:.0f} s")
         if not mod.ble_connected:
+            # a phone has to hear the device first.  Connected at once, the module's report falls into its reply
+            # to AT+QBLEADVSTART: HMJ-2 116 misses that, repeats the command, gets an ERROR and resets the module
+            yield lambda: False, self.CONNECT_S
             mod.ble_connect()
             self._linked = True
 

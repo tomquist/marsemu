@@ -97,6 +97,7 @@ def test_broker_bridge_roundtrip():
     f.attach(u)
     f.got_ip = True
     f.on_tx(b'AT+QMTOPEN=0,"x.amazonaws.com",8883\r\n')
+    assert wait(m, lambda: b"+QMTOPEN: 0,0" in u.rx)
     f.on_tx(b'AT+QMTCONN=0,"mst_abc"\r\n')
     assert wait(m, lambda: b"+QMTCONN: 0,0,0" in u.rx)
     assert broker.client_id == "mst_abc"
