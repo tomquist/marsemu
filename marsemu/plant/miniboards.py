@@ -260,7 +260,7 @@ class MiniInverterPlant:
         self.tim2.external_cc = 1 << 3 | 1 << 4
         self.lines = _Lines(bus, {"discharge": ("A", 12), "off_grid": ("C", 8), "relay_grid": ("B", 13),
                                   "relay_grid2": ("B", 14), "relay_inv": ("B", 15), "bypass": ("C", 14)})
-        self.eeprom = I2cEeprom(0x57, 8192, 2, 32, eeprom_path)
+        self.eeprom = I2cEeprom(0x57, 8192, 2, 32, eeprom_path, m.clock)
         gpio_c = bus.get("GPIOC")
         GpioI2cBus(gpio_c, 6, gpio_c, 7).devices[0x57] = self.eeprom
         if eeprom_path:

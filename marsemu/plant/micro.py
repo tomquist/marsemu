@@ -321,7 +321,7 @@ class MicroPlant:
         self.gpio = {p: bus.get(f"GPIO{p}") for p in "ABCDE"}
         self.adc = {n: bus.get(n) for n in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5")}
         self.zero_cross = bus.get("TIM20")
-        self.eeprom = I2cEeprom(EEPROM_ADDR, EEPROM_SIZE, 2, EEPROM_SIZE, eeprom_path)
+        self.eeprom = I2cEeprom(EEPROM_ADDR, EEPROM_SIZE, 2, EEPROM_SIZE, eeprom_path, m.clock)
         bus.get("I2C1").devices[EEPROM_ADDR] = self.eeprom
         if eeprom_path:
             emu.persist.append(self.eeprom)

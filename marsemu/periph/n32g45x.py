@@ -3003,10 +3003,13 @@ class RegI2cDevice(I2cDevice):
 class I2cEeprom(I2cDevice):
     """24Cxx serial EEPROM: address bytes then data, sequential read/write.
 
-    Blank cells read 0xFF.  Writes wrap inside a page like the real part."""
+    Blank cells read 0xFF.  Writes wrap inside a page like the real part.  With a
+    ``clock`` the part programs its cells after the stop and answers nobody
+    until it is done (``write_ms``: a guess between what such parts take and the
+    5 ms their datasheets allow, which is also what the known firmwares wait)."""
 
     def __init__(self, address: int = 0x50, size: int = 32768, addr_bytes: int = 2, page: int = 64,
-                 path: Optional[str] = None):
+                 path: Optional[str] = None, clock=None, write_ms: float = 4.0):
         self.address = address
         self.size = size
         self.addr_bytes = addr_bytes
@@ -3022,8 +3025,16 @@ class I2cEeprom(I2cDevice):
         self.ptr = 0
         self.naddr = 0
         self.dirty = False
+        self.clock, self.write_ms = clock, write_ms
+        self._written = False
+        self.busy_until = 0.0               # s
+        #: starts it did not answer because it was programming
+        self.refused = 0
 
     def start(self, read: bool) -> bool:
+        if self.clock is not None and self.clock.seconds < self.busy_until:
+            self.refused += 1
+            return False
         if not read:
             self.naddr = 0
         return True
@@ -3036,7 +3047,7 @@ class I2cEeprom(I2cDevice):
                 self.ptr %= self.size
             return True
         self.mem[self.ptr] = b
-        self.dirty = True
+        self.dirty = self._written = True
         base = self.ptr - self.ptr % self.page
         self.ptr = base + (self.ptr + 1) % self.page
         return True
@@ -3045,6 +3056,11 @@ class I2cEeprom(I2cDevice):
         v = self.mem[self.ptr]
         self.ptr = (self.ptr + 1) % self.size
         return v
+
+    def stop(self) -> None:
+        if self._written and self.clock is not None:
+            self.busy_until = self.clock.seconds + self.write_ms / 1000.0
+        self._written = False
 
     def save(self) -> None:
         if self.path and self.dirty:

@@ -193,7 +193,7 @@ STM32F030: 0.0535 ms for 16 bits, 30 ms), with `--worn-flash` the longest (N32: 
 that bank): no interrupt is served, while DMA, timers and the serial ports go on, so
 bytes that nobody fetches can be lost (`--strict`). Code in RAM runs on and sees the
 busy flag; its reads of the flash are not held up (only running from it is), and
-DMA from the flash is not either. A reset ends an operation as if it were complete.
+DMA from the flash is not either. A reset ends an operation as if it were complete (the manual does not say what happens).
 A wrong key locks the flash until the next reset. `FLASH.wear` counts the erases of
 each page. `machine.power_cut(seed)` leaves the operation under way half done; save
 the flash and start again on it to see whether a firmware survives that.

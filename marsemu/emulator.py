@@ -271,7 +271,7 @@ class Emulator:
         self._fc41d_uart = uart
         # settings EEPROM (24C32 at 0x50)
         path = os.path.join(state_dir, "eeprom.bin") if state_dir else None
-        self.eeprom = I2cEeprom(0x50, 4096, 2, 32, path)
+        self.eeprom = I2cEeprom(0x50, 4096, 2, 32, path, m.clock)
         m.get("I2CA").devices[0x50] = self.eeprom
         self.persist.append(self.eeprom)
         m.sysctrl.wd_enabled = watchdog

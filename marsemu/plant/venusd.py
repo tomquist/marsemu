@@ -193,7 +193,7 @@ class DBmsFrontEnd(BmsFrontEnd):
         super().__init__(emu, pack, amps_per_count)
         gb = emu.machine.bus.get("GPIOB")
         self.i2c = GpioI2cBus(gb, 10, gb, 11)
-        self.eeprom = I2cEeprom(0x50, 65536, 2, 128)
+        self.eeprom = I2cEeprom(0x50, 65536, 2, 128, clock=emu.machine.clock)
         if not master:
             self.eeprom.mem[D_BMS_SLAVE_FLAG] = 1
         self.i2c.devices[0x50] = self.eeprom

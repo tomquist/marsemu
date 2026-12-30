@@ -401,7 +401,8 @@ def control_eeprom(emu) -> None:
     if i2c is None or 0x50 in i2c.devices:
         return
     path = os.path.join(emu.state_dir, "eeprom.bin") if emu.state_dir else None
-    i2c.devices[0x50] = dev = I2cEeprom(0x50, CONTROL_EEPROM_SIZE, 2, CONTROL_EEPROM_SIZE, path)
+    i2c.devices[0x50] = dev = I2cEeprom(0x50, CONTROL_EEPROM_SIZE, 2, CONTROL_EEPROM_SIZE, path,
+                                            emu.machine.clock)
     emu.persist.append(dev)
 
 

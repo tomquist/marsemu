@@ -534,6 +534,8 @@ class Machine:
         for h in self.reset_hooks:
             h()
         log.info("reset #%d: SP=0x%08x PC=0x%08x", self.reset_count, sp, entry)
+        if not entry & 1:
+            self._fault(f"no Thumb bit in the reset vector 0x{entry:08x}", USAGEFAULT, INVSTATE, thumb=False)
 
     # ----------------------------------------------------- exception model
     def _exec_priority(self) -> int:

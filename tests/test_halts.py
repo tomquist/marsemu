@@ -64,6 +64,16 @@ def test_missing_hard_fault_handler_locks_up():
     assert "no HardFault handler" in m.run(cycles=10_000)
 
 
+def test_a_reset_vector_without_the_thumb_bit_is_a_fault():
+    """The CPU starts in the state the vector's bit 0 names, and has no other than Thumb."""
+    m, img = make(SPIN, {3: BASE + 0x500})
+    img[4:8] = struct.pack("<I", BASE + 0x400)
+    img[0x500:0x502] = SPIN
+    boot(m, img)
+    assert m.run(cycles=10_000) == "time"
+    assert m.nvic.active == [3] and m.nvic.cfsr == 1 << 17 and "reset vector 0x08000400" in m.events[0]["reason"]
+
+
 def test_lockup_lets_the_running_watchdog_reset_the_chip():
     m, img = make(IWDG_THEN_UDF, {3: BASE + 0x500})
     img[0x500:0x502] = UDF

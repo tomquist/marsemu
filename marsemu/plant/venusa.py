@@ -64,7 +64,7 @@ class Sh36735FrontEnd(CodingLine):
         m.bus.get("SPI1").device = self.afe
         gb = m.bus.get("GPIOB")
         self.i2c = GpioI2cBus(gb, 10, gb, 11)
-        self.eeprom = I2cEeprom(0x50, 65536, 2, 128)
+        self.eeprom = I2cEeprom(0x50, 65536, 2, 128, clock=emu.machine.clock)
         if master:                       # factory/pack-coding state of a single-pack unit
             self.eeprom.mem[0x1F6:0x1FA] = MASTER_MARKER
         if stacked:                      # part of a coded stack: the master codes the others at boot
