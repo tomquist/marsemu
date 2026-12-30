@@ -995,6 +995,12 @@ def test_a_second_loss_does_not_hide_the_dead_connection():
         _ask(m, u, b'AT+QMTOPEN=0,"broker",8883', b"+QMTOPEN: 0,0")
 
 
+def test_a_version_without_a_date_is_not_taken_for_a_new_one():
+    for version, build in (("FC41DTEST_HM.bin", ""), ("FC41DAAR18A04M02_HM.bin_202409090159", "202409090159")):
+        _, f, _ = module(version=version)
+        assert f.build == build and f.build < "202506"
+
+
 def test_an_update_that_makes_no_sense_is_answered():
     import time
     m, f, u = module()

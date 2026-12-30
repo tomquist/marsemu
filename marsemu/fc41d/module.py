@@ -839,8 +839,10 @@ class Fc41d(UartDevice):
 
     @property
     def build(self) -> str:
-        """When the module's firmware was built: ``202409090159``."""
-        return self.cfg.version[-12:]
+        """When the module's firmware was built: ``202409090159``; empty, as if before all others, if its
+        version does not say."""
+        date = self.cfg.version[-12:]
+        return date if date.isdecimal() else ""
 
     def at_QWLANOTA(self, mode, args):
         url = unq(args[0])
