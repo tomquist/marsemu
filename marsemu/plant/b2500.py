@@ -1148,6 +1148,7 @@ class B2500:
                                 heatsink_c=heatsink_c, extension_packs=extension_packs, afe_protection=afe_protection,
                                 resume=pack is None if resume is None else resume, direct_pv=direct_pv)
         self.pack = self.plant.pack
+        self.sim.add_battery(self.pack, *(x.pack for x in self.plant.ext))
         from ..b2500bus import BusMonitor
         #: the battery status the firmware broadcasts on its extension-pack bus (UART5)
         self.bus = BusMonitor(self.control)
@@ -1176,7 +1177,7 @@ class B2500:
 
     def status(self) -> dict:
         st = {"t": round(self.sim.now, 3), **self.plant.status(), "temp_c": round(self.pack.temp_c, 1),
-              **self.sim.health()}
+              **self.sim.battery_status(), **self.sim.health()}
         if self.bus.status:
             st["bus"] = {k: v for k, v in self.bus.status.items() if k not in ("raw", "cmd", "len", "type")}
         return st

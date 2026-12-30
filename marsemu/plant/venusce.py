@@ -311,6 +311,7 @@ class VenusCE:
         self.bus._now = lambda: self.sim.now
         self.pack = pack or LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH)
         self.packs = [self.pack]
+        self.sim.add_battery(self.pack)
         self.control = Emulator(control, **(control_kwargs or {}))
         # the 30 kHz loop unmasks interrupts ~2000 times a second, which keeps the
         # machine's adaptive policy switching exits (and flushing) ~150 times a second
@@ -382,7 +383,7 @@ class VenusCE:
             "grid_relay": st["relay"], "inverter": st["bridge"], "llc": st["llc"],
             "soc": round(self.pack.soc * 100, 2), "pack_v": round(self.pack.voltage, 2),
             "bus_v": round(self.stage.node.voltage, 2), "i_a": round(self.pack.current_a, 2), "temp_c": round(self.pack.temp_c, 1), "mos": self.mos(),
-            "limits": [2500, -2500], **self.sim.health(),
+            "limits": [2500, -2500], **self.sim.battery_status(), **self.sim.health(),
         }
 
 

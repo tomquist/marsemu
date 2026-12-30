@@ -760,6 +760,7 @@ class VenusMini:
         self.pack = pack or LfpPack(cells_n=CELLS, capacity_ah=CAPACITY_AH)
         if self.pack.runaway is None:
             self.pack.runaway = True
+        self.sim.add_battery(self.pack)
         if all(c.r_ohm == 0.0008 for c in self.pack.cells) and self.pack.capacity_ah == CAPACITY_AH:
             # two large cells (unless given their own): lower resistance than
             # the 100 Ah default, about 12 kg
@@ -868,7 +869,7 @@ class VenusMini:
             "limits": [round(inv.feed_in_limit()), -round(inv.charge_limit())], "connected": inv.connected,
             "mode": inv.mode, "mode_w": inv.mode_power, "grid_import_w": inv.grid_import, "meter_ok": inv.meter_ok,
             "dcdc_on": self.dcdc.on, "temp_c": round(self.pack.temp_c, 1), **extra,
-            **self.sim.health(),
+            **self.sim.battery_status(), **self.sim.health(),
         }
 
 

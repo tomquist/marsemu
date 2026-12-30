@@ -232,11 +232,11 @@ class PylonBms(Node):
 
     name = "bms"
 
-    def __init__(self, sim, pack: LfpPack, capacity_wh: int = 5120, version: int = 209,
+    def __init__(self, sim, pack: LfpPack, capacity_wh: Optional[int] = None, version: int = 209,
                  max_current_a: float = 50.0, charge_voltage: float = 57.1):
         self.sim = sim
         self.pack = pack
-        self.capacity_wh = capacity_wh
+        self.capacity_wh = round(pack.cells_n * 3.2 * pack.capacity_ah) if capacity_wh is None else capacity_wh
         self.version = version
         self.max_current_a = max_current_a
         self.charge_voltage = charge_voltage
@@ -302,12 +302,20 @@ def _cplus_front(emu, pack, index=0):
     return CPlusBmsFrontEnd(emu, pack)
 
 
+def is_cplus(control, bms=None) -> bool:
+    """Whether these images (paths or bytes) are a C Plus's.  Only its BMS has an image; the controls of the
+    C/E and the C Plus have the same code, so without one the name of the file or its folders decides."""
+    return bms is not None or (isinstance(control, str) and "JPLS" in "/".join(control.replace("\\", "/").split("/")[-3:]).upper())
+
+
 class Jupiter:
     """A Jupiter (C/E, C Plus) on one timeline: control firmware + inverter, MPPT
     and BMS models.  ``bms``: the C Plus BMS image, run instead of the BMS model;
     ``mppt``: the C Plus MPPT image, run instead of the MPPT model."""
 
     CAPACITY_AH = 100.0
+    #: the C Plus: its BMS (V37, V38) reports 2560 Wh, and V38 counts charge as for about 50 Ah
+    CPLUS_CAPACITY_AH = 50.0
     CELLS = 16
 
     def __init__(self, control, bms=None, *, pv: Sequence[float] = (0, 0, 0, 0), pack: Optional[LfpPack] = None,
@@ -318,7 +326,7 @@ class Jupiter:
         self.sim = CoSim(slice_s=slice_s, realtime=realtime)
         self.bus = CanBus(500_000)
         self.bus._now = lambda: self.sim.now
-        self.pack = pack or LfpPack(cells_n=self.CELLS, capacity_ah=self.CAPACITY_AH)
+        self.pack = pack or LfpPack(cells_n=self.CELLS, capacity_ah=self.capacity_ah(control, bms))
         self.control = Emulator(control, **(control_kwargs or {}))
         self.sim.add_emulator(self.control)
         self.control_can = self.bus.attach(EmulatorCanNode(self.control, "CAN1", "control"))
@@ -357,7 +365,12 @@ class Jupiter:
         self.mppt.cv_source = lambda: self.micro.bms_chg_v or None
         self.dc_sources = [self.mppt]
         self.sim.tickers.append(self._tick)
+        self.sim.add_battery(self.pack)
         self._acc = 0.0
+
+    @classmethod
+    def capacity_ah(cls, control, bms=None) -> float:
+        return cls.CPLUS_CAPACITY_AH if is_cplus(control, bms) else cls.CAPACITY_AH
 
     def _tick(self, now: float, dt: float) -> None:
         self._acc += dt
@@ -405,9 +418,9 @@ class Jupiter:
             "limits": [round(x) for x in mi.limits()], "connected": mi.connected,
             "mos": self.mos(),
             "temp_c": round(self.pack.temp_c, 1), "pv_w": round(sum(self.mppt.pv_w), 1),
-            "pv_limit_w": self.mppt.limit_w, **self.sim.health(),
+            "pv_limit_w": self.mppt.limit_w, **self.sim.battery_status(), **self.sim.health(),
         }
 
 
-__all__ = ["CPlusBmsFrontEnd", "Jupiter", "JupiterInverter", "JupiterMppt", "PylonBms",
+__all__ = ["CPlusBmsFrontEnd", "Jupiter", "JupiterInverter", "JupiterMppt", "PylonBms", "is_cplus",
            "CPLUS_BMS_AMPS_PER_COUNT"]

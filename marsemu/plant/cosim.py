@@ -44,6 +44,7 @@ class CoSim:
         self._events: List[Tuple[float, int, Callable[[], None]]] = []
         self._seq = itertools.count()
         self.tickers: List[Callable[[float, float], None]] = []
+        self.batteries: List = []
         self._wall0: Optional[float] = None
         #: the first MCU that stopped for good: {"name", "reason", "t"}, else None.
         #: The run ends with the slice it happened in; running on tries that MCU
@@ -58,6 +59,17 @@ class CoSim:
         self._open: Optional[float] = None
 
     # -- composition
+    def add_battery(self, *packs) -> None:
+        """Tell what damages these :class:`~.battery.LfpPack` in :meth:`violations`."""
+        for p in packs:
+            p.clock = lambda: self.now
+            self.batteries.append(p)
+
+    def battery_status(self) -> dict:
+        """For a device's ``status()``: ``abuse``, what damages its cells, if anything did."""
+        found = [a["text"] for p in self.batteries for a in p.abuse()]
+        return {"abuse": found} if found else {}
+
     def add_emulator(self, emu, name: str = "control") -> None:
         self.emulators.append(emu)
         self._names[id(emu)] = name
@@ -137,10 +149,16 @@ class CoSim:
 
     def violations(self) -> List[dict]:
         """What strict mode found on each MCU, as :meth:`Machine.violations` with its name as ``mcu``.
-        MCUs in other processes tell theirs when they are closed."""
+        MCUs in other processes tell theirs when they are closed.  If the device's control board is
+        strict, also what damaged the cells (``mcu`` is ``battery``, without a ``pc``)."""
         found = [(self._names[id(e)], findings(e.machine)) for e in self.emulators]
         found += [(getattr(r, "name", "remote"), getattr(r, "violations", ())) for r in self.remotes]
-        return [{**v, "mcu": name} for name, vs in found for v in vs]
+        found = [{**v, "mcu": name} for name, vs in found for v in vs]
+        if self.emulators and getattr(self.emulators[0].machine, "strict", False):
+            # charging in the cold: where the real cells' limit is is not known, so it is only a note
+            found += [{"kind": a["kind"], "text": a["text"], "note": a["kind"] == "cold charge", "count": 1, "t": a["t"],
+                       "pc": None, "mcu": "battery"} for p in self.batteries for a in p.abuse()]
+        return found
 
 
 def run_lockstep(sims, seconds: float, until: Optional[Callable[[], bool]] = None,

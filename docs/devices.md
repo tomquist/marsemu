@@ -297,6 +297,11 @@ converts its front end's current reading with fixed constants (180 mV/32768
 per count over a 0.25 mΩ shunt, the same as the Venus D BMS); there is no
 per-unit calibration.
 
+A C Plus has a 50 Ah pack: its BMS firmware reports 2560 Wh, and V38 counts the
+charge as for about 50 Ah (49 to 46 % over 1.87 Ah). A C/E gets 100 Ah. The
+controls of both have the same code, so without a BMS image the file's name or
+folder (`JPLS`) decides.
+
 ```text
 [    60.0] ac   800.0 W  ref   800.0 W  pv  600.0 W  grid  -400.0 W  …   ← phase detection probe
 [    70.0] ac   395.0 W  ref   395.0 W  pv  600.0 W  grid     5.0 W  soc  50.1% …  3.2 A
@@ -418,6 +423,11 @@ full, down to 1.5 V at 2 % past empty (estimated slopes), so the cut-off
 voltages can be reached. After that the pack takes or gives nothing. The other
 devices' packs do the same; `LfpPack(runaway=False)` turns it off (voltage and
 SOC then stop at 0 and 100 % while current still flows).
+
+The model's cells take no damage, but it tells what damages real ones, on every device: a cell above 3.8 V
+while charging or below 2.0 V while discharging, and charging below 0 °C (rounded, usual limits for LFP, not those
+of the cells in a device). It logs a warning the first time, `status()["abuse"]` lists it with the worst value, and
+`sim.violations()` has it under `battery`, so in strict mode the exit code is 3; charging in the cold is only a note.
 
 The front end also protects the pack by itself, with the thresholds and delays
 the firmware writes to it: cell voltage, temperature and current limits open the

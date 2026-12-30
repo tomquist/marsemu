@@ -943,7 +943,8 @@ class JupiterSession(VenusBoardSession):
                  mppt: Optional[str] = None, **kw):
         kw.pop("packs", None)
         self.mppt_image = mppt
-        self.cplus = bool(bms) or "JPLS" in os.path.basename(firmware).upper()
+        from ..plant.jupiter import is_cplus
+        self.cplus = is_cplus(firmware, bms or None)
         self.MODEL = "Jupiter C Plus" if self.cplus else "Jupiter C/E"
         self.sun = [float(x) for x in kw.pop("pv", (300.0, 300.0, 0.0, 0.0))][:4]
         self.sun += [0.0] * (4 - len(self.sun))
@@ -963,7 +964,8 @@ class JupiterSession(VenusBoardSession):
         from ..plant.battery import LfpPack
         from ..plant.jupiter import Jupiter
         from ..plant.venus3 import PowerStage
-        pack = LfpPack(cells_n=Jupiter.CELLS, capacity_ah=Jupiter.CAPACITY_AH, soc=soc / 100.0,
+        pack = LfpPack(cells_n=Jupiter.CELLS, capacity_ah=Jupiter.capacity_ah(self.firmware, self.bms_image or None),
+                       soc=soc / 100.0,
                        temp_c=self.ambient_c, ambient_c=self.ambient_c, spread=0.01)
         self.stage = PowerStage(ambient_c=self.ambient_c)
         dev = Jupiter(self.firmware, self.bms_image, pv=self.sun, pack=pack, stage=self.stage,

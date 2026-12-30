@@ -8,9 +8,12 @@ lumped thermal model.  Current is positive when charging (BMS convention).
 from __future__ import annotations
 
 import bisect
+import logging
 import math
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
+
+log = logging.getLogger(__name__)
 
 # Typical LFP (graphite/LiFePO4) OCV curve at 25 degC, SOC -> V.
 LFP_OCV = [
@@ -34,6 +37,12 @@ LFP_CHARGE_KNEE_V = 0.15
 OVERCHARGE_V, OVERDISCHARGE_V = 30.0, 50.0
 #: how far a cell goes before the pack takes, or gives, no more (4.5 V and 1.5 V)
 OVERCHARGE_MAX, OVERDISCHARGE_MAX = 0.03, 0.02
+
+#: what damages LFP cells: a voltage beyond these, and charging below this temperature.  Rounded, usual
+#: limits, not those of the cells in a device; past them :meth:`LfpPack.abuse` tells
+ABUSE_HIGH_V, ABUSE_LOW_V, ABUSE_CHARGE_C = 3.8, 2.0, 0.0
+#: a charge current below this fraction of the capacity (per hour) does not count
+ABUSE_CHARGE_C_RATE = 0.01
 
 
 def _interp(table, x):
@@ -107,6 +116,9 @@ class LfpPack:
     #: Off (or None, where the device has not turned it on), the SOC stops at 0
     #: and 1 with the voltage at the ends of the OCV curve while current still flows
     runaway: Optional[bool] = None
+    #: the time :meth:`abuse` gives, s
+    clock: Callable[[], float] = field(default=lambda: 0.0, repr=False, compare=False)
+    _abuse: Dict[str, List[float]] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self):
         if not self.cells:
@@ -158,6 +170,32 @@ class LfpPack:
     def can_discharge(self) -> bool:
         return not self.runaway or min(c.over for c in self.cells) > -OVERDISCHARGE_MAX
 
+    # -- abuse
+    def abuse(self) -> List[dict]:
+        """What was done to the cells that damages real ones: ``kind``, ``text`` with the worst value, and
+        the ``t`` of the first time.  The model's cells take no damage: it only tells."""
+        text = {"overcharge": f"a cell charged to {{:.2f}} V (above {ABUSE_HIGH_V} V)",
+                "overdischarge": f"a cell discharged to {{:.2f}} V (below {ABUSE_LOW_V} V)",
+                "cold charge": f"charged at {{:.1f}} °C (below {ABUSE_CHARGE_C:.0f} °C)"}
+        return [{"kind": k, "text": text[k].format(worst), "t": t} for k, (worst, t) in self._abuse.items()]
+
+    def _note(self, kind: str, value: float, worse) -> None:
+        if kind not in self._abuse:
+            self._abuse[kind] = [value, self.clock()]
+            log.warning("battery: %s", self.abuse()[-1]["text"])
+        else:
+            self._abuse[kind][0] = worse(self._abuse[kind][0], value)
+
+    def _watch(self) -> None:
+        i = self.current_a
+        if i > ABUSE_CHARGE_C_RATE * self.capacity_ah and self.temp_c < ABUSE_CHARGE_C:
+            self._note("cold charge", self.temp_c, min)
+        if i and any(c.over for c in self.cells):          # only past full or empty does the voltage get there
+            if i > 0 and self.max_cell_v() > ABUSE_HIGH_V:
+                self._note("overcharge", self.max_cell_v(), max)
+            elif i < 0 and self.min_cell_v() < ABUSE_LOW_V:
+                self._note("overdischarge", self.min_cell_v(), min)
+
     # -- dynamics
     def current_for_power(self, power_w: float) -> float:
         """Current (A, + = charge) that moves ``power_w`` (+ = into the pack)."""
@@ -200,6 +238,7 @@ class LfpPack:
         heat = current_a * current_a * sum(c.r_ohm + c.rc_r for c in self.cells)
         self.temp_c += dt * (heat - self.cooling_w_per_k * (self.temp_c - self.ambient_c)) / self.thermal_mass_j_per_k
         self.soc = self.mean_soc
+        self._watch()
 
 
 class TemperatureLimits:

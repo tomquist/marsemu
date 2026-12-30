@@ -575,6 +575,7 @@ class VenusBoard:
                                                                           capacity_ah=self.CAPACITY_AH,
                                                                           **self.PACK_KW)]
         self.pack = self.packs[0]
+        self.sim.add_battery(*self.packs)
         if len(self.packs) > self.MAX_PACKS:
             raise ValueError(f"{type(self).__name__} takes at most {self.MAX_PACKS} pack(s)")
         #: other things that move DC power into (+) or out of the pack: objects with ``dc_power``
@@ -731,7 +732,7 @@ class VenusBoard:
             "temp_c": round(self.pack.temp_c, 1),
             **({"packs": [{"soc": round(p.soc * 100, 2), "pack_v": round(p.voltage, 2), "i_a": round(p.current_a, 2),
                            "mos": m} for p, m in zip(self.packs, self.mos_all())]} if len(self.packs) > 1 else {}),
-            **self.sim.health(),
+            **self.sim.battery_status(), **self.sim.health(),
         }
 
 
