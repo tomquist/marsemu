@@ -14,8 +14,11 @@ def device(new=True, **cfg):
     write = f._ble_deliver
 
     def deliver(data, uuid):
-        got.append(bytes(data))
+        assert uuid == "ff01"
+        u.rx.clear()
         write(data, uuid)
+        assert bytes(data) in u.rx, "the MCU gets it"
+        got.append(bytes(data))
     f._ble_deliver = deliver
     for cmd in (*BLE_SERVICE, PRESET.strip()):
         f.on_tx(cmd + b"\r\n")
@@ -53,3 +56,24 @@ def test_a_device_that_does_not_take_it_is_asked_once():
     m, f, setup, got = device()
     m.advance(60)
     assert len(got) == 1 and not f.ble_connected and not setup.pending
+
+
+def test_the_setup_does_not_use_somebody_elses_connection():
+    m, f, setup, got = device()
+    while not f.ble_connected:
+        m.advance(0.1)
+    f.on_tx(b"AT+QBLEDISCONN\r\n")
+    assert not f.ble_connected and setup.pending
+    f.ble_connect()                             # another phone
+    m.advance(30)
+    assert f.ble_connected and not got and not setup.pending
+
+
+def test_the_setup_tries_again_when_the_connection_is_lost_before_the_command():
+    m, f, setup, got = device()
+    while not f.ble_connected:
+        m.advance(0.1)
+    f.ble_disconnect()
+    f.on_tx(b"AT+QBLEADVSTART\r\n")
+    m.advance(10)
+    assert len(got) == 1

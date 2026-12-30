@@ -55,30 +55,35 @@ class WifiSetup:
     def _ble_state(self, state: str) -> None:
         if state == "connected" and not self._linked:
             self.pending = False                # somebody else sees to the device
+        elif state == "disconnected":
+            self._linked = False
 
     def _wait(self, seconds: float):
         clock = self.module.m.clock
         end = clock.seconds + seconds
-        while self.pending and clock.seconds < end:
+        while self.pending and self._linked and clock.seconds < end:
             yield True
 
     def _steps(self):
         mod = self.module
         yield True
-        while self.pending and not mod.ble_adv:
-            yield True
-        if not self.pending:
-            return
-        self._linked = True
-        try:
+        while self.pending and not self._linked:        # (again if the connection was lost before the command)
+            while self.pending and not mod.ble_adv:
+                yield True
+            if not self.pending:
+                return
+            self._linked = True
             mod.ble_connect()
             yield from self._wait(self.LINKED_S)
-            if self.pending:
-                mod.ble_write(app_frame(SET_WIFI, "<.,.>".join(self._want()).encode("utf-8", "surrogateescape")))
-                yield from self._wait(self.REPLY_S)
-            if self.pending:
-                log.warning("the device did not take the Wi-Fi network %r over Bluetooth", self._want()[0])
-                self.pending = False
+            if self.pending and not self._linked:
+                yield True
+        if not self._linked:
+            return
+        if self.pending:
+            mod.ble_write(app_frame(SET_WIFI, "<.,.>".join(self._want()).encode("utf-8", "surrogateescape")))
+            yield from self._wait(self.REPLY_S)
+        if self.pending:
+            log.warning("the device did not take the Wi-Fi network %r over Bluetooth", self._want()[0])
+            self.pending = False
+        if self._linked:
             mod.ble_disconnect()
-        finally:
-            self._linked = False

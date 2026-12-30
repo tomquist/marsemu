@@ -297,6 +297,7 @@ class Fc41dFirmware(Fc41d):
             b._closed()
         for s in self.sockets.values():
             self.net.socket_close(s)
+        self.sockets.clear()
         self.lan.reset()
         self.ap.lost()
         self.brokers.clear()
@@ -447,6 +448,9 @@ class Fc41dFirmware(Fc41d):
     def see_QIOPEN(self, a):
         num = [int(x) if x.isdigit() else 0 for x in a[3:6]] + [0, 0, 0]
         s = Socket(int(a[0]), unq(a[1]).upper(), unq(a[2]) if len(a) > 2 else "", *num[:3])
+        old = self.sockets.get(s.sid)
+        if old is not None and (s.sid in self._tcp_of or old.kind != "TCP" and old.conn is not None):
+            return                              # still open: the module refuses, and keeps the old one
         self.sockets[s.sid] = s
         self.emit("tcp_open", s)
 

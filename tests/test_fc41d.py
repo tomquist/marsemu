@@ -945,3 +945,16 @@ def test_an_http_body_does_not_split_a_reply():
     m.advance(1)
     rx = bytes(u.rx)
     assert rx.index(b"c" * 1000) < rx.index(b"OK") < rx.index(b"+QHTTPURC")
+
+
+def test_a_wifi_network_with_other_than_ascii_characters():
+    name, password = "B\u00fcro \u2603", "gr\u00fc\u00df-gott"
+    m, f, u = module(ssid=name, password=password)
+    f.on_tx(f"AT+QSTAAPINFODEF={name},{password}\r\n".encode())
+    m.advance(10)
+    assert f.got_ip and f.cfg.stored == (name, password)
+    u.rx.clear()
+    f.on_tx(b"AT+QSTAAPINFODEF?\r\n")
+    assert f'"{name}"'.encode() in u.rx
+    f.on_tx("AT+QSTAAPINFODEF=EmuNet,\u00fc\u00fc\u00fc\u00fc\r\n".encode())      # 8 bytes: long enough
+    assert f.cfg.stored == ("EmuNet", "\u00fc" * 4)

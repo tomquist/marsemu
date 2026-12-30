@@ -823,7 +823,9 @@ class Fc41d(UartDevice):
         need(mode == "set", "only with a network")
         need(args[0] and len(args) <= 2, "bad arguments")
         need(len(args) < 2 or 8 <= len(unq(args[1])) <= 64, "a Wi-Fi password has 8 to 64 characters")
-        self.joining = unq(args[0]), unq(args[1]) if len(args) > 1 else ""
+        # (the command is Latin-1 text here, one character per byte)
+        ssid, password = unq(args[0]), unq(args[1]) if len(args) > 1 else ""
+        self.joining = tuple(x.encode("latin1").decode("utf-8", "surrogateescape") for x in (ssid, password))
         self.emit("wifi_config", *self.joining)
         log.info("firmware configured Wi-Fi: ssid=%r", self.joining[0])
         self.ok()
@@ -836,7 +838,7 @@ class Fc41d(UartDevice):
     def at_QSTAAPINFODEF(self, mode, args):
         if mode != "set":
             if self.stored:
-                ssid, password = self.stored
+                ssid, password = (x.encode("utf-8", "surrogateescape").decode("latin1") for x in self.stored)
                 hidden = self.cfg.version[-12:] >= "202512"     # (when that began is not known: 202409090159 shows it)
                 self.line(f'+QSTAAPINFODEF: "{ssid}","{"********" if hidden else password}"')
             self.ok()

@@ -512,3 +512,32 @@ def test_http_server():
     assert conn.closed
 
 
+def test_a_connection_number_in_use_keeps_its_connection():
+    from marsemu.fc41d.firmware import Fc41dFirmware
+    f = Fc41dFirmware.__new__(Fc41dFirmware)
+    f.sockets, f._tcp_of, f.emit = {}, {}, lambda *a: None
+    f.see_QIOPEN(["0", '"TCP"', '"192.0.2.1"', "80", "0", "1"])
+    first = f.sockets[0]
+    f._tcp_of[0] = object()
+    f.see_QIOPEN(["0", '"TCP"', '"192.0.2.2"', "81", "0", "1"])
+    assert f.sockets[0] is first
+    del f._tcp_of[0]                            # closed, or it never opened
+    f.see_QIOPEN(["0", '"TCP"', '"192.0.2.2"', "81", "0", "1"])
+    assert f.sockets[0].port == 81
+    f.see_QIOPEN(["1", '"UDP SERVICE"', '"192.0.2.1"', "0", "9000", "1"])
+    f.sockets[1].conn = object()
+    f.see_QIOPEN(["1", '"UDP SERVICE"', '"192.0.2.1"', "0", "9001", "1"])
+    assert f.sockets[1].local_port == 9000
+
+
+@pytest.mark.parametrize("record,stored", [({}, None), ({"new": False}, ("EmuNet", "emulator"))])
+def test_a_stored_network_is_kept_also_when_it_is_the_default(tmp_path, record, stored):
+    import json
+    from types import SimpleNamespace
+    from marsemu.emulator import Emulator
+    path = tmp_path / "fc41d.json"
+    path.write_text(json.dumps({"ssid": "EmuNet", "password": "emulator", **record}))
+    cfg = Fc41dConfig(ssid="Other", password="other-network")
+    before = cfg.stored
+    Emulator._read_module_state(SimpleNamespace(_paths=lambda: (None, str(path))), cfg)
+    assert cfg.stored == (stored or before)

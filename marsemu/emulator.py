@@ -451,8 +451,8 @@ class Emulator:
             st = json.load(open(mod_path))
             self._module_certs = {k: bytes.fromhex(v) for k, v in st.get("certs", {}).items()}
             wifi = st.get("ssid"), st.get("password", "")
-            # (older versions saved the default network too)
-            if wifi[0] is not None and wifi != (Fc41dConfig.ssid, Fc41dConfig.password):
+            # (older versions, whose files have no "new", saved the default network without being told to)
+            if wifi[0] is not None and ("new" in st or wifi != (Fc41dConfig.ssid, Fc41dConfig.password)):
                 config.stored = wifi
             new = new or st.get("new", False)
         return new

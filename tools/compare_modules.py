@@ -171,13 +171,13 @@ def packet_loss(d):
 def wifi_10s(d):
     """the access point is gone for 10 s"""
     d.m.wifi_disconnect()
-    return 10, d.m._wifi_connected
+    return 10, d.m.wifi_restore
 
 
 def wifi_70s(d):
     """the access point is gone for 70 s"""
     d.m.wifi_disconnect()
-    return 70, d.m._wifi_connected
+    return 70, d.m.wifi_restore
 
 
 def module_restarts(d):
