@@ -414,10 +414,9 @@ then reads 0 A: how the real board feeds it is not known.
 
 At the ends of the battery the cell voltage runs away: up to 4.5 V at 3 % past
 full, down to 1.5 V at 2 % past empty (estimated slopes), so the cut-off
-voltages can be reached. After that the pack takes or gives nothing. The Venus E 3.0, D, A, C/E and the
-Jupiter do the same. The Venus E Mini's pack keeps the older behaviour (voltage
-and SOC stop at 0 and 100 % while current still flows); `LfpPack(runaway=True)`
-turns it on there, `runaway=False` off elsewhere.
+voltages can be reached. After that the pack takes or gives nothing. The other
+devices' packs do the same; `LfpPack(runaway=False)` turns it off (voltage and
+SOC then stop at 0 and 100 % while current still flows).
 
 The front end also protects the pack by itself, with the thresholds and delays
 the firmware writes to it: cell voltage, temperature and current limits open the

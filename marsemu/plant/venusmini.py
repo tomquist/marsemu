@@ -312,7 +312,10 @@ class MiniInverter(MiniBoard):
         self.dc_power = 0.0          # + = into the battery
         self.connected = False
         self._connect_at: Optional[float] = None
-        self.enabled: Callable[[], bool] = lambda: True
+        #: whether the battery side takes part, for a power (W, + = discharge)
+        self.enabled: Callable[[float], bool] = lambda w: True
+        #: whether the battery side can carry a power at all (its switches and cells)
+        self.conducts: Callable[[float], bool] = lambda w: True
         #: the battery side's power limits, applied to the target (W, + = discharge)
         self.dc_limit: Callable[[float], float] = lambda w: w
         self.temp_c = self.stage.ambient_c
@@ -386,7 +389,8 @@ class MiniInverter(MiniBoard):
     # ------------------------------------------------------------- dynamics
     def step(self, now: float, dt: float) -> None:
         st = self.stage
-        target = self.dc_limit(self.target()) if self.enabled() else 0.0
+        target = self.target()
+        target = self.dc_limit(target) if self.enabled(target) else 0.0
         if target != self.reference:
             for cb in self.on_reference:
                 cb(self.target(), target)
@@ -403,7 +407,9 @@ class MiniInverter(MiniBoard):
         goal = target if self.connected else 0.0
         step = st.slew_w_per_s * dt
         self.ac_power += max(-step, min(step, goal - self.ac_power))
-        losses = (st.loss_fixed_w + st.loss_quadratic * self.ac_power ** 2 + st.standby_w) if self.connected else 0.0
+        if not self.conducts(self.ac_power):          # no battery behind it: the power ends at once
+            self.ac_power, self.connected, self._connect_at = 0.0, False, None
+        losses = st.standby_w + (st.loss_fixed_w + st.loss_quadratic * self.ac_power ** 2 if self.connected else 0.0)
         self.dc_power = -self.ac_power - losses
         self.temp_c += dt * (st.ambient_c + losses * 0.05 - self.temp_c) / 300.0
 
@@ -752,6 +758,8 @@ class VenusMini:
             slice_s = 0.005 if micro is None else 0.002
         self.sim = CoSim(slice_s=slice_s, realtime=realtime)
         self.pack = pack or LfpPack(cells_n=CELLS, capacity_ah=CAPACITY_AH)
+        if self.pack.runaway is None:
+            self.pack.runaway = True
         if all(c.r_ohm == 0.0008 for c in self.pack.cells) and self.pack.capacity_ah == CAPACITY_AH:
             # two large cells (unless given their own): lower resistance than
             # the 100 Ah default, about 12 kg
@@ -781,6 +789,7 @@ class VenusMini:
             self.micro = self.inverter = MiniInverter(self.control, self.sim, stage, limits)
             self.dcdc = MiniDcdc(self.control, self.pack, ambient_c=stage.ambient_c)
             self.inverter.enabled = self._battery_allows
+            self.inverter.conducts = self._battery_conducts
             self.inverter.dc_limit = self.dcdc.limit
         #: the control's own view, from its last ``cd=01`` report (SOC in %, battery W)
         self.reported: Dict[str, float] = {}
@@ -798,19 +807,27 @@ class VenusMini:
         except (KeyError, ValueError):
             pass
 
-    def _battery_allows(self) -> bool:
-        """The DC/DC carries power while the control has it on and allows the
-        direction (0x90 words 1 and 2: the control's BMS clears them at its
-        depth of discharge and at the end of charge); the cells' hard limits
-        stop it otherwise."""
-        if not self.dcdc.on:
-            return False
-        t = self.inverter.target()
-        if t > 0 and (not self.dcdc.discharge_allowed or self.pack.min_cell_v() <= 2.5):
+    #: the DC bus is this many times the battery (estimated, see :mod:`~marsemu.plant.miniboards`), and
+    #: below 360 V the inverter's firmware stops feeding in.  When it starts again is not known: 10 V up
+    BUS_RATIO, BUS_LOW_V, BUS_RELEASE_V = 60.0, 360.0, 370.0
+    _bus_low = False
+
+    def _battery_allows(self, t: float) -> bool:
+        """The DC/DC carries ``t`` W (+ = discharge) while the control has it on
+        and allows the direction (0x90 words 1 and 2: the control's BMS clears
+        them at its depth of discharge and at the end of charge), and the bus
+        and the cells are within their limits."""
+        bus = self.BUS_RATIO * self.pack.voltage
+        self._bus_low = bus < (self.BUS_RELEASE_V if self._bus_low else self.BUS_LOW_V)
+        if t > 0 and (not self.dcdc.discharge_allowed or self._bus_low or self.pack.min_cell_v() <= 2.5):
             return False
         if t < 0 and (not self.dcdc.charge_allowed or self.pack.max_cell_v() >= 3.65):
             return False
-        return True
+        return self._battery_conducts(t)
+
+    def _battery_conducts(self, t: float) -> bool:
+        """The DC/DC is on, and the cells give (``t`` > 0 W) or take (< 0) current."""
+        return self.dcdc.on and (t <= 0 or self.pack.can_discharge) and (t >= 0 or self.pack.can_charge)
 
     def _tick(self, now: float, dt: float) -> None:
         self._acc += dt
