@@ -152,11 +152,11 @@ def test_reset_cause_flags(build, csr, rmvf):
     assert flags() == PIN | POR
     m.bus.write(csr, 1 << rmvf)
     assert flags() == 0
-    m.bus.write(0x40003004, 0)                         # the watchdog: 4 * 16 / 40 kHz
+    m.bus.write(0x40003004, 0)                         # the watchdog: 4 * 16 / 40 kHz (G4: 32 kHz)
     m.bus.write(0x40003008, 15)
     m.bus.write(0x40003000, 0xAAAA)                    # else the first period counts from 0xFFF
     m.bus.write(0x40003000, 0xCCCC)
-    m.run(seconds=0.002)
+    m.run(seconds=0.0021)
     assert m.last_reset == "IWDG" and flags() == PIN | IWDG
     system_reset("SYSRESETREQ")
     assert flags() == PIN | IWDG | SFT                 # not removed: still there

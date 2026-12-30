@@ -751,6 +751,7 @@ class VenusMini:
                  limits: Optional[MiniLimits] = None, control_kwargs: Optional[dict] = None,
                  slice_s: Optional[float] = None, realtime: bool = False, micro=None, dcdc=None,
                  board_kwargs: Optional[dict] = None, **_ignored):
+        from .. import emulator
         from ..emulator import Emulator
         if (micro is None) != (dcdc is None):
             raise ValueError("the Mini's inverter and DC/DC firmware run together: give both images or neither")
@@ -782,8 +783,10 @@ class VenusMini:
         #: both boards' firmware on the power-stage model, or None with the protocol models
         self.power: Optional[MiniPower] = None
         if micro is not None:
-            self.power = MiniPower(self.control, self.sim, self.pack, micro, dcdc, stage=stage, limits=limits,
-                                   **(board_kwargs or {}))
+            boards = dict(board_kwargs or {})
+            for k in ("inverter_kwargs", "dcdc_kwargs"):        # as strict as the control board
+                boards[k] = emulator.board_kwargs(control_kwargs, boards.get(k), "aux-g4")
+            self.power = MiniPower(self.control, self.sim, self.pack, micro, dcdc, stage=stage, limits=limits, **boards)
             self.micro = self.inverter = self.power.inverter
             self.dcdc = self.power.dcdc
         else:

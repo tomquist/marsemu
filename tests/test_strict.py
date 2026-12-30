@@ -160,11 +160,10 @@ def test_a_violation_takes_the_place_of_a_note():
     assert [(v["text"], v["note"], v["count"]) for v in m.violations()] == [("wrong", False, 2)]
 
 
-def test_strict_mode_is_for_the_n32g45x():
+def test_a_board_without_strict_mode_says_which_have_one():
     from marsemu.emulator import Emulator
-    for profile in ("venus", "hmi"):
-        with pytest.raises(ValueError, match="N32G45x"):
-            Emulator(b"\0" * 1024, profile=profile, strict=True)
+    with pytest.raises(ValueError, match="N32G45x, STM32G4 and STM32F0"):
+        Emulator(b"\0" * 1024, profile="hmi", strict=True)
 
 
 def test_a_converter_needs_its_references(b2500_bench):

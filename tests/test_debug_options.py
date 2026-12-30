@@ -227,14 +227,14 @@ def test_only_strict_boards_count_as_checked(strict):
 
 
 def test_boards_without_a_strict_mode_run_without_it():
-    from marsemu.core.strict import NotSupported
+    from marsemu.core.strict import CLOCK_MAPS, NotSupported
     from marsemu.emulator import PROFILES, Emulator
     for name, p in PROFILES.items():
         if p.soc == "f2803x":
             continue
-        assert Emulator(image(SPIN), profile=name).machine.strict is (p.soc == "n32g45x"), name
+        assert Emulator(image(SPIN), profile=name).machine.strict is (p.soc in CLOCK_MAPS), name
         assert not Emulator(image(SPIN), profile=name, strict=False).machine.strict
-        if p.soc != "n32g45x":
+        if p.soc not in CLOCK_MAPS:
             with pytest.raises(NotSupported):
                 Emulator(image(SPIN), profile=name, strict=True)
 

@@ -91,7 +91,13 @@ class Rcc(Base):
     clock tree set here decides about the APB prescalers only, and in strict mode it is
     checked against the time base and the chip's limits."""
 
+    #: which :data:`marsemu.core.strict.CLOCK_MAPS` it has
+    PART = "n32g45x"
     CFG_RESET = 0x20000000
+    #: offset of the register that chooses the system clock, and what its values stand for
+    CFG, SYSCLK = 0x04, ("HSI", "HSE", "PLL", "")
+    #: how the vendor calls the registers that the backup domain hangs on
+    BDCR_NAME, BACKUP_LOCK = "BDCTRL", "PWR_CTRL.DBKP"
     #: frequency of the board's crystal
     hse_hz = 8_000_000
     #: oscillator -> register, its enable and ready bits there, and the bit of its ready flag in CLKINT
@@ -112,10 +118,10 @@ class Rcc(Base):
 
     def reset(self):
         # the reset flags in CTRLSTS survive a system reset until RMRSTF removes them; power-on sets PIN and POR
-        before = getattr(self, "regs", {}).get(0x24)
+        before = getattr(self, "regs", {}).get(self.CSR)
         flags = 0x0C000000 if before is None else before & 0xFFF80000
         super().reset()
-        self.regs.update({0x00: 0x83, 0x04: self.CFG_RESET, 0x14: 0x14, 0x24: flags | 3, 0x2C: 0x3800, 0x30: 0x3840})
+        self.regs.update(self._reset_values(flags))
         for ev in (*self._starting.values(), self._late):
             if ev:
                 ev.cancel()
@@ -124,6 +130,9 @@ class Rcc(Base):
             w(None, 0, 0)
         if self.m.strict:
             self._check_clocks()
+
+    def _reset_values(self, flags: int) -> Dict[int, int]:
+        return {0x00: 0x83, 0x04: self.CFG_RESET, 0x14: 0x14, 0x24: flags | 3, 0x2C: 0x3800, 0x30: 0x3840}
 
     def level(self):
         return {"RCC": bool(self.regs.get(0x08, 0) & 0x1F)}
@@ -143,15 +152,17 @@ class Rcc(Base):
             v = v & ~0xC | (old & 0xC if self.m.strict else (v & 3) << 2)
         elif off == 0x08:  # CLKINT: enable bits, flags and the bits that clear them
             v = v & 0x1F00 | old & 0xFF & ~(v >> 16)
+        self._store(off, old, v)
+
+    def _store(self, off: int, old: int, v: int) -> None:
         self.regs[off] = v
         for w in self.watchers:
             w(off, old, v)
-        if off in (0x00, 0x20, 0x24) and v & ~old:
-            for name, (reg, _, ready, _) in self.SOURCES.items():
-                if reg == off and v & ~old & 1 << ready:
-                    self._interrupt(name)
-        if off <= 0x04 and self.m.strict:
-            if off == 0x04:
+        for name, (reg, _, ready, _) in self.SOURCES.items():
+            if reg == off and v & ~old & 1 << ready:
+                self._interrupt(name)
+        if off in (0x00, self.CFG) and self.m.strict:
+            if off == self.CFG:
                 self._switch(asked=True)
             self._check_clocks()
 
@@ -170,12 +181,15 @@ class Rcc(Base):
                 ev = self._starting.pop(name, None)
                 if ev:
                     ev.cancel()
-            elif self.m.strict and name == "PLL" and not v >> self.SOURCES[self._pll_source()][2] & 1:
+            elif self.m.strict and name == "PLL" and not (self._pll_source() and
+                                                          v >> self.SOURCES[self._pll_source()][2] & 1):
                 # without its input it does not lock, or loses the lock
                 ev = self._starting.pop(name, None)
                 if ev:
                     ev.cancel()
-                if not (v >> self.SOURCES[self._pll_source()][1] | old >> enable) & 1:
+                if not self._pll_source():
+                    self._report("PLL turned on without a source")
+                elif not (v >> self.SOURCES[self._pll_source()][1] | old >> enable) & 1:
                     self._report(f"PLL turned on while its source, the {self._pll_source()}, is off")
             elif old >> flag & 1 or not self.m.strict or name not in self.START_US:
                 v |= 1 << flag
@@ -232,28 +246,26 @@ class Rcc(Base):
 
     def _switch(self, asked: bool = False) -> None:
         """The system clock changes over once the source it is to come from is ready."""
-        cfg = self.regs.get(0x04, 0)
+        cfg = self.regs.get(self.CFG, 0)
         want = cfg & 3
         if want == cfg >> 2 & 3:
             return
-        name = ("HSI", "HSE", "PLL", "")[want]
+        name = self.SYSCLK[want]
         if name and self._on(name):
-            self.regs[0x04] = cfg & ~0xC | want << 2
+            self.regs[self.CFG] = cfg & ~0xC | want << 2
         elif asked and name and self._on(name, ready=False):
             self._report(f"system clock switched to the {name} before it is ready: the chip does it later", note=True)
         elif asked:
-            self._report(f"system clock switched to the {name}, which is off" if name else "SCLKSW set to 3")
+            self._report(f"system clock switched to the {name}, which is off" if name else
+                         f"{self.SW_NAME} set to {want}")
+
+    #: the manual's name of the clock selection in CFG
+    SW_NAME = "SCLKSW"
 
     def _refuse(self, off: int, old: int, v: int) -> int:
         """What the chip makes of a write of ``v``: bits in use keep their value."""
-        cfg = self.regs.get(0x04, 0)
         if off == 0x00:
-            used = {0: ("HSI",), 1: ("HSE",), 2: ("PLL", self._pll_source())}.get(cfg >> 2 & 3, ())
-            for name in used:
-                bit = 1 << self.SOURCES[name][1]
-                if not v & bit:
-                    self._report(f"{name} turned off while the system clock comes from it")
-                    v |= bit
+            v = self._keep_used(v)
             if old & v & 1 << 16 and (old ^ v) & 1 << 18:
                 self._report("HSE bypass changed while the HSE is on")
                 v ^= 1 << 18
@@ -262,21 +274,34 @@ class Rcc(Base):
                 self._report("PLL factor or source changed while the PLL is on")
                 v = v & ~0x083F0000 | old & 0x083F0000
         elif off == 0x20:
-            keep = 0
-            if (old ^ v) & 0x8305 and not self.m.bus.get("PWR").backup_open():
-                self._report("RCC BDCTRL written while the backup domain is protected (PWR_CTRL.DBKP)")
-                keep = 0x8305
-            elif old & 0x300 and (old ^ v) & 0x300 and not v & 1 << 16:
-                if v & 0x300:
-                    self._report("RTC clock source changed without a reset of the backup domain")
-                else:                           # the vendor's library clears it before it sets it, often to the same
-                    self.m.violation("clock", "rtcsel-cleared", "RCC BDCTRL: the RTC's clock source can't be cleared "
-                                     "without a reset of the backup domain: it stays", note=True)
-                keep = 0x300
-            v = v & ~keep | old & keep
+            v = self._refuse_backup(old, v, 0x8305)
         elif off == 0x24 and self.m.bus.get("IWDG").started:
             v |= 1                              # the watchdog keeps the LSI on
         return v
+
+    def _keep_used(self, v: int) -> int:
+        """A write of ``v`` to the control register: what the system clock comes from stays on."""
+        name = self.SYSCLK[self.regs.get(self.CFG, 0) >> 2 & 3]
+        for name in (name, self._pll_source() if name == "PLL" else ""):
+            if name and self.SOURCES[name][0] == 0x00 and not v & 1 << self.SOURCES[name][1]:
+                self._report(f"{name} turned off while the system clock comes from it")
+                v |= 1 << self.SOURCES[name][1]
+        return v
+
+    def _refuse_backup(self, old: int, v: int, bits: int) -> int:
+        """A write of ``v`` to the backup domain control register, whose ``bits`` are protected."""
+        keep, name = 0, "RCC " + self.BDCR_NAME
+        if (old ^ v) & bits and not self.m.bus.get("PWR").backup_open():
+            self._report(f"{name} written while the backup domain is protected ({self.BACKUP_LOCK})")
+            keep = bits
+        elif old & 0x300 and (old ^ v) & 0x300 and not v & 1 << 16:
+            if v & 0x300:
+                self._report("RTC clock source changed without a reset of the backup domain")
+            else:                               # the vendor's library clears it before it sets it, often to the same
+                self.m.violation("clock", "rtcsel-cleared", f"{name}: the RTC's clock source can't be cleared "
+                                 "without a reset of the backup domain: it stays", note=True)
+            keep = 0x300
+        return v & ~keep | old & keep
 
     def _check_clocks(self) -> None:
         sys, hclk, pclk1, pclk2 = self.clocks()
@@ -285,6 +310,10 @@ class Rcc(Base):
                 self._report(f"{name} is {hz / 1e6:g} MHz, above its limit of {most} MHz")
         if self.regs.get(0x04, 0) >> 2 & 3 == 2 and sys < 32e6:
             self._report(f"the PLL makes {sys / 1e6:g} MHz: it can make 32 to 144 MHz")
+        self._judge_rate()
+
+    def _judge_rate(self) -> None:
+        """Compare the clock with the time base, now or once the firmware had time to set it up."""
         if self._in_time():
             if self._late:
                 self._late.cancel()
@@ -446,6 +475,10 @@ class FlashChecks(Base):
                             self.m.flash[start:off] + value.to_bytes(size, "little"))
         return refused
 
+    def takes_option(self, addr: int) -> bool:
+        """Strict mode: whether a store to ``addr``, in system memory, programs an option byte."""
+        return False
+
     def _writable(self, off: int, old: bytes, value: int) -> bool:
         """Manual, FLASH_STS.PGERR and FLASH_CTRL.SMPSEL: only an erased location
         can be written, or with SMPSEL the same value again."""
@@ -476,6 +509,10 @@ class FlashChecks(Base):
 class FlashCtl(FlashChecks):
     PAGE = 0x800
     SMPSEL = 1 << 8
+
+    def takes_option(self, addr: int) -> bool:
+        """With OPTPG and OPTWRE set (vendor's n32g45x.h)."""
+        return 0x1FFFF800 <= addr < 0x1FFFF820 and self.regs.get(0x10, 0) & 0x210 == 0x210
 
     def reset(self):
         super().reset()
@@ -879,7 +916,7 @@ class Usart(Base):
         36 MHz on APB1 with HCLK 144 MHz and APB1 = HCLK/4."""
         rcc = self.m.bus.peripherals.get("RCC")
         if type(rcc) is not Rcc:        # the STM32 builds reuse this class on their own clock tree
-            return self.m.clock.hz // self.pclk_div
+            return self.m.clock.hz // (rcc.apb_div(self.name) if isinstance(rcc, Rcc) else self.pclk_div)
         ppre = (rcc.regs.get(0x04, 0) >> (11 if self.name in self.APB2_UARTS else 8)) & 7
         return self.m.clock.hz // (1 if ppre < 4 else 2 << (ppre - 4))
 
@@ -1328,7 +1365,7 @@ class DmaChannel:
     def _write(self, addr: int, data: bytes) -> bool:
         """Store ``data``; False if the transfer ends here."""
         try:
-            if self.dma.m.strict and not self.dma.m.is_ram(addr, len(data)):
+            if self.dma.m.strict and not self.dma.m.is_ram(addr, len(data), dma=True):
                 raise ValueError(addr)
             self.dma.m.write(addr, data)
         except Exception:                                       # noqa: BLE001 - UcError, or ours
@@ -1468,7 +1505,7 @@ class DmaChannel:
             if self.total:
                 self._copy()
             return
-        if owner is None or self.dma.N32 and not self._served(owner):
+        if owner is None or not (self._served(owner) if self.dma.N32 else self.dma.reaches(self, owner)):
             return
         self.owner = owner
         if cfg & 0x10:  # memory -> peripheral
@@ -1744,9 +1781,9 @@ class Dma(Base):
     def write32(self, off, v):
         if off == 0x04:  # INTCLR
             # a channel's global bit clears its other flags too, and the global flag
-            # follows them (from memory of the STM32 manuals, same INTCLR layout; the N32's
+            # follows them (RM0440, 13.6.2, same INTCLR layout; the N32's
             # manual says of the global bit only that it clears the global flag)
-            if self.m.strict:
+            if self.m.strict and self.N32:
                 g = v & 0x11111111
                 if self.regs.get(0x00, 0) & 0xEEEEEEEE & g * 0xF & ~v:
                     self.m.violation("dma", self.name + " global clear", f"{self.name}: flags cleared with the global bit "
@@ -1893,7 +1930,7 @@ class Timer(Base):
         with HCLK 144 MHz and APB1 = HCLK/4."""
         rcc = self.m.bus.peripherals.get("RCC")
         if type(rcc) is not Rcc:        # the STM32 builds reuse these timers on their own clock tree
-            return 1
+            return rcc.timer_div(self.name) if isinstance(rcc, Rcc) else 1
         cfg = rcc.regs.get(0x04, 0)
         if self.name in self.APB2_TIMERS and rcc.regs.get(0x2C, 0) & 1 << 29:      # TIMCLKSEL: from SYSCLK
             return 1
@@ -3537,9 +3574,11 @@ class Spi(Base):
         """Core cycles per frame, from CTRL1.BR and the N32's APB prescaler."""
         rcc = self.m.bus.peripherals.get("RCC")
         div = 2 << ((self.regs.get(0x00, 0) >> 3) & 7)
-        if type(rcc) is Rcc:            # the STM32 builds' APBs run undivided
+        if type(rcc) is Rcc:
             ppre = (rcc.regs.get(0x04, 0) >> (11 if self.name in self.APB2_SPIS else 8)) & 7
             div *= 1 if ppre < 4 else 2 << (ppre - 4)
+        elif isinstance(rcc, Rcc):      # the STM32 builds
+            div *= rcc.apb_div(self.name)
         return (16 if self._wide else 8) * div
 
     def level(self):
@@ -3871,13 +3910,21 @@ class Rtc(Base):
     def backup_reset(self) -> None:
         # the calendar runs on: the emulated device's RTC is set from the start
         self.reset()
+        if self.m.strict:
+            self.power_on()
+
+    def power_on(self) -> None:
+        """Strict mode: a calendar that has never been set."""
+        self.epoch, self.offset = _dt.datetime(2000, 1, 1), -self.m.clock.seconds
 
     def now(self) -> _dt.datetime:
         return self.epoch + _dt.timedelta(seconds=self.m.clock.seconds + self.offset)
 
     def world_time(self) -> _dt.datetime:
         """What the servers on the network take for the time."""
-        return self.now()
+        if not self.m.strict:
+            return self.now()
+        return self._started + _dt.timedelta(seconds=self.m.clock.seconds)
 
     def _to_exti(self, line: int) -> None:
         self.m.bus.get("EXTI").trigger(line)
@@ -4061,22 +4108,12 @@ class RtcN32(Rtc):
         super().system_reset(why)
         self._resync()
 
-    def backup_reset(self) -> None:
-        super().backup_reset()
-        if self.m.strict:
-            self.power_on()
-
     # -- clock
     #: the calendar counts from here (seconds of the machine's clock)
     _t0 = 0.0
 
     def now(self) -> _dt.datetime:
         return self.epoch + _dt.timedelta(seconds=(self.m.clock.seconds - self._t0) * self.rate + self.offset)
-
-    def world_time(self) -> _dt.datetime:
-        if not self.m.strict:
-            return self.now()
-        return self._started + _dt.timedelta(seconds=self.m.clock.seconds)
 
     def _set_rate(self, rate: float) -> None:
         t = self.m.clock.seconds

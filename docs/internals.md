@@ -72,12 +72,11 @@ when the APB is divided; on the STM32 always counting up; the UARTs' baud rates 
 APB clocks), timer-triggered ADC sequences (HRTIM too on the STM32G4), I2C state
 machines with pluggable slaves (on the STM32s a transfer takes no time), CAN/FDCAN,
 CORDIC, flash with persistence, IWDG resets, an RTC on virtual time with alarms and wake-up timer (24-hour
-format only; sub-second alarms not modelled; on the STM32 the alarms' mask bits
-and init mode are from memory of its manuals). The N32G45x's RTC
+format only; sub-second alarms not modelled; on the STM32 the RTC keeps
+time whatever the prescaler). The N32G45x's RTC
 runs at the rate its clock source and prescaler give. After a
 watchdog or software reset the RCC's status register shows the cause next to
-the pin flag, and no power-on (on the STM32 from memory of its
-manuals); the B2500 HMJ-2 checks its watchdog flag at every start.
+the pin flag, and no power-on; the B2500 HMJ-2 checks its watchdog flag at every start.
 The watchdog's first period counts from 0xFFF unless the firmware feeds it before
 the start, and a new reload value counts from the next feed. It runs from the
 low-speed oscillator, 40 kHz here, which may be anything from 30 to 60 kHz on an
@@ -135,7 +134,7 @@ How exact the DMA, the ADC and the serial blocks are:
 * **UART transmit**: a byte takes its time on the line and arrives at the other end
   when its frame ends. TXE is set while the data register (the 8-byte FIFO of the newer
   STM32 USARTs in FIFO mode) has room, TC once the line is quiet; on the N32G45x a write
-  clears TC only after a read of the status that showed it, and word length, parity and stop
+  clears TC only after a read of the status that showed it. Word length, parity and stop
   bits count for the length of a frame (parity itself is not computed). With DMA the other
   end gets the block when its last byte has left; a stopped channel still sends the
   byte it is at. A loop outside interrupt handlers that does nothing but wait for the
@@ -188,7 +187,7 @@ accesses by DMA and debuggers.
 
 Programming and erasing the MCU's flash takes the datasheet's typical time (N32G452:
 0.112 ms for 32 bits, 2 ms for a page of 2 KB; STM32G474: 0.0817 ms for 64 bits, 22 ms;
-STM32F030: 0.0535 ms for 16 bits, 30 ms), with `--worn-flash` the longest (N32: 0.225 and
+STM32F070: 0.0535 ms for 16 bits, 30 ms), with `--worn-flash` the longest (N32: 0.225 and
 20 ms). Meanwhile the CPU stands still if its code is in that flash (on the G4: in
 that bank): no interrupt is served, while DMA, timers and the serial ports go on, so
 bytes that nobody fetches can be lost (`--strict`). Code in RAM runs on and sees the
@@ -200,9 +199,10 @@ the flash and start again on it to see whether a firmware survives that.
 
 ### Strict mode
 
-On the N32G45x boards marsemu refuses what the chip refuses, by default. `--lenient`
+On the N32G45x, STM32G4 and STM32F0 boards marsemu refuses what the chip refuses, by default. `--lenient`
 (`Emulator(..., strict=False)`) lets a firmware get as far as possible instead, so one can run here and
-fail on the device; the other boards (STM32, C2000) have only that. `--strict` (`strict=True`) is an error on those.
+fail on the device; the other boards (C2000) have only that. `--strict` (`strict=True`) is an error on those.
+The list below is the N32G45x's; what differs on the STM32 is [after it](#strict-mode-on-the-stm32).
 Strict mode lists what it refused (`machine.violations()`; on the command line at
 exit, with exit code 3; a whole device with a halted MCU still exits with 1):
 
@@ -294,8 +294,39 @@ B2500's board, a slave that holds SDA low after
 a transfer the MCU broke off, the format of what a UART receives (parity, framing and noise errors), a UART's
 transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
 everything the plant models simplify. On
-a whole device the battery boards (N32G45x) are as strict as the control board, and the list names the board
-(`sim.violations()` once the device is closed), and what damaged the battery's cells ([devices](devices.md)); inverter, DC/DC and MPPT boards have no strict mode.
+a whole device the battery, inverter and DC/DC boards are as strict as the control board, and the list names the board
+(`sim.violations()` once the device is closed), and what damaged the battery's cells ([devices](devices.md)); the MPPT
+board (C2000) has no strict mode.
+
+### Strict mode on the STM32
+
+The Venus C/E control board, the inverter boards of the Venus D and E 3.0 and both power boards of the Venus E Mini
+(STM32G4, RM0440), and the CT002 and CT003 (STM32F0, RM0360). Memory, faults, clocks, the RTC's keys, serial
+ports and SPI follow the rules above; different are:
+
+* *memory*: the G4 has 128 KB, the last 32 KB also as CCM SRAM at 0x10000000, which the DMA
+  does not reach there; the F0 has 16 KB. `SYSCFG_CFGR1.MEM_MODE` of the F0 puts the SRAM at address 0 (always, not
+  only in strict mode): its Cortex-M0 has no VTOR and finds its vectors there.
+* *Cortex-M0*: any unaligned word or halfword access is a fault.
+* *clocks*: the G4's limits are 150 MHz, 170 with the boost mode and 26 in the low voltage range, the
+  F0's 48 MHz. The PLL's oscillator has limits, too, and the flash needs its wait states. HCLK has to be the 170 or 48 MHz
+  marsemu runs at. Baud rates and timers follow the APB dividers and the clock selections in `RCC_CCIPR` and `CFGR3`.
+* *flash*: the G4 programs doublewords: two word stores in turn, the first of which waits for the second.
+  Other stores, an erase with old error flags and one with other modes on set the error flags; a wrong key is a bus error.
+  The F0 programs halfwords. A store through a null pointer, which the flash at address 0 refuses, is a
+  note: the CAN driver of the G4 firmwares makes one at each start.
+* *serial ports*: baud rate, frame format, oversampling and FIFO mode change only while the port is off.
+* *dma*: a channel gets the requests that DMAMUX (G4) or the fixed table with `SYSCFG_CFGR1` (F0) lead to it. All but
+  its enable and interrupt bits stays as it is while it is on. A serial block or ADC served at the pace of a timer is a note.
+* *adc*: the G4's needs its voltage regulator for 20 µs, then a clock of at most 60 MHz (F0: 14 MHz); it is ready, and its
+  calibration ends, after the datasheet's times. Enabled without a calibration is a note.
+  Listed is a change of the sequence or sample times during conversions.
+* *I2C*: a start needs `PE`; `TIMINGR` is fixed while it is on and must not make more than 1 MHz.
+* *fdcan*: its set-up needs `INIT` and `CCE`, and no frame is sent during it; it needs a kernel clock.
+
+Not covered here: the G4's timers beyond what the N32's rules say, write protection and
+the option bytes' effects, the ECC, how the bit rate of the FDCAN fits the other nodes, the clock of the I2C against
+its set-up and hold times, comparators, operational amplifiers and DACs, and the HRTIM's faults.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)
 
@@ -488,7 +519,7 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
 * Outside strict mode, flash operations that the chip refuses are carried out, with one
   warning each in the log: a store or an erase while the flash is locked, a store without
   the program bit or of the wrong size, or over a cell that was not erased (a wild pointer,
-  usually). The rules are from the N32G45x's manual, for the STM32s from memory of theirs.
+  usually). The rules are from the manuals of the chips.
 * N32G45x: the low-power modes (STOP, STANDBY) are plain sleep; the LSE is ready at
   once (2 s on a device); the LSI cannot be measured with TIM5; a pin's own output or
   pull makes no EXTI edge; SAC, RNGC and the comparators' filter have no model; code

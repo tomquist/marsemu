@@ -387,6 +387,7 @@
 "DMA1_CH4": 14,
 "DMA1_CH5": 15,
 "DMA1_CH6": 16,
+"DMA1_CH7": 17,
 "DMA1_CH8": 96
 },
 "regs": {
@@ -429,7 +430,6 @@
 "DMA2": {
 "base": 1073873920,
 "irqs": {
-"DMA1_CH7": 17,
 "DMA2_CH1": 56,
 "DMA2_CH2": 57,
 "DMA2_CH3": 58,
@@ -1133,7 +1133,9 @@
 },
 "HRTIM_TIME": {
 "base": 1073834624,
-"irqs": {},
+"irqs": {
+"HRTIM_TIME_IRQn": 72
+},
 "regs": {
 "0": "TIMECR",
 "100": "OUTER",
@@ -1169,7 +1171,6 @@
 "HRTIM_TIMF": {
 "base": 1073834752,
 "irqs": {
-"HRTIM_TIME_IRQn": 72,
 "HRTIM_TIMF_IRQn": 74
 },
 "regs": {
@@ -1745,8 +1746,7 @@
 "TIM1_BRK_TIM15": 24,
 "TIM1_CC": 27,
 "TIM1_TRG_COM": 26,
-"TIM1_UP_TIM16": 25,
-"TIM8_CC": 46
+"TIM1_UP_TIM16": 25
 },
 "regs": {
 "0": "CR1",
@@ -2077,6 +2077,7 @@
 "base": 1073820672,
 "irqs": {
 "TIM8_BRK": 43,
+"TIM8_CC": 46,
 "TIM8_TRG_COM": 45,
 "TIM8_UP": 44
 },

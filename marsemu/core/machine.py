@@ -153,10 +153,14 @@ class Machine:
         self._fetch_error: Optional[int] = None     # and of an instruction fetch
         #: RAM besides the SRAM: (base, size), or None
         self.ext_ram: Optional[tuple] = None
-        #: second address of the SRAM's start: (base, size), or None
+        #: second address of a part of the SRAM: (base, size), or None
         self.sram_alias: Optional[tuple] = None
+        #: whether the DMA reaches the SRAM there, too
+        self.alias_dma = True
         #: strict mode: called with the address of a store to system memory; True lets it through
         self.option_store: Callable[[int], bool] = lambda addr: False
+        #: address of the last store to the flash or system memory
+        self.store_addr = 0
         #: resets, faults, lock-ups, halts and first accesses to unmapped memory,
         #: oldest first: dicts with t, kind, reason, pc, lr, sp and, for a fault, cfsr and regs
         self.events: deque = deque(maxlen=200)
@@ -192,6 +196,8 @@ class Machine:
         self.uc.mem_map_ptr(0, flash_size, UC_PROT_ALL, ctypes.addressof(self.flash))
         self.sram = ctypes.create_string_buffer(sram_size)
         self.uc.mem_map_ptr(sram_base, sram_size, UC_PROT_ALL, ctypes.addressof(self.sram))
+        #: whether the SRAM is to be at address 0 in place of the flash, and is there
+        self._zero_sram = self._at_zero_sram = False
         #: checks each instruction for what Unicorn lets pass; None without the C extension
         self.guard: Optional[G.Guard] = None
         if G.ON_INSN:
@@ -224,10 +230,11 @@ class Machine:
                                        "t": round(self.clock.seconds, 6)}
         log.log(logging.INFO if note else logging.WARNING, "strict: %s (pc=0x%08x)", text, pc)
 
-    def is_ram(self, addr: int, size: int) -> bool:
-        """Whether ``size`` bytes from ``addr`` are RAM that the board has."""
+    def is_ram(self, addr: int, size: int, dma: bool = False) -> bool:
+        """Whether ``size`` bytes from ``addr`` are RAM that the board has (``dma``: and the DMA reaches)."""
+        alias = self.sram_alias if self.alias_dma or not dma else None
         return any(b <= addr and addr + size <= b + n
-                   for b, n in ((self.sram_base, self.sram_size), self.ext_ram or (0, 0), self.sram_alias or (0, 0)))
+                   for b, n in ((self.sram_base, self.sram_size), self.ext_ram or (0, 0), alias or (0, 0)))
 
     def violations(self) -> List[dict]:
         """What strict mode found (see :mod:`marsemu.core.strict`), oldest first: dicts with
@@ -237,9 +244,31 @@ class Machine:
     def map_ram(self, base: int, size: int) -> None:
         self.uc.mem_map(base, size)
 
-    def map_sram_alias(self, base: int, size: int) -> None:
-        self.uc.mem_map_ptr(base, size, UC_PROT_ALL, ctypes.addressof(self.sram))
+    def map_sram_alias(self, base: int, size: int, offset: int = 0) -> None:
+        self.uc.mem_map_ptr(base, size, UC_PROT_ALL, ctypes.addressof(self.sram) + offset)
         self.sram_alias = base, size
+
+    def map_at_zero(self, sram: bool) -> None:
+        """Have the SRAM at address 0, and the vectors in it, or the flash again.  The running code sees it
+        after its store."""
+        self._zero_sram = sram
+        if self.running:
+            self._stop_after_store()
+        else:
+            self._remap_zero()
+
+    def _remap_zero(self) -> None:
+        sram, was = self._zero_sram, self._at_zero_sram
+        if sram == was:
+            return
+        self._at_zero_sram = sram
+        self.uc.mem_unmap(0, self.sram_size if was else self.flash_size)
+        if sram:
+            self.uc.mem_map_ptr(0, self.sram_size, UC_PROT_ALL, ctypes.addressof(self.sram))
+            self.nvic.vtor = self.sram_base         # the same bytes, where the CPU could write to them, too
+        else:
+            self.uc.mem_map_ptr(0, self.flash_size, UC_PROT_READ | UC_PROT_EXEC, ctypes.addressof(self.flash))
+            self.nvic.vtor = self.boot_vtor
 
     def load_flash(self, image: bytes, offset: int = 0) -> None:
         self._vectors.clear()
@@ -358,6 +387,7 @@ class Machine:
             self.uc.mem_protect(base, self.flash_size, UC_PROT_READ | UC_PROT_EXEC)
 
         def store(uc, _access, addr, size, value, _ud):
+            self.store_addr = addr
             off = addr - self.flash_base if addr >= self.flash_base else addr
             if off >= self.flash_size:
                 if self.option_store(addr):
@@ -1379,6 +1409,7 @@ class Machine:
                         # the store already happened: step over it
                         self._step_over_store(*self._early_pc)
                     self._early_pc = None
+                    self._remap_zero()
                     if self._stall_req:
                         self._stall_req = False
                         if not self.nvic.pend_set and not self._stop and not self._reset_req and not self._skip:

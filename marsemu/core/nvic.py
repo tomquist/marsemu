@@ -70,6 +70,16 @@ class Nvic(Peripheral):
         self.irq_count = [0] * NUM_EXC
         self.arm_guard()
 
+    #: bits of a priority that the core has
+    PRIO_BITS = 0xF0
+    cpuid = 0x410FC241
+    #: a Cortex-M0: no unaligned access, no FPU, no VTOR, four priorities (ARMv6-M manual)
+    m0 = False
+
+    def be_cortex_m0(self) -> None:
+        self.m0, self.cpuid, self.PRIO_BITS = True, 0x410CC200, 0xC0
+        self.arm_guard()
+
     # ------------------------------------------- checks of the instructions
     def arm_guard(self) -> None:
         """Have the instructions checked for the traps that the CCR turns on, and in strict mode
@@ -77,7 +87,8 @@ class Nvic(Peripheral):
         g = self.m.guard
         if g is None:
             return
-        strict, trap = self.m.strict, bool(self.ccr & 8)        # CCR.UNALIGN_TRP
+        strict = self.m.strict
+        trap = bool(self.ccr & 8) or strict and self.m0         # CCR.UNALIGN_TRP
         fpu_off = strict and not self.cpacr >> 20 & 3
         g.arm(G.DIVIDE, bool(self.ccr & 16))                    # CCR.DIV_0_TRP
         g.arm(G.TRAP, trap)
@@ -245,7 +256,7 @@ class Nvic(Peripheral):
             n = 16 + (a - 0xE000E400)
             return sum((self.prio[n + i] & 0xFF) << (8 * i) for i in range(4) if n + i < NUM_EXC)
         if a == 0xE000ED00:
-            return 0x410FC241
+            return self.cpuid
         if a == 0xE000ED04:
             return self._icsr()
         if a == 0xE000ED08:
@@ -331,7 +342,7 @@ class Nvic(Peripheral):
             n = 16 + (a - 0xE000E400)
             for i in range(4):
                 if n + i < NUM_EXC:
-                    self.prio[n + i] = (v >> (8 * i)) & 0xF0
+                    self.prio[n + i] = (v >> (8 * i)) & self.PRIO_BITS
         elif a == 0xE000ED04:
             if v & (1 << 28):
                 self.set_pending(PENDSV)
@@ -344,6 +355,8 @@ class Nvic(Peripheral):
             if v & (1 << 31):
                 self.set_pending(NMI)
         elif a == 0xE000ED08:
+            if self.m0:
+                return
             self.vtor = v & 0xFFFFFF80
             log.info("VTOR = 0x%08x", self.vtor)
         elif a == 0xE000ED0C:
@@ -360,7 +373,7 @@ class Nvic(Peripheral):
         elif 0xE000ED18 <= a < 0xE000ED24:
             n = 4 + (a - 0xE000ED18)
             for i in range(4):
-                self.prio[n + i] = (v >> (8 * i)) & 0xF0
+                self.prio[n + i] = (v >> (8 * i)) & self.PRIO_BITS
         elif a == 0xE000ED24:
             self.shcsr = v
             for bit, e in ((16, 4), (17, 5), (18, 6)):
@@ -398,7 +411,7 @@ class Nvic(Peripheral):
         if size == 1 and (0xE000E400 <= a < 0xE000E500 or 0xE000ED18 <= a < 0xE000ED24):
             n = 16 + (a - 0xE000E400) if a < 0xE000E500 else 4 + (a - 0xE000ED18)
             if n < NUM_EXC:
-                self.prio[n] = value & 0xF0
+                self.prio[n] = value & self.PRIO_BITS
             return
         if 0xE0000000 <= a < 0xE0000080:
             self._itm(value & 0xFF)

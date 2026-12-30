@@ -45,8 +45,8 @@ def add_debug_options(p) -> None:
     s = g.add_mutually_exclusive_group()
     s.add_argument("--strict", action="store_true", default=None,
                    help="refuse what the chip refuses (accesses to missing memory, peripherals without a clock, wrong "
-                        "baud rates, ...), list it at exit and exit with 3: the default on N32G45x boards, and an "
-                        "error on others, which have no strict mode")
+                        "baud rates, ...), list it at exit and exit with 3: the default on N32G45x, STM32G4 and STM32F0 "
+                        "boards, and an error on others, which have no strict mode")
     s.add_argument("--lenient", dest="strict", action="store_false",
                    help="let the firmware get as far as possible instead: it may run here and fail on the device")
     g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",

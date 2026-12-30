@@ -54,12 +54,14 @@ def test_reaches_mqtt(name, pattern, budget):
     assert "/App/" in topic and topic.endswith("/ctrl")
 
 
-STRICT = [("b2500-HMJ-V110", f"{FW}/HMJ-2/V110/*.bin"), ("b2500-HMJ-V116", f"{FW}/HMJ-2/V116/*.bin")]
+STRICT = [("b2500-HMJ-V110", f"{FW}/HMJ-2/V110/*.bin"), ("b2500-HMJ-V116", f"{FW}/HMJ-2/V116/*.bin"),
+          ("venus-HMG-V154", f"{FW}/HMG-50/V154/*.bin")]
 #: B2500 builds of each generation, on the strict board
 STRICT_B2500 = ["HMJ-2/V110", "HMJ-2/V116", "HMA-1/V119", "HMA-1/V224", "HMA-1/V232", "HMA-1/V255", "HMB-1/V144"]
 if EXTRA:
     STRICT += [(n.replace("/", "-"), f"{EXTRA}/**/{n}/*.bin") for n in (
-        "VNSA-0/Control/147", "VNSE3-0/Control/401", "VNSEMINI-0/Control/309", "JPLS-8H/144", "VNSE3-0/BMS/115")]
+        "HMG-50/Control/158", "HME-4/124", "HME-3/122", "VNSA-0/Control/147", "VNSE3-0/Control/401",
+        "VNSEMINI-0/Control/309", "JPLS-8H/144", "VNSE3-0/BMS/115")]
 
 
 @pytest.mark.firmware

@@ -145,6 +145,62 @@ class HrtimUnit(Base):
             self._schedule()
 
 
+class HrtimCommon(Base):
+    """``HRTIM_Common``: output enables, ADC triggers and the calibration of the DLL; no fault inputs."""
+
+    pure_reads = (0x14, 0x18, 0x1C)
+    CR2, ISR, ICR, IER, OENR, ODISR, ODSR, DLLCR = 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x4C
+    #: ISR: a calibration of the DLL has ended
+    DLLRDY = 1 << 16
+    #: HRTIM clocks it takes (the shortest period of repeated ones, RM0440 28.5.75; how long is not given)
+    CAL_CLOCKS = 2048
+
+    def __init__(self, machine, name, base):
+        #: output enable bits (OENR/ODISR): TA1 bit 0, TA2 1, TB1 2, ... TF2 11
+        self.outputs = 0
+        self.hrtim: Optional["Hrtim"] = None
+        self._cal = None
+        super().__init__(machine, name, base)
+        self.register_levels()
+
+    def reset(self):
+        super().reset()
+        self.outputs = 0
+        if self._cal:
+            self._cal.cancel()
+        self._cal = None
+
+    def level(self):
+        return {n: bool(self.regs.get(self.ISR, 0) & self.regs.get(self.IER, 0)) for n in self.irqs}
+
+    def _calibrated(self) -> None:
+        self._cal = None
+        self.regs[self.ISR] = self.regs.get(self.ISR, 0) | self.DLLRDY
+        self.update_irq()
+
+    def read32(self, off):
+        if off == self.OENR:
+            return self.outputs
+        if off in (self.ODISR, self.ODSR, self.CR2, self.ICR):  # write only; ODSR: no output disabled by a fault
+            return 0
+        return self.regs.get(off, 0)
+
+    def write32(self, off, v):
+        if off == self.OENR:
+            self.outputs |= v & 0xFFF
+        elif off == self.ODISR:
+            self.outputs &= ~v & 0xFFF
+        elif off == self.ICR:
+            self.regs[self.ISR] = self.regs.get(self.ISR, 0) & ~v
+        elif off not in (self.ISR, self.ODSR):
+            self.regs[off] = v & ~1 if off == self.DLLCR else v
+            # CAL starts one, CALEN repeated ones: only the first is modelled
+            if off == self.DLLCR and v & 3 and self._cal is None:
+                self._cal = self.m.clock.after(self.CAL_CLOCKS, self._calibrated, "hrtim-dll")
+            if 0x3C <= off <= 0x48 and self.hrtim:
+                self.hrtim.update()
+
+
 class Hrtim:
     """Ties the units together with ``HRTIM_Common``: enables (master MCR),
     ADC triggers (ADC1R-ADC4R) and listeners for plant models."""
@@ -161,37 +217,20 @@ class Hrtim:
             u.hrtim = self
             self.units[k] = u
         self.common = bus.get("HRTIM_Common")
-        self.common.handled = True
-        self.common.pure_reads = (0x14, 0x18, 0x1C)
+        self.common.hrtim = self
         #: called with (trigger number 1-4) when an HRTIM ADC trigger fires
         self.adc_listeners: List[Callable[[int], None]] = []
         #: called with the unit after each period of a running unit
         self.period_listeners: List[Callable[[HrtimUnit], None]] = []
-        #: output enable bits (OENR/ODISR): TA1 bit 0, TA2 1, TB1 2, ... TF2 11
-        self.outputs = 0
-        common_w, common_r = self.common.write32, self.common.read32
 
-        def write_common(off, v):
-            if off == 0x14:      # OENR: enable outputs
-                self.outputs |= v & 0xFFF
-                return
-            if off == 0x18:      # ODISR: disable outputs
-                self.outputs &= ~v & 0xFFF
-                return
-            common_w(off, v)
-            if 0x3C <= off <= 0x48:
-                self.update()
+    @property
+    def outputs(self) -> int:
+        """The enabled outputs, see :class:`HrtimCommon`."""
+        return self.common.outputs
 
-        def read_common(off):
-            if off == 0x14:      # OENR reads the enable state
-                return self.outputs
-            if off in (0x18, 0x1C):  # ODISR reads 0; ODSR: no output disabled by a fault
-                # (not through the generic register file: HAL's ``ODISR |= x`` reads it
-                # every time, and its busy-wait breaker would eventually answer all
-                # ones and disable every output)
-                return 0
-            return common_r(off)
-        self.common.write32, self.common.read32 = write_common, read_common
+    @outputs.setter
+    def outputs(self, bits: int) -> None:
+        self.common.outputs = bits
 
     @property
     def active(self) -> bool:
@@ -256,4 +295,4 @@ class Hrtim:
             fn(u)
 
 
-__all__ = ["Hrtim", "HrtimUnit"]
+__all__ = ["Hrtim", "HrtimCommon", "HrtimUnit"]

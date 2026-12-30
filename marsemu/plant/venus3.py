@@ -623,6 +623,8 @@ class VenusBoard:
                     lambda p, lvl, pin=pin, nxt=nxt: p == pin and nxt.set_chain_in(lvl))
         #: the packs behind their MOSFETs, and the bus the converters are on
         self.node = BatteryNode(self.packs, lambda: getattr(self.micro, "bms_chg_v", 0.0))
+        # the inverter board is as strict as the control board, too
+        self._micro_kwargs["kwargs"] = board_kwargs(control_kwargs, self._micro_kwargs.get("kwargs"), "aux-g4")
         self.micro = self.make_micro(stage, micro)
         self.sim.tickers.append(self._tick)
         self._acc = 0.0
