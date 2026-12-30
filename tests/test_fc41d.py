@@ -1,4 +1,6 @@
 """FC41D AT engine tests (no firmware needed)."""
+import pytest
+
 from marsemu.core.machine import Machine
 from marsemu.fc41d.module import Fc41d, Fc41dConfig, split_args, topic_matches
 from marsemu.fc41d.net import Network
@@ -149,13 +151,210 @@ def test_udp_service_buffer_read_gives_the_sender():
     assert b"+QIRD: 12,12,0" in u.rx
 
 
-def test_ble_notify_hex_and_raw():
+BLE_SERVICE = [b"AT+QBLEINIT=2", b"AT+QBLEGATTSSRV=ff00", b"AT+QBLEGATTSCHAR=ff01", b"AT+QBLEGATTSCHAR=ff02",
+               b"AT+QBLEADVSTART"]
+
+
+def test_ble_notify_takes_hex_digits():
     m, f, u = module()
     got = []
     f.on("ble_notify", lambda uuid, d: got.append(d))
+    for cmd in BLE_SERVICE:
+        f.on_tx(cmd + b"\r\n")
+    f.ble_connect()
+    assert b"ERROR" not in u.rx
     f.on_tx(b"AT+QBLEGATTSNTFY=ff02,3,730102\r\n")
     f.on_tx(b"AT+QBLEGATTSNTFY=ff02,3,\x00\x01\x02\r\n")
-    assert got == [b"\x73\x01\x02", b"\x00\x01\x02"]
+    assert got == [b"\x73\x01\x02"] and u.rx.count(b"ERROR") == 1
+    f.on_tx(b"AT+QBLEGATTSNTFY=ff02,1_2_3\r\n")                # without a length: the text itself
+    assert got[1:] == [b"1_2_3"] and u.rx.count(b"ERROR") == 1
+
+
+#: commands in turn and whether the module takes them, as its own firmware answered (FC41D 202512040635)
+SEQUENCES = {
+    "unknown": [(b"AT", 1), (b"AT+QNOSUCH", 0), (b"AT+QNOSUCH?", 0), (b"ATE0", 0), (b"AT+QVERSION", 1),
+                (b"AT+QVERSION=1", 0), (b"AT+QGETIP", 0), (b"AT+QGETIP=station", 1), (b"AT+QBLESTAT?", 0)],
+    "mqtt": [(b'AT+QMTPUB=0,0,0,0,"t",1,"x"', 0), (b'AT+QMTSUB=0,1,"t",0', 0), (b'AT+QMTCONN=0,"c"', 0),
+             (b"AT+QMTDISC=0", 0), (b"AT+QMTCLOSE=0", 0), (b'AT+QMTOPEN=6,"h",8883', 0), (b'AT+QMTOPEN=0,"h",8883', 1),
+             (b'AT+QMTSUB=0,1,"t",0', 0), (b'AT+QMTCONN=0,"c"', 1), (b'AT+QMTCONN=0,"c"', 0),
+             (b'AT+QMTSUB=0,1,"t",0', 1), (b'AT+QMTSUB=0,0,"t",0', 0), (b'AT+QMTSUB=0,1,"t",3', 0),
+             (b'AT+QMTPUB=0,0,0,0,"t",1500,"%s"' % (b"x" * 1500), 1),
+             (b'AT+QMTPUB=0,0,0,0,"t",1501,"%s"' % (b"x" * 1501), 0), (b'AT+QMTPUB=0,0,0,0,"t",0,""', 0),
+             (b'AT+QMTPUB=0,0,0,0,"t"', 0), (b'AT+QMTPUB=0,0,0,0,"t",5', 0),
+             (b'AT+QMTPUB=0,0,0,0,"t",3,"hello"', 0), (b'AT+QMTPUB=0,0,1,0,"t",1,"x"', 0),
+             (b'AT+QMTPUB=0,1,1,0,"t",1,"x"', 1), (b'AT+QMTPUB=0,5,0,0,"t",1,"x"', 0), (b"AT+QMTCLOSE=0", 1),
+             (b"AT+QMTCLOSE=0", 0)],
+    "options": [(b'AT+QMTCFG="nosuch",0,1', 0), (b'AT+QMTCFG="version",0,9', 0), (b'AT+QMTCFG="version",0,3', 1),
+                (b'AT+QMTCFG="keepalive",0,3600', 1), (b'AT+QMTCFG="keepalive",0,3601', 0),
+                (b'AT+QMTCFG="ssl",0,0', 1), (b'AT+QMTCFG="ssl",0,1', 0), (b'AT+QMTCFG="ssl",0,1,0', 1),
+                (b'AT+QMTCFG="ssl",0,1,6', 0), (b'AT+QSSLCFG="ciphersuite",0,0xffff', 1),
+                (b'AT+QSSLCFG="ciphersuite",0,5', 0), (b'AT+QSSLCFG="verify",0,2', 1), (b'AT+QSSLCFG="verify",6,2', 0),
+                (b'AT+QSSLCERT="nosuch",2,10', 0), (b"AT+QURCCFG=1", 1), (b"AT+QURCCFG=7", 0),
+                (b'AT+QMTCFG="KEEPALIVE",0,060', 1), (b'AT+QMTCFG="timeout",0,5,3,0', 1),
+                (b'AT+QMTCFG="timeout",0,61', 0), (b'AT+QMTCFG="will",0,0', 1), (b'AT+QMTCFG="will",0,1', 0),
+                (b'AT+QMTCFG="will",0,1,0,0,"t","m"', 1), (b'AT+QSSLCFG="ciphersuite",0,0x0005', 1),
+                (b'AT+QSSLCFG="ciphersuite",0,65535', 0), (b'AT+QSSLCFG="ciphersuite",0,0x1234', 0),
+                (b'AT+QSSLCERT="CA",1', 1), (b'AT+QICFG="accept/mode"', 1), (b'AT+QICFG="accept/mode",5', 0),
+                (b'AT+QICFG="transpktsize",1024', 1), (b'AT+QICFG="nosuch",1', 0),
+                (b"AT+QSETBAUD=115200", 1), (b"AT+QSETBAUD=2400", 1), (b"AT+QSETBAUD=123", 0), (b"AT+QSTADHCP=1", 1), (b"AT+QSTADHCP=9", 0)],
+    "sockets": [(b'AT+QIOPEN=11,"UDP SERVICE","127.0.0.1",0,1,0', 1), (b'AT+QIOPEN=12,"UDP SERVICE","127.0.0.1",0,1,0', 0),
+                (b'AT+QISEND=11,3,"hello","192.168.1.9",9', 0), (b'AT+QISEND=11,9,"hello","192.168.1.9",9', 0),
+                (b"AT+QIRD=1,0", 0), (b'AT+QISEND=1,1,"x","192.168.1.9",9', 0), (b"AT+QICLOSE=1", 0),
+                (b'AT+QIOPEN=1,"NOSUCH","127.0.0.1",0,1,0', 0), (b'AT+QIOPEN=1,"UDP SERVICE","127.0.0.1",0,1,0', 1),
+                (b'AT+QISEND=1,1460,"%s","192.168.1.9",9' % (b"x" * 1460), 1),
+                (b'AT+QISEND=1,1461,"%s","192.168.1.9",9' % (b"x" * 1461), 0), (b"AT+QICLOSE=1", 1),
+                (b'AT+QIOPEN=1,"UDP SERVICE","127.0.0.1",0,1,0', 1), (b"AT+QISEND=1,5", 0),
+                (b'AT+QISEND=1,5,"hello"', 0), (b"AT+QISEND=1,0", 1), (b"AT+QICLOSE=1", 1),
+                (b"AT+QICLOSE=1", 0), (b"AT+QHTTPGET=60", 0), (b"AT+QHTTPREAD=60", 0),
+                (b"AT+QHTTPPOST=5,120,120", 0)],
+    "roles": [(b"AT+QBLEINIT=0", 0), (b"AT+QBLEINIT=4", 0), (b"AT+QBLEINIT=1", 1), (b"AT+QBLEGATTSSRV=ff00", 0),
+              (b"AT+QBLEADVPARAM=150,150", 0), (b"AT+QBLEDEINIT", 1), (b"AT+QBLEINIT=3", 1),
+              (b"AT+QBLEGATTSSRV=ff00", 0)],
+    "ble": [(b"AT+QBLENAME=X", 1), (b"AT+QBLEADVSTART", 0), (b"AT+QBLEGATTSSRV=ff00", 0),
+            (b"AT+QBLEADVPARAM=150,150", 0), (b"AT+QBLEINIT=2", 1), (b"AT+QBLEINIT=2", 0), (b"AT+QBLEADVSTART", 0),
+            (b"AT+QBLEADVPARAM=150,150", 1), (b"AT+QBLEADVPARAM=1,1", 0), (b"AT+QBLEGATTSCHAR=ff02", 0),
+            (b"AT+QBLEGATTSSRV=ff00", 1), (b"AT+QBLEGATTSCHAR=ff02", 1), (b"AT+QBLETRANMODE=ff02", 0),
+            (b"AT+QBLEADVSTART", 1), (b"AT+QBLEADVSTART", 0), (b"AT+QBLEGATTSNTFY=ff02,1,61", 0),
+            (b"AT+QBLEDISCONN", 0), (b"AT+QBLEADVSTOP", 1), (b"AT+QBLEADVSTOP", 0), (b"AT+QBLEDEINIT", 1),
+            (b"AT+QBLEDEINIT", 0)],
+    "wifi": [(b"AT+QSTAAPINFODEF=net,1234567", 0), (b"AT+QSTAAPINFODEF=net,12345678", 1), (b"AT+QSTASTOP", 1),
+             (b"AT+QGETWIFISTATE", 0), (b"AT+QSTAST", 1), (b"AT+QGETIP=station", 1), (b'AT+QHTTPCFG="url","http://h/"', 1),
+             (b"AT+QHTTPGET=60", 0)],
+}
+
+
+@pytest.mark.parametrize("name", SEQUENCES)
+def test_the_module_rejects_what_its_own_firmware_rejects(name):
+    m, f, u = module()
+    f.wifi_up = f.got_ip = True
+    for i, (cmd, taken) in enumerate(SEQUENCES[name]):
+        u.rx.clear()
+        f.on_tx(cmd + b"\r\n")
+        m.advance(0.3)
+        assert (b"OK\r\n" in u.rx, b"ERROR\r\n" in u.rx) == (bool(taken), not taken), (i, cmd[:60], bytes(u.rx[:80]))
+
+
+def _ask(m, u, cmd, answer, seconds=0.5):
+    u.rx.clear()
+    m.fc41d_test.on_tx(cmd + b"\r\n")
+    m.advance(seconds)
+    assert answer in u.rx, (cmd, bytes(u.rx))
+
+
+MQTT_OPEN = b'AT+QMTOPEN=0,"h",8883'
+UDP_OPEN = b'AT+QIOPEN=2,"UDP SERVICE","127.0.0.1",0,1,1'
+
+
+@pytest.mark.parametrize("cut", [b"AT+QMTDISC=0", b"AT+QSTASTOP", b"AT+QSTAAPINFODEF=net,12345678", "peer"])
+def test_what_was_cut_off_can_be_opened_again(cut):
+    m, f, u = module(wifi_connect_ms=100)
+    m.fc41d_test = f
+    f.wifi_up = f.got_ip = True
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
+    _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
+    _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,0")
+    if cut == "peer":
+        old = f.sockets[2]
+        f.socket_closed(2, old)
+        _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,0")
+        f.socket_closed(2, old)                                 # late, of the connection before
+        assert 2 in f.sockets
+        return
+    _ask(m, u, cut, b"OK", 1.5)
+    if cut != b"AT+QMTDISC=0":
+        assert b'+QIURC: "closed",2' in u.rx and b"+QMTSTAT: 0,1" in u.rx
+        if cut == b"AT+QSTASTOP":
+            _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,558")
+            f._wifi_connected()
+            m.advance(0.5)
+        _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,0")
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
+    _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
+
+
+@pytest.mark.parametrize("rc,answer", [(5, b"+QMTCONN: 0,0,5"), (-1, b"+QMTCONN: 0,2")])
+def test_a_refused_login_closes_the_connection(rc, answer):
+    m, f, u = module()
+    m.fc41d_test = f
+    f.wifi_up = f.got_ip = True
+    connect, f.net.mqtt_connect = f.net.mqtt_connect, lambda s, cb: cb(rc)
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
+    _ask(m, u, b'AT+QMTCONN=0,"c"', answer)
+    assert b"+QMTSTAT: 0," in u.rx
+    f.net.mqtt_connect = connect
+    _ask(m, u, b"AT+QMTCLOSE=0", b"ERROR")
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
+    _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
+
+
+@pytest.mark.parametrize("last", [MQTT_OPEN, b'AT+QMTCONN=0,"c"'])
+def test_losing_the_network_ends_what_is_under_way(last):
+    m, f, u = module()
+    m.fc41d_test = f
+    f.wifi_up = f.got_ip = True
+    if last != MQTT_OPEN:
+        _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
+    _ask(m, u, last, b"OK", 0.001)
+    f.wifi_disconnect()
+    m.advance(1)
+    assert not f.mqtt[0].open and not f.mqtt[0].connected and b": 0,0" not in u.rx
+    f._wifi_connected()
+    m.advance(0.5)
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
+    _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
+
+
+def test_closing_ends_a_login_that_is_under_way():
+    m, f, u = module()
+    m.fc41d_test = f
+    f.wifi_up = f.got_ip = True
+    _ask(m, u, MQTT_OPEN, b"OK", 0.001)
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0, 2", 0.001)             # while the first is under way
+    m.advance(0.5)
+    _ask(m, u, b'AT+QMTCONN=0,"c"', b"OK", 0.001)
+    _ask(m, u, b"AT+QMTCLOSE=0", b"+QMTCLOSE: 0,0")
+    assert b"+QMTCONN" not in u.rx
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
+    _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
+
+
+@pytest.mark.parametrize("build,state,start", [("202409090159", b":DISCONNECTED", b"OK"),
+                                               ("202512040635", b":ADVERTISING", b"ERROR")])
+def test_the_module_advertises_again_when_the_phone_has_gone(build, state, start):
+    m, f, u = module(version="FC41DAAR18A04M02_HM.bin_" + build)
+    m.fc41d_test = f
+    for cmd in BLE_SERVICE:
+        _ask(m, u, cmd, b"OK")
+    f.ble_connect()
+    _ask(m, u, b"AT+QBLEADVSTART", b"ERROR")
+    f.ble_disconnect()
+    assert f.ble_adv
+    _ask(m, u, b"AT+QBLESTAT", state)
+    _ask(m, u, b"AT+QBLEADVSTART", start)
+    _ask(m, u, b"AT+QBLESTAT", b":ADVERTISING")
+    _ask(m, u, b"AT+QBLEADVSTART", b"ERROR")
+
+
+def test_a_connection_that_failed_leaves_its_number_free():
+    m, f, u = module()
+    m.fc41d_test = f
+    f.got_ip = True
+    for _ in range(2):
+        _ask(m, u, b'AT+QIOPEN=1,"TCP","192.168.1.99",80,0,0', b"+QIOPEN: 1,566")
+    _ask(m, u, b"AT+QICLOSE=1", b"ERROR")
+
+
+def test_an_open_connection_is_not_opened_again():
+    m, f, u = module()
+    f.got_ip = True
+    for answer in (b"+QMTOPEN: 0,0", b"+QMTOPEN: 0, 2"):
+        f.on_tx(b'AT+QMTOPEN=0,"h",8883\r\n')
+        m.advance(0.3)
+        assert answer in u.rx
+    for answer in (b"+QIOPEN: 1,0", b"+QIOPEN: 1,553"):
+        f.on_tx(b'AT+QIOPEN=1,"UDP SERVICE","127.0.0.1",0,1,0\r\n')
+        m.advance(0.3)
+        assert answer in u.rx
 
 
 
@@ -434,6 +633,8 @@ def test_broker_reconnect_does_not_drop_the_new_connection():
         m.advance(0.5)
         f.on_tx(b'AT+QMTCONN=0,"client"\r\n')
         assert _wait_for(m, u, b"+QMTCONN: 0,0,0")
+        f.on_tx(b'AT+QMTCLOSE=0\r\nAT+QMTOPEN=0,"broker",8883\r\n')
+        m.advance(0.5)
         u.rx.clear()
         f.on_tx(b'AT+QMTCONN=0,"client"\r\n')
         assert _wait_for(m, u, b"+QMTCONN: 0,0,0")

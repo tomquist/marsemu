@@ -746,7 +746,7 @@ class Fc41dFirmware(Fc41d):
             host = self.cfg.gateway
         self.lan.send_udp((host, port), s.local_port, data)
 
-    def socket_closed(self, sid: int) -> None:
+    def socket_closed(self, sid: int, sock: Optional[Socket] = None) -> None:
         conn = self._tcp_of.pop(sid, None)
         if conn is not None:
             conn.close()
