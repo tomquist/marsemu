@@ -1429,6 +1429,8 @@ def test_ui_session_b2500_steers_and_logs_every_bus():
         # the meter for 15 s); the setup then selects the mode again
         settled = 0
         while (t := s.read()["snapshot"]["t"]) < 240 and settled < 10 and time.time() < deadline:
+            if s.read()["snapshot"]["error"]:
+                break
             settled = settled + 1 if t > 80 and abs(s.read()["snapshot"]["grid"]) < 60 else 0
             time.sleep(0.5)
         r = s.read()
@@ -1453,7 +1455,7 @@ def test_ui_session_venus_mini_steers_and_logs_its_uarts():
     s.start()
     try:
         deadline = time.time() + 600
-        while s.read()["snapshot"]["t"] < 90 and time.time() < deadline:
+        while (n := s.read()["snapshot"])["t"] < 90 and not n["error"] and time.time() < deadline:
             time.sleep(0.5)
         r = s.read()
     finally:
@@ -1501,7 +1503,7 @@ def test_ui_session_steers(name, control, bms):
     try:
         deadline = time.time() + 900
         end = 160 if cls is S.JupiterSession else 90         # a Jupiter is online after about 90 s
-        while s.read()["snapshot"]["t"] < end and time.time() < deadline:
+        while (n := s.read()["snapshot"])["t"] < end and not n["error"] and time.time() < deadline:
             time.sleep(0.5)
         r = s.read()
     finally:
@@ -1532,7 +1534,7 @@ def test_ui_ct_session_answers_batteries():
     s.start()
     try:
         deadline = time.time() + 300
-        while s.read()["snapshot"]["t"] < 30 and time.time() < deadline:
+        while (n := s.read()["snapshot"])["t"] < 30 and not n["error"] and time.time() < deadline:
             time.sleep(0.5)
         snap = s.read()["snapshot"]
     finally:
@@ -1559,7 +1561,7 @@ def test_ui_ct003_session_reads_the_p1_meter():
     s.start()
     try:
         deadline = time.time() + 300
-        while s.read()["snapshot"]["t"] < 30 and time.time() < deadline:
+        while (n := s.read()["snapshot"])["t"] < 30 and not n["error"] and time.time() < deadline:
             time.sleep(0.5)
         snap = s.read()["snapshot"]
     finally:

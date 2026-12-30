@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from marsemu.plant.venus3_cli import configure_self_consumption
 
 
-def _device(answers_from: float):
+def _device(answers_from: float, cls=SimpleNamespace, command="cd=2,"):
     """A stand-in that answers commands from ``answers_from`` seconds on."""
     handlers, sent, jobs = {}, [], []
 
@@ -15,7 +15,9 @@ def _device(answers_from: float):
                 fn("dev", cmd.encode())
     sim = SimpleNamespace(now=0.0, tickers=[], after=lambda dt, fn: jobs.append((sim.now + dt, fn)))
     control = SimpleNamespace(on=lambda k, fn: handlers.setdefault(k, []).append(fn), mqtt_inject=inject, image=b"")
-    configure_self_consumption(SimpleNamespace(control=control, sim=sim))
+    device = cls.__new__(cls)
+    device.control, device.sim = control, sim
+    configure_self_consumption(device)
     for fn in handlers["mqtt_subscribe"]:
         fn("ctrl")
     while jobs and sim.now < 60:
@@ -23,7 +25,7 @@ def _device(answers_from: float):
         jobs.remove(job)
         sim.now = job[0]
         job[1]()
-    return [c for _, c in sent if c.startswith("cd=2,")]
+    return [c for _, c in sent if c.startswith(command)]
 
 
 def test_mode_is_sent_again_until_the_device_answers():
@@ -32,6 +34,14 @@ def test_mode_is_sent_again_until_the_device_answers():
     assert _device(0.0) == ["cd=2,md=0"]
     assert _device(5.0) == ["cd=2,md=0"] * 2
     assert _device(1e9) == ["cd=2,md=0"] * 4
+
+
+def test_a_jupiter_gets_its_meter_until_it_answers():
+    """The C Plus 143 loses a command that comes right after its meter poll, and never steered."""
+    from marsemu.plant.jupiter import Jupiter
+    meter = "cd=16,meter=3,mac=112233445566"
+    assert _device(0.0, Jupiter, "cd=16,") == [meter]
+    assert _device(5.0, Jupiter, "cd=16,") == [meter] * 2
 
 
 def _b2500(answer, user=None, lost=lambda sent: False, profile="b2500-v3", v1=False):
@@ -192,6 +202,6 @@ def test_the_module_answers_a_publish_slowly_and_everything_else_after_it():
     for _ in range(400):
         wait(0.5)
     text = [d for _, d in out]
-    assert abs(out[0][0] - 36) < 1 and text[0] == b"\r\nOK\r\n"
-    assert b"+QVERSION" in text[1] and text[2] == b"\r\nOK\r\n" and b'"recv"' in text[3] and b'"closed"' in text[4]
+    assert abs(out[0][0] - 36) < 1 and text[0] == b"OK\r\n"
+    assert b"+QVERSION" in text[1] and text[2] == b"OK\r\n" and b'"recv"' in text[3] and b'"closed"' in text[4]
     assert out[3][0] - out[2][0] >= 6

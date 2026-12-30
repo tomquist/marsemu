@@ -627,8 +627,8 @@ V131 have no bootloader of this kind. Command 2B on the new generation, which st
 the device restarts.
 
 The Wi-Fi module's firmware is updated separately: Bluetooth command 24 gives the B2500 a web address,
-it passes that on (`AT+QWLANOTA`), and the module downloads and installs the package itself. With
-`--fc41d-firmware` that runs as well (see [the module's own firmware](interfaces.md#the-wi-fi-modules-own-firmware)):
+it passes that on (`AT+QWLANOTA`), and the module downloads and installs the package itself. The model of the module does
+as much of that as the MCU sees (see [internals](internals.md)); with `--fc41d-firmware` the update itself runs (see [the module's own firmware](interfaces.md#the-wi-fi-modules-own-firmware)):
 HMA V232, HMB V144 and HMJ-2 V118 went from module version 202409090159 to 202512040635 and came online again, with
 their own program unchanged and without a restart. If the download fails, HMA V232 asks for it again about every
 3.4 s until it is restarted.

@@ -358,7 +358,7 @@ class Fc41dFirmware(Fc41d):
     def send(self, data: bytes, delay_ms=None) -> None:
         pass
 
-    def line(self, text: str, delay_ms=None) -> None:
+    def line(self, text: str, delay_ms=None, blank=False) -> None:
         """Called with every line the module sends."""
 
     # --------------------------------------------------- following the conversation

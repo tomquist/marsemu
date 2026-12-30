@@ -36,7 +36,7 @@ def test_split_args_and_topics():
 def test_basic_commands():
     m, f, u = module()
     f.on_tx(b"AT+QVERSION\r\n")
-    assert b"+QVERSION: FC41DAAR18A04M02_HM.bin_202409090159" in u.rx and u.rx.endswith(b"OK\r\n")
+    assert b"+QVERSION:FC41DAAR18A04M02_HM.bin_202409090159\r\n" in u.rx and u.rx.endswith(b"OK\r\n")
     u.rx.clear()
     f.on_tx(b"AT+QBLEADDR?\r\n")
     assert b"+QBLEADDR:" in u.rx
@@ -142,10 +142,10 @@ def test_udp_service_buffer_read_gives_the_sender():
     assert b"+QIRD: 12,0,12" in u.rx
     u.rx.clear()
     f.on_tx(b"AT+QIRD=1,1500\r\n")
-    assert bytes(u.rx) == b'\r\n+QIRD: 5,"192.168.1.77",12345\r\nfirst\r\nOK\r\n'
+    assert bytes(u.rx) == b'+QIRD: 5,"192.168.1.77",12345\r\nfirst\r\nOK\r\n'
     u.rx.clear()
     f.on_tx(b"AT+QIRD=1,1500\r\n")
-    assert bytes(u.rx).startswith(b'\r\n+QIRD: 7,"192.168.1.78",12345\r\nsecond!')
+    assert bytes(u.rx).startswith(b'+QIRD: 7,"192.168.1.78",12345\r\nsecond!')
     u.rx.clear()
     f.on_tx(b"AT+QIRD=1,0\r\n")
     assert b"+QIRD: 12,12,0" in u.rx
@@ -254,7 +254,7 @@ UDP_OPEN = b'AT+QIOPEN=2,"UDP SERVICE","127.0.0.1",0,1,1'
 
 @pytest.mark.parametrize("cut", [b"AT+QMTDISC=0", b"AT+QSTASTOP", b"AT+QSTAAPINFODEF=EmuNet,emulator", "peer"])
 def test_what_was_cut_off_can_be_opened_again(cut):
-    m, f, u = module(wifi_connect_ms=100)
+    m, f, u = module(wifi_connect_ms=100, version="FC41D.bin_202512040635")
     m.fc41d_test = f
     f.wifi_up = f.got_ip = True
     _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
@@ -269,11 +269,14 @@ def test_what_was_cut_off_can_be_opened_again(cut):
         return
     _ask(m, u, cut, b"OK", 1.5)
     if cut != b"AT+QMTDISC=0":
-        assert b'+QIURC: "closed",2' in u.rx and b"+QMTSTAT: 0,1" in u.rx
+        assert b'+QIURC: "closed",2' in u.rx
+        assert b"+QMTSTAT" not in u.rx                          # of its MQTT connection the module does not speak
         if cut == b"AT+QSTASTOP":
             _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,558")
+            _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0, 2")
             _ask(m, u, b"AT+QSTAAPINFODEF=EmuNet,emulator", b"GOT_IP", 1.5)
         _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,0")
+        _ask(m, u, b"AT+QMTCLOSE=0", b"+QMTCLOSE: 0,0", 11)
     _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
     _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
 
@@ -341,12 +344,122 @@ def test_the_module_advertises_again_when_the_phone_has_gone(build, state, start
     _ask(m, u, b"AT+QBLEADVSTART", b"ERROR")
 
 
+PUBLISH = b'AT+QMTPUB=0,0,0,0,"t",2,"xy"'
+
+
+def _online(m, f, u, *setup):
+    m.fc41d_test = f
+    f.wifi_up = f.got_ip = True
+    for cmd in setup:
+        _ask(m, u, cmd, b"OK")
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
+    _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
+
+
+@pytest.mark.parametrize("build,told", [("202409090159", False), ("202501211626", True)])
+def test_a_lost_network_leaves_the_mqtt_connection_open(build, told):
+    """As the module's own firmware does it: it takes on what the MCU publishes, and it is lost."""
+    m, f, u = module(version="FC41D.bin_" + build)
+    published = []
+    f.on("mqtt_publish", lambda t, p: published.append(p))
+    _online(m, f, u)
+    f.wifi_disconnect()
+    u.rx.clear()
+    m.advance(3)
+    assert b"QMT" not in u.rx
+    _ask(m, u, PUBLISH, b"+QMTPUB: 0,0,0")
+    _ask(m, u, b"AT+QMTCONN?", b"+QMTCONN: 0,3\r\nOK")
+    _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0, 2\r\nOK")
+    assert not f.mqtt_deliver("t", b"x") and not published
+    f.wifi_restore()
+    u.rx.clear()
+    m.advance(8)
+    assert b"GOT_IP" in u.rx and (b"+QMTSTAT: 0,1" in u.rx) == told
+    _ask(m, u, PUBLISH, b"ERROR" if told else b"+QMTPUB: 0,0,0")
+    assert not published
+    if not told:
+        m.advance(260)                      # two keepalive times (120 s), and what it takes to give up
+        assert b"+QMTCONN: 0,1" in u.rx and b"+QMTSTAT: 0,2" in u.rx
+    _online(m, f, u)
+    _ask(m, u, PUBLISH, b"+QMTPUB: 0,0,0")
+    assert published == [b"xy"]
+
+
+def test_closing_a_connection_that_lost_its_network_takes_a_while():
+    m, f, u = module()
+    _online(m, f, u, b'AT+QMTCFG="keepalive",0,10')
+    f.wifi_disconnect()
+    _ask(m, u, b"AT+QMTCLOSE=0", b"OK", 5)
+    assert b"QMTCLOSE" not in u.rx
+    m.advance(30)
+    assert b"+QMTCLOSE: 0,0" in u.rx and b"QMTSTAT" not in u.rx and b"QMTCONN" not in u.rx
+    _ask(m, u, b"AT+QMTOPEN?", b"OK")
+    assert b"+QMTOPEN" not in u.rx
+
+
+def test_joining_the_same_network_again_changes_nothing():
+    m, f, u = module(wifi_connect_ms=100)
+    m.fc41d_test = f
+    f.wifi_up = f.got_ip = True
+    _ask(m, u, b"AT+QSTAAPINFODEF=EmuNet,emulator", b"WLAN_DISCONNECTED", 2)
+    assert f.got_ip
+    _ask(m, u, b"AT+QSTAAPINFODEF=EmuNet,emulator", b"OK", 2)
+    assert b"QSTASTAT" not in u.rx
+    _ask(m, u, b"AT+QSTAAPINFO=EmuNet,emulator", b"ERROR")
+
+
+@pytest.mark.parametrize("build,package,answer,version", [
+    ("202409090159", "plain", b"OK", "new"), ("202409090159", "signed", b"OK", ""), ("202409090159", "junk", b"OK", ""),
+    ("202409090159", "none", b"ERROR", ""), ("202512040647", "plain", b"ERROR", ""),
+    ("202512040647", "signed", b"OK", "new"), ("202512040647", "junk", b"ERROR", ""),
+    ("202512040647", "none", b"ERROR", "")])
+def test_the_module_updates_itself(build, package, answer, version, monkeypatch):
+    from marsemu.fc41d import firmware
+
+    def load(data):
+        if b"junk" in data:
+            raise firmware.UnsupportedModuleFirmware("junk")
+        return data
+    monkeypatch.setattr(firmware, "load_image", load)
+    monkeypatch.setattr(firmware, "image_version", lambda image: "FC41D.bin_202601010000")
+    m, f, u = module(version="FC41D.bin_" + build)
+    m.fc41d_test = f
+    f.wifi_up = f.got_ip = True
+    data = {"plain": b"RBL" * 50000, "signed": b"QLSECFOTA" * 20000, "junk": b"junk"}.get(package, b"")
+    f.net.add_http_rule("module", 200 if data else 404, data)
+    f.on_tx(b"AT+QWLANOTA=http://h/module.rbl\r\nAT+QBLENAME=X\r\n")
+    m.advance(0.2)
+    assert u.rx == b"" and f.ble_name == "Quec_BT"             # it takes no command meanwhile
+    m.advance(8)
+    assert u.rx.startswith(answer + b"\r\n") and (b"ready" in u.rx) == (answer == b"OK")
+    assert f.cfg.version[-12:] == ("202601010000" if version else build) and f.cfg.updated[-12:] == f.cfg.version[-12:] * bool(version)
+    assert (f.ble_name == "X") == (answer == b"ERROR")
+
+
+def test_an_updated_module_stays_updated(tmp_path):
+    import struct
+    from marsemu.emulator import Emulator
+    image = tmp_path / "fw.bin"
+    image.write_bytes(struct.pack("<II", 0x20001000, 0x08007811) + bytes(0x4000))
+    def boot():
+        return Emulator(str(image), profile="b2500-v3", state_dir=str(tmp_path / "state"))
+    e = boot()
+    e.fc41d.cfg.version = e.fc41d.cfg.updated = "FC41D.bin_202601010000"
+    e.fc41d.cfg.ble_name = "MST"
+    e.save_state()
+    e = boot()
+    assert e.fc41d.cfg.version == "FC41D.bin_202601010000"
+    e.save_state()
+    e = boot()
+    assert e.fc41d.cfg.version == "FC41D.bin_202601010000" and e.fc41d.ble_name == "MST"
+
+
 def test_a_connection_that_failed_leaves_its_number_free():
     m, f, u = module()
     m.fc41d_test = f
     f.got_ip = True
     for _ in range(2):
-        _ask(m, u, b'AT+QIOPEN=1,"TCP","192.168.1.99",80,0,0', b"+QIOPEN: 1,566")
+        _ask(m, u, b'AT+QIOPEN=1,"TCP","192.168.1.99",80,0,0', b"+QIOPEN: 1,551")
     _ask(m, u, b"AT+QICLOSE=1", b"ERROR")
 
 
@@ -371,7 +484,8 @@ def test_ble_writes_wait_until_the_connection_settles():
     m, f, u = module(ble_rx_mode="raw")
     _advertise(m, f)
     f.ble_connect()
-    assert b"+QBLESTAT:CONNECTED" in u.rx
+    m.advance(0.1)
+    assert b"+QBLESTAT:CONNECTED\r\n+QBLEMTU:<512>\r\n" in u.rx
     u.rx.clear()
     f.ble_write(b"\x01")
     f.ble_write(b"\x02")
@@ -398,7 +512,7 @@ def test_cert_upload():
     u.rx.clear()
     f.on_tx(b"AT+QSSLCERT?\r\n")
     # module build 202409090159: no checksums, all three lines in one block
-    assert bytes(u.rx).startswith(b'\r\n+QSSLCERT: "CA",1\r\n+QSSLCERT: "User Cert",0\r\n+QSSLCERT: "User Key",0\r\n')
+    assert bytes(u.rx).startswith(b'+QSSLCERT: "CA",1\r\n+QSSLCERT: "User Cert",0\r\n+QSSLCERT: "User Key",0\r\n')
     u.rx.clear()
     f.cfg.version = "FC41DAAR18A04M02_HM.bin_202503010000"
     f.cfg.preloaded_certs["User Key"] = "236f"
@@ -804,11 +918,34 @@ def test_a_phone_notices_when_the_module_restarts_or_goes_off():
     f.ble_write(b"lost")                        # nobody is there
     assert states == ["connected", "disconnected"] and not f.ble_connected
     f.power_on()
+    m.advance(1)
     _advertise(m, f)
     f.ble_connect()
     f.on_tx(b"AT+QRST\r\n")
     m.advance(0.2)
     assert states == ["connected", "disconnected"] * 2
+
+
+def test_a_module_that_starts_hears_nothing():
+    m, f, u = module()
+    m.fc41d_test = f
+    f.on_tx(b"AT+QBLEINIT=2\r\n")
+    u.rx.clear()
+    f.on_tx(b"AT+QRST\r\nAT\r\n")                # what follows at once is lost too
+    assert u.rx == b"OK\r\n"
+    for _ in range(12):
+        m.advance(0.05)
+        f.on_tx(b"AT\r\n")
+    assert u.rx == b"OK\r\n"
+    m.advance(0.1)
+    assert u.rx == b"OK\r\n\r\nready\r\n"
+    _ask(m, u, b"AT+QBLEINIT=2", b"OK")
+    _ask(m, u, b"AT+QBLENAME?", b"+QBLENAME:Quec_BT")
+    _ask(m, u, b"AT+QBLENAME=MST", b"OK")
+    f.power_off()
+    f.power_on()
+    m.advance(1)
+    _ask(m, u, b"AT+QBLENAME?", b"+QBLENAME:MST")               # it keeps that
 
 
 def test_only_the_network_that_is_there_can_be_joined():
@@ -958,3 +1095,25 @@ def test_a_wifi_network_with_other_than_ascii_characters():
     assert f'"{name}"'.encode() in u.rx
     f.on_tx("AT+QSTAAPINFODEF=EmuNet,\u00fc\u00fc\u00fc\u00fc\r\n".encode())      # 8 bytes: long enough
     assert f.cfg.stored == ("EmuNet", "\u00fc" * 4)
+
+
+def test_the_dashboard_logs_the_answers_and_changes_none():
+    from unittest.mock import MagicMock
+    from marsemu.ui.session import DeviceSession
+    script = (b"AT+QVERSION\r\n", b"AT+QMTOPEN=0,\"broker\",8883\r\n", b"AT+QSSLCERT=\"CA\",2,3\r\n", b"abc",
+              b"AT+QWLANOTA=\"http://x/y\"\r\n")
+    answers, logged = [], []
+    for watched in (False, True):
+        m, f, u = module()
+        f.got_ip = True
+        if watched:
+            session = MagicMock()
+            session.emu.fc41d = f
+            session._log = lambda ch, way, text: logged.append(text)
+            DeviceSession._hook_module(session)
+        for data in script:
+            f.on_tx(data)
+            m.advance(0.5)
+        answers.append(bytes(u.rx))
+    assert answers[0] == answers[1] and b"CONNECT" in answers[0]
+    assert "CONNECT" in logged and any("QMTOPEN: 0,0" in text for text in logged)

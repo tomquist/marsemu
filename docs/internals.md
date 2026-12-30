@@ -380,15 +380,32 @@ and commands in the wrong order (a second `AT+QBLEINIT`, advertising without a s
 the module's own firmware (202409090159 to 202512040647) on the emulated chip, not off a device;
 `tests/test_fc41d.py` holds the sequences. `Emulator.fc41d.on("at_error", fn)` reports each rejection with its reason,
 and the log shows it (`-v`). A command that only the model lacks is an `ERROR` too, with a warning.
-A connection that failed, was closed by its peer, was refused by the broker or went with
-the network leaves its number free. When the phone has gone the module advertises again by itself; up to 202409090159 (the model's
+A connection that failed, was closed by its peer or was refused by the broker leaves its number free. When the phone has gone the module advertises again by itself; up to 202409090159 (the model's
 default) it reports `DISCONNECTED` all the same and takes another `AT+QBLEADVSTART`, later builds do not.
 It joins only the network that is there (`--ssid`, `--wifi-password`): it reports `SCAN_NO_AP` every six seconds for another
 name and nothing at all for a wrong password. A phone connects only while the device advertises, and waits until then.
 
-Not like the module yet: the framing of the replies
-(the module sends no empty line before them) and the format of `AT+QTIME`, `AT+QPING`, `AT+QWSCAN` and
-`AT+QWLANOTA`.
+Its answers are the module's, byte for byte: `tests/test_fc41d_firmware.py` sends about 110 commands to both and compares.
+There is no empty line before a reply, but one before a result (`+QMTOPEN: 0,0`, `+QIURC: …`) and before `CONNECT`.
+Not modelled: transparent mode (`AT+QIOPEN=…,"TCP",…,2`; no known firmware uses it), and how the module takes
+commands that no known firmware sends.
+
+After `AT+QRST` or power-on it takes 0.64 s until `ready`, and what the MCU sends meanwhile is lost. It keeps its
+Bluetooth name (`AT+QBLENAME`), without power too.
+
+When the network goes, the module closes its sockets and says so, but not its MQTT connection: it still calls that
+connected, answers `OK` to every `AT+QMTPUB`, which is lost, and does not open another one. The builds from 202501211626
+on report `+QMTSTAT: 0,1` when the access point is back. 202409090159 does not, nor does any build after `AT+QSTASTOP`:
+then it takes until a ping is not answered, up to two keepalive times and 10 s (`+QMTCONN: 0,1`, `+QMTSTAT: 0,2`).
+
+On `AT+QWLANOTA` the model loads the package (`--http-rule`), answers when it has all of it, about 10 s later, and
+restarts with the package's version, which stays in the state directory. The builds from 202506141125 on take only signed
+packages (`QLSECFOTA`) and answer `ERROR` to others. The older ones answer `OK` to whatever they get and restart, but
+their bootloader does not install a signed one.
+
+A bug in the module's build 202512040647, seen with its own firmware on the emulated chip and not confirmed on a device:
+`AT+QSTAAPINFODEF` while MQTT is connected makes it copy 4 GB from an invalid pointer. A real one should crash and
+restart; here the emulation gets very slow. 202409090159 does not do that, and the model does not imitate it.
 
 A CT meter (HME-3, HME-4) keeps its network in the MCU and gives the module a preset one when it is new. marsemu sets up
 such a device once, as its owner does with the app (`wifisetup.py`): over Bluetooth, with command 0x05 and

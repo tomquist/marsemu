@@ -64,6 +64,7 @@ Commands to the inverter and MPPT (frame index in id bits 24-28):
 """
 from __future__ import annotations
 
+import os
 import struct
 from typing import Optional, Sequence
 
@@ -305,7 +306,8 @@ def _cplus_front(emu, pack, index=0):
 def is_cplus(control, bms=None) -> bool:
     """Whether these images (paths or bytes) are a C Plus's.  Only its BMS has an image; the controls of the
     C/E and the C Plus have the same code, so without one the name of the file or its folders decides."""
-    return bms is not None or (isinstance(control, str) and "JPLS" in "/".join(control.replace("\\", "/").split("/")[-3:]).upper())
+    name = os.fspath(control) if isinstance(control, os.PathLike) else control
+    return bool(bms) or (isinstance(name, str) and "JPLS" in "/".join(name.replace("\\", "/").split("/")[-3:]).upper())
 
 
 class Jupiter:

@@ -220,7 +220,7 @@ class Network:
             self._later(10, lambda: cb(0))
             return
         if self.sock_mode != "real":
-            self._later(200, lambda: cb(566))
+            self._later(200, lambda: cb(0 if s.kind == "UDP" else 551))
             return
 
         def run():
@@ -240,7 +240,7 @@ class Network:
             except OSError as e:
                 log.info("socket %d: %s", s.sid, e)
                 if s.conn is None:
-                    mod.post(lambda: cb(566))
+                    mod.post(lambda: cb(551))
             mod.post(lambda: mod.socket_closed(s.sid, s))
         self._thread(run)
 

@@ -216,7 +216,7 @@ class CoreBluetoothPeripheral:
         m, cb = self.module, self._cb
         if m.ble_adv and self.service is None and m.ble_services and m.ble_chars:
             self._add_service(uuid16(m.ble_services[-1]), list(dict.fromkeys(uuid16(c) for c in m.ble_chars)))
-        name = m.ble_name or "Quec_BLE"
+        name = m.ble_name or "Quec_BT"
         with self._lock:
             want = name if (m.ble_adv and self.service is not None and not self.centrals) else None
             if want == self.advertising:

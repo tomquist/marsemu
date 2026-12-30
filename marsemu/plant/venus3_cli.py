@@ -338,18 +338,17 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
     say = say or (lambda text: None)
     topics: List[str] = []
 
-    def send_mode(cmd: str, t: str, acknowledged: bool, tries: int = 4) -> None:
-        """Send the mode; the Venus answers with the same command, and Control
-        147 and 148 lose one that arrives right after they subscribed: send it again."""
+    def send_until_answered(cmd: str, t: str, answer: str, tries: int = 4) -> None:
+        """Send a command, again until the device answers it.  Control 147 and 148 of the Venus lose one
+        that arrives right after they subscribed, the Jupiter C Plus 143 one right after its meter poll."""
         got: List[bool] = []
-        if acknowledged:
-            e.on("mqtt_publish", lambda _t, p: bytes(p).startswith(cmd.encode()) and got.append(True))
+        e.on("mqtt_publish", lambda _t, p: bytes(p).startswith(answer.encode()) and got.append(True))
 
         def send(left: int) -> None:
             if got:
                 return
             e.mqtt_inject(t, cmd)
-            if acknowledged and left > 1:
+            if left > 1:
                 device.sim.after(5.0, lambda: send(left - 1))
         send(tries)
 
@@ -452,8 +451,12 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
             e.mqtt_inject(t, f"cd={meter_cd},meter=3,mac={ct_mac}")
             device.sim.after(2.0, lambda: e.mqtt_inject(t, f"cd=2,md={mode}"))
             return
-        send_mode(f"cd=2,md={mode}", t, not isinstance(device, Jupiter))
-        device.sim.after(2.0, lambda: e.mqtt_inject(t, f"cd={meter_cd},meter=3,mac={ct_mac}"))
+        send_until_answered(f"cd=2,md={mode}", t, f"cd=2,md={mode}")
+        meter = f"cd={meter_cd},meter=3,mac={ct_mac}"
+        if isinstance(device, Jupiter):
+            device.sim.after(2.0, lambda: send_until_answered(meter, t, f"cd={meter_cd},"))
+        else:
+            device.sim.after(2.0, lambda: e.mqtt_inject(t, meter))
 
     def subscribed(t):
         topics.append(t)

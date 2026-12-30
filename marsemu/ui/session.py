@@ -196,10 +196,10 @@ class DeviceSession:
 
         orig_line = mod.line
 
-        def line(text: str, delay_ms=None) -> None:
+        def line(text: str, *args, **kw) -> None:
             if text not in ("OK", "") and not text.startswith("+QIRD"):
                 self._log(self.fc41d_uart, "FC41D→MCU", redact_wifi(text)[:300])
-            orig_line(text, delay_ms)
+            orig_line(text, *args, **kw)
         mod.line = line
 
         def pub(topic: str, payload) -> None:
