@@ -176,7 +176,10 @@ reports and grants its permissions, the firmware closes the grid relay, finds
 its phase with its own 2 kW charge or discharge test and covers the house
 (within the 50-70 W its controller leaves on the grid). The hardware protection is
 the Venus D's on other pins (PE7, PE8, PE10, PE11, status PE12, reset PB3): it trips
-on request ([faults](interfaces.md#faults-venus)) and stays latched until the firmware resets it. The plant's
+on request ([faults](interfaces.md#faults-venus)) and stays latched until the firmware
+resets it 60 s later. PE7 and PE8 share an interrupt, as do PE10 and PE11, and the
+firmware switches it off until it has dealt with a trip: of two at a time it reports one
+only with the next trip. The plant's
 inductance, bus capacitance and LLC ratio are estimates. It runs at about a
 sixth of real time.
 

@@ -522,6 +522,7 @@ in place of the factory, the app or the user is logged once, at info level (`-v`
 | Venus D: slave flag (0x202) in the packs behind the first, or in all with `coded_stack=True` and a press of the BMS key | the coding of the stack, the user | |
 | Jupiter C Plus: address of the master pack in the BMS EEPROM | the coding | |
 | MPPT models: reference voltage, on a Jupiter also PE voltage and temperature, are constants | the board | `--mppt` with its firmware |
+| Jupiter inverter model: power factor 1.00 and version 106, always | the board (it has no firmware here) | |
 
 A command that the firmware loses is sent again, as a user would do, but that is the firmware's failure and
 no help: each repeat is a **warning**, and so is a device that never answers. (Venus control 147 and 148 lose the first

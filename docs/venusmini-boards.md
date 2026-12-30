@@ -66,9 +66,9 @@ firmware sets with the DAC.  Micro 276 and DC/DC 269, all **code**, checked in t
 
 | comparator | threshold | what the firmware does |
 |---|---|---|
-| inverter COMP2, PA3 | 3900 counts: 540 V at the bus channel's scale | counts the edges (EXTI 22); more than 5 stop it with fault bit `1000`; it starts again after 1000 ticks at 520.0 V or less, which shows that PA3 is the bus voltage |
-| inverter COMP3, PC1 | 2978 counts: 12.0 A (Micro 270: 2792, 9.6 A) at the bridge current's scale | HRTIM fault 5 switches the bridge off, the firmware switches it on again every period (a current limit); more than 200 edges with less than 20 V at the output are a short circuit, fault bit `80` |
-| DC/DC COMP3, PC1 | 3695 counts: 540 V at the bus channel's scale | one edge stops the converter, fault bit `2` |
+| inverter COMP2, PA3 | 3900 counts: 540 V at the bus channel's scale | counts the edges (EXTI 22); more than 5 stop it with fault bit `1000` (fourth word of its status); it starts again after 1000 ticks at 520.0 V or less, which shows that PA3 is the bus voltage |
+| inverter COMP3, PC1 | 2978 counts: 12.0 A (Micro 270: 2792, 9.6 A) at the bridge current's scale | HRTIM fault 5 switches the bridge off, the firmware switches it on again every period (a current limit); more than 200 edges with less than 20 V at the output are a short circuit, fault bit `80`. 384 edges while feeding 589 W made it leave the grid for up to 20 s and report bit `8000000` of the second word (meaning not known) |
+| DC/DC COMP3, PC1 | 3695 counts: 540 V at the bus channel's scale | one edge stops the converter, fault bit `2`, until the input has been low for 30 s |
 | DC/DC COMP1, PA1 | 2737 counts | 10 edges set fault bit `1` |
 
 The models feed bus voltage and bridge current to these pins, so the

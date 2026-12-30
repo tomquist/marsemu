@@ -330,7 +330,7 @@ marsemu venusce CONTROL.bin BMS.bin --fault 90:bus_overvoltage=trip
 ```
 
 On the Venus D, E 3.0 and C/E a trip switches the power stage off in hardware and stays
-latched until the firmware resets it (the Venus D and E 3.0 after 60 s), also after `clear`. `status()["protection"]` lists what is
+latched until the firmware resets it, which it does 60 s later (in standby about 1 s), also after `clear`. `status()["protection"]` lists what is
 latched (`tripped`) and counts trips and resets. The board's thresholds are not known, so
 there a trip only comes from here. The Mini has no latch: comparators in its MCUs count
 crossings of thresholds that the firmware sets, also those of the modelled bus voltage and bridge

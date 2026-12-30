@@ -140,7 +140,8 @@ Comparators outside the MCU keep a trip in a latch (**code** and
   over-current, 0x08 battery over-current.
 * PB3 high resets the latch.  The firmware holds it high while it starts, and in
   standby, 60 s after the fault, from the time it finds PB1 low until PB1 is high
-  again.  Then it starts the converters as after power-on.
+  again.  Then it starts the converters as after power-on.  A trip that comes in
+  standby is reset within about a second and not reported.
 * The set-up of these pins is the same in Micro 115 (D) and 116, 117 and 1210 (E 3.0).
 
 As the firmware leaves the first millisecond to the hardware, the model
