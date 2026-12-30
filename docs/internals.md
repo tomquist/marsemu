@@ -388,7 +388,11 @@ name and nothing at all for a wrong password. A phone connects only while the de
 
 Not like the module yet: the framing of the replies
 (the module sends no empty line before them) and the format of `AT+QTIME`, `AT+QPING`, `AT+QWSCAN` and
-`AT+QWLANOTA`, and the connection being announced again when the firmware ignores it.
+`AT+QWLANOTA`.
+
+A CT meter (HME-3, HME-4) keeps its network in the MCU and gives the module a preset one when it is new. marsemu sets up
+such a device once, as its owner does with the app (`wifisetup.py`): over Bluetooth, with command 0x05 and
+`name<.,.>password`. Not with `--no-wifi`, and not when another Bluetooth client has connected first.
 
 Two details only show up after minutes of running. The Hame module answers
 `AT+QGETWIFISTATE` as `ssid=…,bssid=…,rssi=…,channel=…`, not in the manual's

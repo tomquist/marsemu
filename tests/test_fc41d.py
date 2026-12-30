@@ -272,7 +272,7 @@ def test_what_was_cut_off_can_be_opened_again(cut):
         assert b'+QIURC: "closed",2' in u.rx and b"+QMTSTAT: 0,1" in u.rx
         if cut == b"AT+QSTASTOP":
             _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,558")
-            _ask(m, u, b"AT+QSTAAPINFODEF=EmuNet,emulator", b"GOT_IP")
+            _ask(m, u, b"AT+QSTAAPINFODEF=EmuNet,emulator", b"GOT_IP", 1.5)
         _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,0")
     _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
     _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
@@ -305,7 +305,7 @@ def test_losing_the_network_ends_what_is_under_way(last):
     m.advance(1)
     assert not f.mqtt[0].open and not f.mqtt[0].connected and b": 0,0" not in u.rx
     f.wifi_restore()
-    m.advance(7)
+    m.advance(8)
     _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
     _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
 
@@ -404,29 +404,6 @@ def test_cert_upload():
     f.cfg.preloaded_certs["User Key"] = "236f"
     f.on_tx(b"AT+QSSLCERT?\r\n")
     assert b'+QSSLCERT: "CA",1,' in u.rx and b'+QSSLCERT: "User Key",1,236f\r\n' in u.rx
-
-
-def test_wifi_autojoin_waits_for_idle():
-    m, f, u = module(wifi_connect_ms=100, wifi_idle_ms=500)
-    f.power_on()
-    for _ in range(5):  # MCU busy: a command every 200 ms
-        f.on_tx(b"AT\r\n")
-        m.advance(0.2)
-    assert not f.wifi_up
-    m.advance(1.0)
-    assert f.wifi_up and b"+QSTASTAT:WLAN_CONNECTED" in u.rx
-
-
-def test_a_join_held_back_until_asked_has_its_address_at_once():
-    m, f, u = module(wifi_connect_ms=100, wifi_idle_ms=500)
-    f.power_on()
-    for _ in range(5):
-        f.on_tx(b"AT\r\n")
-        m.advance(0.2)
-    while not f.wifi_up:                        # a B2500 (V226.5) polls like this,
-        f.on_tx(b"AT+QSTAST\r\n")
-        m.advance(0.01)
-    assert f.got_ip                             # and opens MQTT at the first STATION_UP
 
 
 def test_spi_nor_flash():
@@ -845,7 +822,7 @@ def test_only_the_network_that_is_there_can_be_joined():
     _ask(m, u, b"AT+QSTAAPINFODEF?", b'+QSTAAPINFODEF: "EmuNet","wrongpass1"')
     _ask(m, u, b"AT+QSTAAPINFO=NoSuchNet,emulator", b"OK", 14)
     assert u.rx.count(b"+QSTASTAT:SCAN_NO_AP") == 3 and not f.wifi_up
-    _ask(m, u, b"AT+QSTAAPINFO=EmuNet,emulator", b"+QSTASTAT:GOT_IP")
+    _ask(m, u, b"AT+QSTAAPINFO=EmuNet,emulator", b"+QSTASTAT:GOT_IP", 1.5)
     assert f.stored == ("EmuNet", "wrongpass1")                 # after a restart it is back to that
     f.power_off()
     f.power_on()
@@ -866,7 +843,7 @@ def test_the_network_comes_back():
         m.advance(20)
         assert not f.wifi_up and u.rx.count(b"SCAN_NO_AP") == 3
         f.wifi_restore()
-        m.advance(7)
+        m.advance(8)
         assert f.got_ip
 
 
@@ -897,3 +874,14 @@ def test_a_phone_writes_only_to_what_the_device_offers():
     u.rx.clear()
     f.ble_write(b"lost", "abcd")
     assert not u.rx
+
+
+def test_no_address_after_the_network_has_gone():
+    m, f, u = module(wifi_connect_ms=100, boot_ms=10)
+    f.power_on()
+    m.advance(0.5)
+    assert f.wifi_up and not f.got_ip
+    f.wifi_disconnect()
+    u.rx.clear()
+    m.advance(5)
+    assert not f.got_ip and b"GOT_IP" not in u.rx

@@ -102,16 +102,8 @@ class Fc41dConfig:
     wifi_provisioned: bool = True
     #: Wi-Fi association delay after boot / AT+QSTAAPINFO
     wifi_connect_ms: int = 1500
-    #: auto-join only once the MCU has not sent a command for this long:
-    #: several firmwares drop URCs that arrive while they wait for a response
-    wifi_idle_ms: int = 2500
-    #: ...but never later than this after power-on
-    wifi_max_ms: int = 20000
-    #: if the firmware does nothing with the network this long after GOT_IP
-    #: (it probably missed the URC), announce the connection again the way
-    #: a module does after a reconnect (at most wifi_reannounce_max times)
-    wifi_reannounce_ms: int = 8000
-    wifi_reannounce_max: int = 3
+    #: from there to the address (as with the module's own firmware)
+    dhcp_ms: int = 1000
     echo: bool = False
     #: BSSID reported by AT+QGETWIFISTATE (devices report it as wifi_mac)
     bssid: str = "02:00:00:00:00:01"
@@ -305,16 +297,10 @@ class Fc41d(UartDevice):
         self.certs: Dict[str, bytes] = getattr(self, "certs", {})  # persisted by the module (flash)
         self.urc_cfg: List[str] = []
         self.booted = False
-        self.last_cmd_t = 0.0
         self.boot_t = self.m.clock.seconds
-        self._join = 0
+        self._join = self._link = 0
         #: the network the module is in or tries to join
         self.joining: Optional[Tuple[str, str]] = self.stored
-        self.wifi_asked = False
-        self.wifi_held = False
-        self.net_activity_t = 0.0
-        self.ip_t = 0.0
-        self.reannounced = 0
 
     # ---------------------------------------------------------------- events
     def on(self, event: str, fn: Callable) -> None:
@@ -559,7 +545,6 @@ class Fc41d(UartDevice):
                 del self.buf[:rest]
                 header = [unq(f) for f in fields]
                 self.emit("at", pfx + ",".join(fields) + f",<{n} bytes hex>")
-                self.last_cmd_t = self.m.clock.seconds
                 with self._rejecting(pfx + ",".join(fields)):
                     self.inline_QBLEGATTSNTFY(header, bytes.fromhex(hexpart.decode()))
                 return True
@@ -598,7 +583,6 @@ class Fc41d(UartDevice):
         header = [unq(f) for f in fields] + ([unq(a) for a in split_args(extra)] if extra else [])
         atlog.debug(">> %s<%d bytes>", pfx + ",".join(fields), len(payload))
         self.emit("at", pfx + ",".join(fields) + f",<{len(payload)} bytes>")
-        self.last_cmd_t = self.m.clock.seconds
         with self._rejecting(pfx + ",".join(fields)), self._answering(pfx[3:-1]):
             need(pfx != "AT+QBLEGATTSNTFY=", "not two hex digits for each byte")
             need(len(payload) == n, f"{len(payload)} bytes instead of {n}")
@@ -612,7 +596,6 @@ class Fc41d(UartDevice):
             return
         atlog.debug(">> %s", line)
         self.emit("at", line)
-        self.last_cmd_t = self.m.clock.seconds
         up = line.upper()
         if up == "AT":
             self.ok()
@@ -680,26 +663,12 @@ class Fc41d(UartDevice):
             self.urc(self.cfg.boot_banner, self.cfg.boot_ms)
         self.booted = True
         if self.stored:
-            self.later(self.cfg.boot_ms + self.cfg.wifi_connect_ms, self._wifi_autojoin, "wifi")
-
-    def _wifi_autojoin(self, join: int = 0) -> None:
-        if self.wifi_up or join != self._join:
-            return
-        idle = (self.m.clock.seconds - self.last_cmd_t) * 1000
-        since_boot = (self.m.clock.seconds - self.boot_t) * 1000
-        if (idle < self.cfg.wifi_idle_ms or self.raw_wait is not None) and since_boot < self.cfg.wifi_max_ms \
-                and not self.wifi_asked:
-            self.wifi_held = True
-            self.later(100, self._wifi_autojoin, "wifi")
-            return
-        # A real module has had its address for a while when the firmware asks
-        # after a join that was held back; some open MQTT within 10 ms.
-        self._try_join(join, 0 if self.wifi_held and self.wifi_asked else 300)
+            self.later(self.cfg.boot_ms + self.cfg.wifi_connect_ms, lambda: self._try_join(0), "wifi")
 
     #: ms between two reports that the network is not there, as the module's own firmware sends them
     SCAN_MS = 6250.0
 
-    def _try_join(self, join: int, dhcp_ms: int = 300) -> None:
+    def _try_join(self, join: int) -> None:
         if join != self._join or self.wifi_up or not self.joining:
             return
         ssid, password = self.joining
@@ -711,46 +680,24 @@ class Fc41d(UartDevice):
         elif password != self.cfg.password:         # the module says nothing about that
             log.warning("the module has another password than the Wi-Fi network %r (--wifi-password)", ssid)
         else:
-            self._associated(dhcp_ms)
-
-    def _net_used(self) -> None:
-        self.net_activity_t = self.m.clock.seconds
-
-    def _reannounce_check(self) -> None:
-        if not self.got_ip or self.reannounced >= self.cfg.wifi_reannounce_max:
-            return
-        if self.net_activity_t >= self.ip_t:
-            return  # firmware is using the network: it saw the URC
-        idle = (self.m.clock.seconds - self.last_cmd_t) * 1000
-        if idle < self.cfg.wifi_idle_ms or self.raw_wait is not None:
-            self.later(500, self._reannounce_check, "wifi-re")
-            return
-        self.reannounced += 1
-        log.info("firmware ignored the Wi-Fi connection; announcing it again (reconnect)")
-        self.urc("+QSTASTAT:WLAN_CONNECTED")
-        self.later(300, lambda: self.urc("+QSTASTAT:GOT_IP"), "dhcp")
-        self.ip_t = self.m.clock.seconds
-        self.later(self.cfg.wifi_reannounce_ms, self._reannounce_check, "wifi-re")
+            self._associated()
 
     def wifi_restore(self) -> None:
         """The access point is back; the module finds it the next time it looks."""
         self.ap_down = False
 
-    def _associated(self, dhcp_ms: int = 300) -> None:
+    def _associated(self) -> None:
         self.wifi_up = True
         self.urc("+QSTASTAT:WLAN_CONNECTED")
         self.emit("wifi", "connected")
-        if dhcp_ms:
-            self.later(dhcp_ms, self._got_ip, "dhcp")
-        else:
-            self._got_ip()
+        self._link += 1
+        link = self._link
+        self.later(self.cfg.dhcp_ms, lambda: self.wifi_up and link == self._link and self._got_ip(), "dhcp")
 
     def _got_ip(self) -> None:
         self.got_ip = True
         self.urc("+QSTASTAT:GOT_IP")
         self.emit("wifi", "got_ip")
-        self.ip_t = self.m.clock.seconds
-        self.later(self.cfg.wifi_reannounce_ms, self._reannounce_check, "wifi-re")
 
     def wifi_disconnect(self) -> None:
         """Simulate losing the access point, until :meth:`wifi_restore`."""
@@ -839,7 +786,6 @@ class Fc41d(UartDevice):
         self.ok()
 
     def at_QGETIP(self, mode, args):
-        self.wifi_asked = True
         need(args == ["station"], "no such interface")
         c = self.cfg
         # no blank line before it: the Venus C/E keeps the IP only if the first
@@ -898,12 +844,10 @@ class Fc41d(UartDevice):
         self.stored = self.cfg.stored = self.joining    # it keeps this one over a restart
 
     def at_QSTAST(self, mode, args):
-        self.wifi_asked = True
         self.line("+QSTAST:" + ("STATION_UP" if self.wifi_up else "STATION_DOWN"))
         self.ok()
 
     def at_QGETWIFISTATE(self, mode, args):
-        self.wifi_asked = True
         if self.wifi_up:
             # the Hame module firmware answers in key=value form (not the
             # manual's positional one); the device firmwares look for "ssid="
@@ -1200,7 +1144,6 @@ class Fc41d(UartDevice):
         self.ok()
 
     def at_QMTOPEN(self, mode, args):
-        self._net_used()
         if mode == "query":
             for s in self.mqtt.values():
                 if s.open:
@@ -1228,7 +1171,6 @@ class Fc41d(UartDevice):
         self.urc(f"+QMTOPEN: {s.idx},{rc}", 30)
 
     def at_QMTCONN(self, mode, args):
-        self._net_used()
         if mode == "query":
             for s in self.mqtt.values():
                 if s.open:
@@ -1392,7 +1334,6 @@ class Fc41d(UartDevice):
         self.ok()
 
     def at_QHTTPGET(self, mode, args):
-        self._net_used()
         url = self.http_cfg["url"]
         need(url, "no URL")
         need(self.got_ip, "no network")
@@ -1402,7 +1343,6 @@ class Fc41d(UartDevice):
         self._http("GET", url, b"")
 
     def at_QHTTPPOST(self, mode, args):
-        self._net_used()
         n = int(args[0])
         url = self.http_cfg["url"]
         need(url, "no URL")
@@ -1454,7 +1394,6 @@ class Fc41d(UartDevice):
         self.ok()
 
     def at_QIOPEN(self, mode, args):
-        self._net_used()
         sid = number(args[0], 0, MAX_SOCKET, "connection")
         kind = unq(args[1]).upper()
         need(kind in ("TCP", "UDP", "TCP LISTENER", "UDP SERVICE"), "no such service")

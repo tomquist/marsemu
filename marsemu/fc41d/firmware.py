@@ -368,7 +368,6 @@ class Fc41dFirmware(Fc41d):
             return
         atlog.debug(">> %s", line)
         self.emit("at", line)
-        self.last_cmd_t = self.m.clock.seconds
         if network and not self.libretiny:
             # taken literally, as the module does: blanks, quotes, any encoding
             ssid, password = (x.encode("latin1").decode("utf-8", "surrogateescape") for x in network.group(2, 3))
@@ -519,7 +518,6 @@ class Fc41dFirmware(Fc41d):
 
     def _leased(self) -> None:
         self.got_ip = True
-        self.ip_t = self.m.clock.seconds
         self.emit("wifi", "got_ip")
 
     def wifi_disconnect(self) -> None:

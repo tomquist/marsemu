@@ -286,7 +286,14 @@ class Emulator:
 
     # ----------------------------------------------------------------- fc41d
     def _make_module(self, network: Network, config: Fc41dConfig) -> Fc41d:
-        self._read_module_state(config)
+        from .wifisetup import WifiSetup
+        new = self._read_module_state(config)
+        mod = self._new_module(network, config)
+        #: gives a new device its network, as the owner does with the app
+        self.wifi_setup = WifiSetup(mod, new)
+        return mod
+
+    def _new_module(self, network: Network, config: Fc41dConfig) -> Fc41d:
         if self._fc41d_firmware is None:
             return Fc41d(self.machine, network, config)
         from .fc41d.firmware import Fc41dFirmware, load_image
@@ -435,9 +442,11 @@ class Emulator:
         if self.base != m.flash_base:
             log.info("application image linked at 0x%08x (no bootloader in file)", self.base)
 
-    def _read_module_state(self, config: Fc41dConfig) -> None:
+    def _read_module_state(self, config: Fc41dConfig) -> bool:
+        """Returns whether the device is new: nobody has set it up yet."""
         self._module_certs = {}
-        _, mod_path = self._paths()
+        flash_path, mod_path = self._paths()
+        new = not (flash_path and os.path.exists(flash_path))
         if mod_path and os.path.exists(mod_path):
             st = json.load(open(mod_path))
             self._module_certs = {k: bytes.fromhex(v) for k, v in st.get("certs", {}).items()}
@@ -445,6 +454,8 @@ class Emulator:
             # (older versions saved the default network too)
             if wifi[0] is not None and wifi != (Fc41dConfig.ssid, Fc41dConfig.password):
                 config.stored = wifi
+            new = new or st.get("new", False)
+        return new
 
     def save_state(self) -> None:
         try:
@@ -463,7 +474,8 @@ class Emulator:
                 write_whole(flash_path, flash)
                 wifi = self.fc41d.cfg.stored    # set by the MCU
                 self._write_json(mod_path, {"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
-                                            **({"ssid": wifi[0], "password": wifi[1]} if wifi else {})})
+                                            **({"ssid": wifi[0], "password": wifi[1]} if wifi else {}),
+                                            "new": self.wifi_setup.pending})
                 if keeps and self._record != record:
                     self._write_json(self._record_path(), record)
                     self._record = record
