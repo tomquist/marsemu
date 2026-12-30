@@ -18,12 +18,12 @@ FW = os.environ.get("MARSEMU_FIRMWARE", "firmware")
 EXTRA = os.environ.get("MARSEMU_ARCHIVE", "")
 
 CASES = [
-    # (id, glob, virtual seconds budget)
+    # (id, glob, virtual seconds budget); a Jupiter tries its Wi-Fi again only after about 90 s
     ("b2500-v2-HMA-V232", f"{FW}/HMA-1/V232/*.bin", 40),
     ("b2500-v2-HMA-V255", f"{FW}/HMA-1/V255/*V255.2.bin", 40),
     ("b2500-v1-HMB-V144", f"{FW}/HMB-1/V144/*.bin", 40),
     ("b2500-HMJ-V118", f"{FW}/HMJ-2/V118/*.bin", 40),
-    ("jupiter-HMN-V142", f"{FW}/HMN-1/V142/*.bin", 70),
+    ("jupiter-HMN-V142", f"{FW}/HMN-1/V142/*.bin", 130),
     ("venus-HMG-V154", f"{FW}/HMG-50/V154/*.bin", 70),
 ]
 if EXTRA:
@@ -31,7 +31,7 @@ if EXTRA:
         ("venus3-VNSE3-151", f"{EXTRA}/**/VNSE3-0/Control/151/*.bin", 70),
         ("venus3-VNSE3-401", f"{EXTRA}/**/VNSE3-0/Control/401/*.bin", 70),
         ("ct002-HME4-124", f"{EXTRA}/**/HME-4/124/*.bin", 90),
-        ("jupiter-JPLS-143", f"{EXTRA}/**/JPLS-8H/143/*.bin", 70),
+        ("jupiter-JPLS-143", f"{EXTRA}/**/JPLS-8H/143/*.bin", 130),
         ("venus-mini-VNSEMINI-309", f"{EXTRA}/**/VNSEMINI-0/Control/309/*.bin", 40),
         ("hmi-HMI-1-132", f"{EXTRA}/**/HMI-1/Control/132/*.bin", 40),
     ]
@@ -580,7 +580,7 @@ def test_jupiter_with_pv_covers_the_load():
     subs = []
     v.control.on("mqtt_subscribe", subs.append)
     try:
-        v.run(80, until=lambda: bool(subs))
+        v.run(130, until=lambda: bool(subs))
         assert subs
         v.run(2)
         v.control.mqtt_inject(subs[0], "cd=2,md=1")
@@ -608,7 +608,7 @@ def test_jupiter_c_plus_reports_mppt_and_bms_battery_current():
     v.control.on("mqtt_subscribe", subs.append)
     v.control.on("mqtt_publish", lambda t, p: pubs.append(p.decode("latin1") if isinstance(p, bytes) else p))
     try:
-        v.run(80, until=lambda: bool(subs))
+        v.run(130, until=lambda: bool(subs))
         assert subs
         v.run(20)
         v.control.mqtt_inject(subs[0], "cd=14")
@@ -642,7 +642,7 @@ def test_jupiter_c_plus_with_its_bms_firmware(bms_version):
     v.control.on("mqtt_publish", lambda t, p: pubs.append(p.decode("latin1") if isinstance(p, bytes) else p))
     v.bus.monitors.append(lambda f: frames.append(f.ident) if f.sender is v.bms_can else None)
     try:
-        v.run(80, until=lambda: bool(subs))
+        v.run(130, until=lambda: bool(subs))
         assert subs
         v.run(20)
         v.control.mqtt_inject(subs[0], "cd=14")
@@ -1500,7 +1500,8 @@ def test_ui_session_steers(name, control, bms):
     s.start()
     try:
         deadline = time.time() + 900
-        while s.read()["snapshot"]["t"] < 90 and time.time() < deadline:
+        end = 160 if cls is S.JupiterSession else 90         # a Jupiter is online after about 90 s
+        while s.read()["snapshot"]["t"] < end and time.time() < deadline:
             time.sleep(0.5)
         r = s.read()
     finally:
