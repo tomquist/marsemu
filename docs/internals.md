@@ -380,7 +380,10 @@ native accelerator:
   peripherals and the CLA's message RAMs); the ADC results are read-only; peripheral frame 2 (0x7000–0x7FFF)
   ignores 32-bit accesses. A 16-bit access to a control register of the eCAN is a note: the
   manual says it can corrupt the register, but shipped MPPT firmware does it at each message it sends. RAM starts with random content
-  (`--strict-seed`) and keeps it over a watchdog reset.
+  (`--strict-seed`) and keeps it over a watchdog reset. HMI 132 shows a difference then: it never sets the start time
+  of the timeout for messages from the FC41D (0x886C), and unless that word happens to be 0 it drops the first
+  MQTT message after power-on and answers from the second on. Whether a device does this is not known: its SRAM
+  could come up otherwise, or a bootloader clear it.
 * *stack*: a stack pointer that left the RAM. A stack that runs into other variables is not seen.
 * *flash*: a plain store (only TI's flash API programs it, which is not modelled), and fewer wait states than
   60 MHz needs (2 for the flash, 3 for the OTP).

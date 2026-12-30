@@ -70,7 +70,7 @@ PROG_RAM = (0x9000, 0xA000, 0, "L3 (CLA program RAM)")
 #: written by the CLA only / by the CPU only
 CLA_TO_CPU, CPU_TO_CLA = (0x1480, 0x1500), (0x1500, 0x1580)
 VECTORS = (0x0D00, 0x0E00)
-#: RAM that holds anything after power-on
+#: RAM that holds anything after power-on (the manuals promise no value)
 POWER_ON_RAM = ((0x0000, 0x0800), VECTORS, (0x1480, 0x1580), (0x8000, 0xA000))
 
 

@@ -711,6 +711,7 @@ def test_mppt_firmware_finds_the_maximum_power_point(path, version, commands, se
     e.run(seconds)
     st = plant.status()
     assert m.reset_count == 1 and not m.fault
+    assert m.strict and [v for v in m.violations() if not v["note"]] == []
     ver = [d for i, d in sent if i == 0x012101CB]
     assert ver and struct.unpack_from("<H", ver[0], 2)[0] == version
     # the status block: a header frame with the number of data frames, then the frames
@@ -744,6 +745,8 @@ def test_venus_d_with_its_mppt_firmware_charges_from_pv():
         assert v.mppt.pv_v[0] < 45                                           # off open circuit (48 V)
     finally:
         v.close()
+    found = [x for x in v.sim.violations() if x["mcu"] == "mppt"]
+    assert found and all(x["note"] for x in found)                             # (16-bit accesses to the eCAN)
 
 
 #: an inverter board ("micro") image to test instead of the archive's Micro 116, and the
@@ -1792,11 +1795,15 @@ def test_hmi_connects_to_the_grid_and_feeds_in():
     pv = [(f.energy - e) / 10 for f, e in zip(h.plant.inputs, e0)]
     # the firmware's MPPT works both strings (not yet at their maximum: see docs/devices.md)
     assert pv[0] > 0.5 * 300 and pv[1] > 0.3 * 250, pv
-    h.control.mqtt_inject(subs[0], "cd=1")
-    h.run(2)
+    # the start time of the firmware's receive timeout is never initialised: with the random RAM of strict
+    # mode it drops the first message after power-on (docs/internals.md)
+    for _ in range(2):
+        h.control.mqtt_inject(subs[0], "cd=1")
+        h.run(2)
     r = dict(kv.split("=", 1) for kv in pubs[-1].split(",") if "=" in kv)
     assert abs(int(r["grd_v"]) - 2300) < 30 and abs(int(r["grd_f"]) - 5000) < 10
     assert r["rel_s"] == "1"
+    assert h.control.machine.strict and h.control.machine.violations() == []
 
 
 @pytest.mark.firmware
