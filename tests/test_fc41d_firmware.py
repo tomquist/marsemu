@@ -280,7 +280,7 @@ def test_keeps_real_time(package):
 CONVERSATION = [
     b"AT", b"AT+QVERSION", b"AT+QWLMAC", b"AT+QSTAST", b"AT+QGETWIFISTATE", b"AT+QGETIP=station", b"AT+QSTAAPINFODEF?",
     b"AT+QWSCAN", b"AT+QTIME", b"AT+QNTP", b'AT+QPING="192.168.1.1"', b"AT+QPING=192.168.1.1", b"AT+QNOSUCH", b"AT+QSETBAUD?",
-    b"AT+QBLENAME=X", b"AT+QBLENAME?", b"AT+QBLEADDR?", b"AT+QBLESTAT", b"AT+QBLEINIT=2", b"AT+QBLEINIT?",
+    b"AT+QBLENAME?", b"AT+QBLENAME=X", b"AT+QBLENAME?", b"AT+QBLEADDR?", b"AT+QBLESTAT", b"AT+QBLEINIT=2", b"AT+QBLEINIT?",
     b"AT+QBLEGATTSSRV=ff00", b"AT+QBLEGATTSCHAR=ff02", b"AT+QBLEADVSTART", b"AT+QBLESTAT", b"AT+QBLEGATTSNTFY=ff02,1,61",
     b"AT+QBLEADVSTOP", b"AT+QBLEDEINIT", b'AT+QSSLCERT="CA",2,5', b"abcde", b'AT+QSSLCERT="CA",1', b"AT+QSSLCERT?",
     b'AT+QSSLCERT="CA",0', b'AT+QSSLCERT="CA",1', b'AT+QSSLCFG="version",0', b'AT+QSSLCFG="ciphersuite",0',
@@ -348,3 +348,18 @@ def test_the_model_answers_byte_for_byte_the_same(package):
         if said[0] != said[1]:
             different.append((line, *said))
     assert not different, "\n".join(map(str, different))
+    ready = []
+    for t in real, model:                       # a restart: nothing is heard until it is ready
+        t.rx.clear()
+        t.f.on_tx(b"AT+QRST\r\n")
+        for n in range(80):
+            t.run(0.01)
+            if b"ready" in t.rx:
+                break
+            if n < 55:
+                t.f.on_tx(b"AT\r\n")
+        ready.append(n * 0.01)
+        assert t.rx.count(b"OK\r\n") == 1 and b"ready" in t.rx
+        t.rx.clear()
+        t.run(0.1).ask(b"AT+QBLENAME?", b"+QBLENAME:X")
+    assert ready[0] == pytest.approx(ready[1], abs=0.05)

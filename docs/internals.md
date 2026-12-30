@@ -390,6 +390,9 @@ There is no empty line before a reply, but one before a result (`+QMTOPEN: 0,0`,
 Not modelled: transparent mode (`AT+QIOPEN=…,"TCP",…,2`; no known firmware uses it), and how the module takes
 commands that no known firmware sends.
 
+After `AT+QRST` or power-on it takes 0.64 s until `ready`, and what the MCU sends meanwhile is lost. It keeps its
+Bluetooth name (`AT+QBLENAME`), without power too.
+
 When the network goes, the module closes its sockets and says so, but not its MQTT connection: it still calls that
 connected, answers `OK` to every `AT+QMTPUB`, which is lost, and does not open another one. The builds from 202501211626
 on report `+QMTSTAT: 0,1` when the access point is back. 202409090159 does not, nor does any build after `AT+QSTASTOP`:

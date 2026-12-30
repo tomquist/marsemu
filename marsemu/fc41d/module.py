@@ -107,6 +107,8 @@ class Fc41dConfig:
     echo: bool = False
     #: the version the module has updated itself to (AT+QWLANOTA); kept in the state directory
     updated: str = ""
+    #: the name the MCU has given it (AT+QBLENAME); kept in the state directory
+    ble_name: str = "Quec_BT"
     #: BSSID reported by AT+QGETWIFISTATE (devices report it as wifi_mac)
     bssid: str = "02:00:00:00:00:01"
     #: how long the module takes to answer a command
@@ -127,7 +129,8 @@ class Fc41dConfig:
     latency_seed: Optional[int] = None
     #: "ready" banner after power-on / AT+QRST
     boot_banner: str = "ready"
-    boot_ms: int = 300
+    #: from there to the banner; until then the module takes no command (as with its own firmware)
+    boot_ms: int = 620
     #: answer AT+QSSLCERT? with "<kind>",<exists>,<checksum>; None: by module
     #: version (the CT00x firmwares expect no checksum from module builds
     #: 202406141323 and 202409090159 and one from later builds)
@@ -288,10 +291,11 @@ class Fc41d(UartDevice):
         self.got_ip = False
         self._ap_lost = False       # the access point went, not the module
         self._busy = False          # it loads an update, and takes no command
+        self._starting = False      # it starts, and what the MCU sends is lost
         #: the network a command of the MCU has brought it into
         self._told: Optional[Tuple[str, str]] = None
         self.ble_init = 0
-        self.ble_name = "Quec_BLE"
+        self.ble_name = self.cfg.ble_name       # (kept without power too)
         self.ble_adv = False
         self.ble_connected = False
         #: the phone has gone, and the module says so (see DISCONNECTED_BUILDS)
@@ -445,6 +449,8 @@ class Fc41d(UartDevice):
                 self.transcript.append((t, ">", bytes(data)))
             if len(self.transcript) > 20000:
                 del self.transcript[:10000]
+        if self._starting:
+            return
         if self.echo and self.raw_wait is None:
             self.send(data, 0.1)
         self.buf.extend(data)
@@ -681,11 +687,16 @@ class Fc41d(UartDevice):
         self.buf.clear()
         self.raw_wait = self._raw_echoed = None
         self._restart()
-        if self.cfg.boot_banner:
-            self.urc(self.cfg.boot_banner, self.cfg.boot_ms)
+        self._starting = True
+        self.later(self.cfg.boot_ms, self._started, "fc41d-start")
         self.booted = True
-        if self.stored:
-            self.later(self.cfg.boot_ms + self.cfg.wifi_connect_ms, lambda: self._try_join(0), "wifi")
+        if self.stored:                             # it looks for the network before it is ready
+            self.later(min(self.cfg.boot_ms, 300) + self.cfg.wifi_connect_ms, lambda: self._try_join(0), "wifi")
+
+    def _started(self) -> None:
+        self._starting = False
+        if self.cfg.boot_banner:
+            self.urc(self.cfg.boot_banner, 0.0)
 
     #: ms between two reports that the network is not there, as the module's own firmware sends them
     SCAN_MS = 6250.0
@@ -868,7 +879,9 @@ class Fc41d(UartDevice):
     def _reboot(self) -> None:
         for s in self.mqtt.values():
             self.net.mqtt_close(s)
-        self.m.clock.after_ms(50, self.power_on, "fc41d-reset")
+        self._starting = True
+        self.buf.clear()
+        self.m.clock.after_ms(20, self.power_on, "fc41d-reset")
 
     def at_QSETBAUD(self, mode, args):
         if mode == "set":
@@ -1012,7 +1025,7 @@ class Fc41d(UartDevice):
             self.line(f"+QBLENAME:{self.ble_name}")
             self.ok()
             return
-        self.ble_name = unq(",".join(args))
+        self.ble_name = self.cfg.ble_name = unq(",".join(args))
         log.info("BLE name: %s", self.ble_name)
         self.emit("ble_name", self.ble_name)
         self.ok()

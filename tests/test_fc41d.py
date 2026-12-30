@@ -429,7 +429,7 @@ def test_the_module_updates_itself(build, package, answer, version, monkeypatch)
     f.net.add_http_rule("module", 200 if data else 404, data)
     f.on_tx(b"AT+QWLANOTA=http://h/module.rbl\r\nAT+QBLENAME=X\r\n")
     m.advance(0.2)
-    assert u.rx == b"" and f.ble_name == "Quec_BLE"             # it takes no command meanwhile
+    assert u.rx == b"" and f.ble_name == "Quec_BT"             # it takes no command meanwhile
     m.advance(8)
     assert u.rx.startswith(answer + b"\r\n") and (b"ready" in u.rx) == (answer == b"OK")
     assert f.cfg.version[-12:] == ("202601010000" if version else build) and f.cfg.updated[-12:] == f.cfg.version[-12:] * bool(version)
@@ -445,11 +445,13 @@ def test_an_updated_module_stays_updated(tmp_path):
         return Emulator(str(image), profile="b2500-v3", state_dir=str(tmp_path / "state"))
     e = boot()
     e.fc41d.cfg.version = e.fc41d.cfg.updated = "FC41D.bin_202601010000"
+    e.fc41d.cfg.ble_name = "MST"
     e.save_state()
     e = boot()
     assert e.fc41d.cfg.version == "FC41D.bin_202601010000"
     e.save_state()
-    assert boot().fc41d.cfg.version == "FC41D.bin_202601010000"
+    e = boot()
+    assert e.fc41d.cfg.version == "FC41D.bin_202601010000" and e.fc41d.ble_name == "MST"
 
 
 def test_a_connection_that_failed_leaves_its_number_free():
@@ -916,11 +918,34 @@ def test_a_phone_notices_when_the_module_restarts_or_goes_off():
     f.ble_write(b"lost")                        # nobody is there
     assert states == ["connected", "disconnected"] and not f.ble_connected
     f.power_on()
+    m.advance(1)
     _advertise(m, f)
     f.ble_connect()
     f.on_tx(b"AT+QRST\r\n")
     m.advance(0.2)
     assert states == ["connected", "disconnected"] * 2
+
+
+def test_a_module_that_starts_hears_nothing():
+    m, f, u = module()
+    m.fc41d_test = f
+    f.on_tx(b"AT+QBLEINIT=2\r\n")
+    u.rx.clear()
+    f.on_tx(b"AT+QRST\r\nAT\r\n")                # what follows at once is lost too
+    assert u.rx == b"OK\r\n"
+    for _ in range(12):
+        m.advance(0.05)
+        f.on_tx(b"AT\r\n")
+    assert u.rx == b"OK\r\n"
+    m.advance(0.1)
+    assert u.rx == b"OK\r\n\r\nready\r\n"
+    _ask(m, u, b"AT+QBLEINIT=2", b"OK")
+    _ask(m, u, b"AT+QBLENAME?", b"+QBLENAME:Quec_BT")
+    _ask(m, u, b"AT+QBLENAME=MST", b"OK")
+    f.power_off()
+    f.power_on()
+    m.advance(1)
+    _ask(m, u, b"AT+QBLENAME?", b"+QBLENAME:MST")               # it keeps that
 
 
 def test_only_the_network_that_is_there_can_be_joined():

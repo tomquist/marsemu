@@ -136,7 +136,7 @@ class BlePeripheral:
         from bumble.transport.common import AsyncPipeSink
 
         address = Address(static_address(self.module.cfg.ble_mac))
-        name = self.module.ble_name or "Quec_BLE"
+        name = self.module.ble_name or "Quec_BT"
         link = self.link
         if link is None and self.transport_name.split(":", 1)[0] == "vhci":
             # a virtual adapter for the host's stack, and the device's own
@@ -195,7 +195,7 @@ class BlePeripheral:
         if m.ble_adv and not self.chars and m.ble_services and m.ble_chars:
             self._build_gatt(_uuid16(m.ble_services[-1]),
                              list(dict.fromkeys(_uuid16(c) for c in m.ble_chars)))
-        name = m.ble_name or "Quec_BLE"
+        name = m.ble_name or "Quec_BT"
         d.name = name
         want = bool(m.ble_adv) and self.connection is None
         if d.is_advertising:
