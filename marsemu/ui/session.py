@@ -339,7 +339,7 @@ class DeviceSession:
             self.faults[name] = on
             mod = self.emu.fc41d
             if name == "wifi":
-                mod.post(mod.wifi_disconnect if on else mod._wifi_connected)
+                mod.post(mod.wifi_disconnect if on else mod.wifi_restore)
             if name == "heat" and not on:
                 self.pack.temp_c = self.ambient_c
             label = {"wifi": "Wi‑Fi down", "ct": "CT002 offline", "heat": "pack over-temperature"}[name]

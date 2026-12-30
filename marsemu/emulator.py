@@ -286,17 +286,12 @@ class Emulator:
 
     # ----------------------------------------------------------------- fc41d
     def _make_module(self, network: Network, config: Fc41dConfig) -> Fc41d:
-        given = config.ssid, config.password
         self._read_module_state(config)
         if self._fc41d_firmware is None:
             return Fc41d(self.machine, network, config)
-        from .fc41d.firmware import Fc41dFirmware, is_libretiny, load_image
+        from .fc41d.firmware import Fc41dFirmware, load_image
         image = load_image(self._fc41d_firmware)
-        if is_libretiny(image):                 # its network is part of the build, not of the state
-            config.ssid, config.password = given
-        # a Quectel image may be updated to such a build later
-        asked = given if config.network_given or given != (Fc41dConfig.ssid, Fc41dConfig.password) else None
-        mod = Fc41dFirmware(self.machine, network, config, image, self.state_dir, wifi=asked)
+        mod = Fc41dFirmware(self.machine, network, config, image, self.state_dir)
         self.persist.append(mod)
         return mod
 
@@ -446,9 +441,10 @@ class Emulator:
         if mod_path and os.path.exists(mod_path):
             st = json.load(open(mod_path))
             self._module_certs = {k: bytes.fromhex(v) for k, v in st.get("certs", {}).items()}
-            for k in ("ssid", "password"):
-                if k in st:
-                    setattr(config, k, st[k])
+            wifi = st.get("ssid"), st.get("password", "")
+            # (older versions saved the default network too)
+            if wifi[0] is not None and wifi != (Fc41dConfig.ssid, Fc41dConfig.password):
+                config.stored = wifi
 
     def save_state(self) -> None:
         try:
@@ -465,8 +461,9 @@ class Emulator:
                     self._write_json(self._record_path(), {
                         **self._record, "pending": {**record, "flash": hashlib.sha256(flash).hexdigest()}})
                 write_whole(flash_path, flash)
+                wifi = self.fc41d.cfg.stored    # set by the MCU
                 self._write_json(mod_path, {"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
-                                            "ssid": self.fc41d.cfg.ssid, "password": self.fc41d.cfg.password})
+                                            **({"ssid": wifi[0], "password": wifi[1]} if wifi else {})})
                 if keeps and self._record != record:
                     self._write_json(self._record_path(), record)
                     self._record = record

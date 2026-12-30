@@ -78,6 +78,8 @@ OLD_CERT_FORMAT_BUILDS = ("202406141323", "202409090159")
 #: first, which takes about this long. Firmware drops a write that comes too
 #: soon after the connection event: the Venus E 3.0 one within 0.45 s.
 BLE_SETTLE_S = 1.0
+#: from the first advertisement to the connection of a phone that waits (0.3 s with the module's own firmware)
+BLE_CONNECT_MS = 300.0
 
 
 @dataclass
@@ -85,10 +87,12 @@ class Fc41dConfig:
     version: str = "FC41DAAR18A04M02_HM.bin_202409090159"
     wifi_mac: str = "c8:47:8c:00:00:01"
     ble_mac: str = "c8:47:8c:00:00:02"
+    #: the Wi-Fi network that is there.  A module with other settings does not get in
     ssid: str = "EmuNet"
     password: str = "emulator"
-    #: these two were asked for: a build with its own network gets them, whatever the saved state says
-    network_given: bool = False
+    #: network and password that the MCU stored in the module; None: marsemu stores those of the network
+    #: that is there, as the app would have (``wifi_provisioned``)
+    stored: Optional[Tuple[str, str]] = None
     rssi: int = -48
     ip: str = "192.168.1.50"
     gateway: str = "192.168.1.1"
@@ -252,6 +256,14 @@ class Fc41d(UartDevice):
         #: False while the MCU holds the module's power/enable line low (see
         #: :meth:`power_off`); it then neither answers nor sends anything
         self.powered = True
+        #: network and password in the module's flash
+        self.stored: Optional[Tuple[str, str]] = \
+            (self.cfg.stored or (self.cfg.ssid, self.cfg.password)) if self.cfg.wifi_provisioned else None
+        #: the access point is gone (:meth:`wifi_disconnect`)
+        self.ap_down = False
+        #: a phone waits for the device to advertise, and what it wants to write then
+        self.ble_wanted = False
+        self._ble_waiting: List[Tuple[bytes, str]] = []
         self._unknown: set = set()
         self.reset_state()
         machine.slice_hooks.append(self._drain_events)
@@ -296,6 +308,8 @@ class Fc41d(UartDevice):
         self.last_cmd_t = 0.0
         self.boot_t = self.m.clock.seconds
         self._join = 0
+        #: the network the module is in or tries to join
+        self.joining: Optional[Tuple[str, str]] = self.stored
         self.wifi_asked = False
         self.wifi_held = False
         self.net_activity_t = 0.0
@@ -665,11 +679,11 @@ class Fc41d(UartDevice):
         if self.cfg.boot_banner:
             self.urc(self.cfg.boot_banner, self.cfg.boot_ms)
         self.booted = True
-        if self.cfg.wifi_provisioned:
+        if self.stored:
             self.later(self.cfg.boot_ms + self.cfg.wifi_connect_ms, self._wifi_autojoin, "wifi")
 
-    def _wifi_autojoin(self) -> None:
-        if self.wifi_up:
+    def _wifi_autojoin(self, join: int = 0) -> None:
+        if self.wifi_up or join != self._join:
             return
         idle = (self.m.clock.seconds - self.last_cmd_t) * 1000
         since_boot = (self.m.clock.seconds - self.boot_t) * 1000
@@ -680,7 +694,24 @@ class Fc41d(UartDevice):
             return
         # A real module has had its address for a while when the firmware asks
         # after a join that was held back; some open MQTT within 10 ms.
-        self._wifi_connected(0 if self.wifi_held and self.wifi_asked else 300)
+        self._try_join(join, 0 if self.wifi_held and self.wifi_asked else 300)
+
+    #: ms between two reports that the network is not there, as the module's own firmware sends them
+    SCAN_MS = 6250.0
+
+    def _try_join(self, join: int, dhcp_ms: int = 300) -> None:
+        if join != self._join or self.wifi_up or not self.joining:
+            return
+        ssid, password = self.joining
+        if self.ap_down or ssid != self.cfg.ssid:
+            if not self.ap_down:
+                log.warning("the module looks for the Wi-Fi network %r, but there is only %r (--ssid)", ssid, self.cfg.ssid)
+            self.urc("+QSTASTAT:SCAN_NO_AP")
+            self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
+        elif password != self.cfg.password:         # the module says nothing about that
+            log.warning("the module has another password than the Wi-Fi network %r (--wifi-password)", ssid)
+        else:
+            self._associated(dhcp_ms)
 
     def _net_used(self) -> None:
         self.net_activity_t = self.m.clock.seconds
@@ -701,9 +732,11 @@ class Fc41d(UartDevice):
         self.ip_t = self.m.clock.seconds
         self.later(self.cfg.wifi_reannounce_ms, self._reannounce_check, "wifi-re")
 
-    def _wifi_connected(self, dhcp_ms: int = 300) -> None:
-        if self.wifi_up:
-            return
+    def wifi_restore(self) -> None:
+        """The access point is back; the module finds it the next time it looks."""
+        self.ap_down = False
+
+    def _associated(self, dhcp_ms: int = 300) -> None:
         self.wifi_up = True
         self.urc("+QSTASTAT:WLAN_CONNECTED")
         self.emit("wifi", "connected")
@@ -720,7 +753,14 @@ class Fc41d(UartDevice):
         self.later(self.cfg.wifi_reannounce_ms, self._reannounce_check, "wifi-re")
 
     def wifi_disconnect(self) -> None:
-        """Simulate losing the access point."""
+        """Simulate losing the access point, until :meth:`wifi_restore`."""
+        self.ap_down = True
+        if self.wifi_up:
+            self._leave()
+            join = self._join
+            self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
+
+    def _leave(self) -> None:
         self.wifi_up = self.got_ip = False
         self.urc("+QSTASTAT:WLAN_DISCONNECTED")
         for sid in list(self.sockets):
@@ -827,30 +867,35 @@ class Fc41d(UartDevice):
 
     def at_QSTASTOP(self, mode, args):
         self._join += 1                                 # one that is under way ends too
+        self.joining = None
         self.ok()
         if self.wifi_up:
-            self.wifi_disconnect()
+            self._leave()
 
     def at_QSTAAPINFO(self, mode, args):
-        if mode != "set":
-            self.line(f'+QSTAAPINFO: "{self.cfg.ssid}"')
-            self.ok()
-            return
+        need(mode == "set", "only with a network")
         need(args[0] and len(args) <= 2, "bad arguments")
         need(len(args) < 2 or 8 <= len(unq(args[1])) <= 64, "a Wi-Fi password has 8 to 64 characters")
-        self.cfg.ssid = unq(args[0])
-        if len(args) > 1:
-            self.cfg.password = unq(args[1])
-        self.emit("wifi_config", self.cfg.ssid, self.cfg.password)
-        log.info("firmware configured Wi-Fi: ssid=%r", self.cfg.ssid)
+        self.joining = unq(args[0]), unq(args[1]) if len(args) > 1 else ""
+        self.emit("wifi_config", *self.joining)
+        log.info("firmware configured Wi-Fi: ssid=%r", self.joining[0])
         self.ok()
         if self.wifi_up:
-            self.wifi_disconnect()
+            self._leave()
         self._join += 1
         join = self._join
-        self.later(self.cfg.wifi_connect_ms, lambda: join == self._join and self._wifi_connected(), "wifi")
+        self.later(self.cfg.wifi_connect_ms, lambda: self._try_join(join), "wifi")
 
-    at_QSTAAPINFODEF = at_QSTAAPINFO
+    def at_QSTAAPINFODEF(self, mode, args):
+        if mode != "set":
+            if self.stored:
+                ssid, password = self.stored
+                hidden = self.cfg.version[-12:] >= "202512"     # (when that began is not known: 202409090159 shows it)
+                self.line(f'+QSTAAPINFODEF: "{ssid}","{"********" if hidden else password}"')
+            self.ok()
+            return
+        self.at_QSTAAPINFO(mode, args)
+        self.stored = self.cfg.stored = self.joining    # it keeps this one over a restart
 
     def at_QSTAST(self, mode, args):
         self.wifi_asked = True
@@ -959,6 +1004,7 @@ class Fc41d(UartDevice):
         self.ble_adv, self.ble_left = True, False
         self.ok()
         self.emit("ble_adv", True)
+        self.later(BLE_CONNECT_MS, lambda: self.ble_wanted and self.ble_connect(), "ble-connect")
 
     def at_QBLEADVSTOP(self, mode, args):
         need(self.ble_adv and not self.ble_connected, "not advertising")
@@ -1009,15 +1055,29 @@ class Fc41d(UartDevice):
 
     # driven by the outside world
     def ble_connect(self) -> None:
+        """A phone connects; it waits if the device does not advertise yet."""
+        if self.ble_connected:
+            return
         if not self.powered:
             log.info("no BLE connection: the module is off")
             return
+        if not self.ble_adv:
+            log.info("the device does not advertise: the phone waits for it")
+            self.ble_wanted = True
+            return
+        self.ble_wanted = False
         self.ble_connected = True
         self.ble_connect_t = self.m.clock.seconds
         self.urc("+QBLESTAT:CONNECTED")
         self.emit("ble_state", "connected")
+        waiting, self._ble_waiting = self._ble_waiting, []
+        for data, uuid in waiting:
+            self.ble_write(data, uuid)
 
     def ble_disconnect(self) -> None:
+        self.ble_wanted, self._ble_waiting = False, []
+        if not self.ble_connected:
+            return
         self.ble_connected = False
         self._ble_held = []
         self.ble_left = self.ble_adv and self.cfg.version.endswith(DISCONNECTED_BUILDS)
@@ -1029,6 +1089,8 @@ class Fc41d(UartDevice):
         if not self.ble_connected:
             self.ble_connect()
         if not self.ble_connected:
+            if self.ble_wanted:
+                self._ble_waiting.append((bytes(data), uuid))
             return
         wait = self.ble_connect_t + BLE_SETTLE_S - self.m.clock.seconds
         if wait > 0 or self._ble_held:
@@ -1046,6 +1108,9 @@ class Fc41d(UartDevice):
                 self._ble_deliver(data, uuid)
 
     def _ble_deliver(self, data: bytes, uuid: str) -> None:
+        if uuid.lower() not in map(str.lower, self.ble_chars):
+            log.warning("the device has no BLE characteristic %s: the phone cannot write to it", uuid)
+            return
         if self.cfg.ble_rx_mode == "urc":
             self.send(f"\r\n+QBLEGATTSWRITE: {uuid},{len(data)},".encode() + data + b"\r\n")
         else:

@@ -383,8 +383,10 @@ and the log shows it (`-v`). A command that only the model lacks is an `ERROR` t
 A connection that failed, was closed by its peer, was refused by the broker or went with
 the network leaves its number free. When the phone has gone the module advertises again by itself; up to 202409090159 (the model's
 default) it reports `DISCONNECTED` all the same and takes another `AT+QBLEADVSTART`, later builds do not.
+It joins only the network that is there (`--ssid`, `--wifi-password`): it reports `SCAN_NO_AP` every six seconds for another
+name and nothing at all for a wrong password. A phone connects only while the device advertises, and waits until then.
 
-Not like the module yet: the password of the network is not checked, the framing of the replies
+Not like the module yet: the framing of the replies
 (the module sends no empty line before them) and the format of `AT+QTIME`, `AT+QPING`, `AT+QWSCAN` and
 `AT+QWLANOTA`, and the connection being announced again when the firmware ignores it.
 

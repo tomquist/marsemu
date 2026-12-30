@@ -415,21 +415,19 @@ def test_an_upload_that_ends_early_leaves_the_next_commands_alone(answer):
     assert b"".join(sent) == b"AT+QMTOPEN?\r\n" and f.raw_wait is None
 
 
-def test_an_update_to_a_build_with_its_own_network_gets_the_asked_one():
-    f = module(wifi=("MyNetwork", "MyPassword"))
-    assert f.cfg.ssid == Fc41dConfig.ssid
-    f.chip.updated = image(b"LibreTiny v1")
-    f._chip_reset()
-    assert (f.cfg.ssid, f.cfg.password) == ("MyNetwork", "MyPassword")
+def test_the_network_is_the_asked_one_whatever_the_module_is_set_to():
+    f = module()
+    f.command("AT+QSTAAPINFODEF=Elsewhere,12345678")
+    f._network_set(True)
+    assert f.ap.ssid == f.cfg.ssid == Fc41dConfig.ssid and f.stored == ("Elsewhere", "12345678")
 
 
-def test_the_default_network_can_be_asked_for():
+def test_network_options():
     parser = argparse.ArgumentParser()
     add_network_options(parser)
-    assert network_config(parser.parse_args([])) == {"ssid": Fc41dConfig.ssid, "password": Fc41dConfig.password,
-                                                     "network_given": False}
-    asked = network_config(parser.parse_args(["--ssid", Fc41dConfig.ssid]))
-    assert asked["network_given"] and Fc41dConfig(**asked).ssid == Fc41dConfig.ssid
+    assert network_config(parser.parse_args([])) == {"ssid": Fc41dConfig.ssid, "password": Fc41dConfig.password}
+    asked = network_config(parser.parse_args(["--ssid", "MyNetwork"]))
+    assert Fc41dConfig(**asked).ssid == "MyNetwork"
 
 
 def test_a_client_that_connects_while_the_ports_close_is_let_go():

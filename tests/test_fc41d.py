@@ -234,6 +234,13 @@ def test_the_module_rejects_what_its_own_firmware_rejects(name):
         assert (b"OK\r\n" in u.rx, b"ERROR\r\n" in u.rx) == (bool(taken), not taken), (i, cmd[:60], bytes(u.rx[:80]))
 
 
+def _advertise(m, f):
+    for cmd in BLE_SERVICE:
+        f.on_tx(cmd + b"\r\n")
+        m.advance(0.05)
+    assert f.ble_adv
+
+
 def _ask(m, u, cmd, answer, seconds=0.5):
     u.rx.clear()
     m.fc41d_test.on_tx(cmd + b"\r\n")
@@ -245,7 +252,7 @@ MQTT_OPEN = b'AT+QMTOPEN=0,"h",8883'
 UDP_OPEN = b'AT+QIOPEN=2,"UDP SERVICE","127.0.0.1",0,1,1'
 
 
-@pytest.mark.parametrize("cut", [b"AT+QMTDISC=0", b"AT+QSTASTOP", b"AT+QSTAAPINFODEF=net,12345678", "peer"])
+@pytest.mark.parametrize("cut", [b"AT+QMTDISC=0", b"AT+QSTASTOP", b"AT+QSTAAPINFODEF=EmuNet,emulator", "peer"])
 def test_what_was_cut_off_can_be_opened_again(cut):
     m, f, u = module(wifi_connect_ms=100)
     m.fc41d_test = f
@@ -265,8 +272,7 @@ def test_what_was_cut_off_can_be_opened_again(cut):
         assert b'+QIURC: "closed",2' in u.rx and b"+QMTSTAT: 0,1" in u.rx
         if cut == b"AT+QSTASTOP":
             _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,558")
-            f._wifi_connected()
-            m.advance(0.5)
+            _ask(m, u, b"AT+QSTAAPINFODEF=EmuNet,emulator", b"GOT_IP")
         _ask(m, u, UDP_OPEN, b"+QIOPEN: 2,0")
     _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
     _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
@@ -298,8 +304,8 @@ def test_losing_the_network_ends_what_is_under_way(last):
     f.wifi_disconnect()
     m.advance(1)
     assert not f.mqtt[0].open and not f.mqtt[0].connected and b": 0,0" not in u.rx
-    f._wifi_connected()
-    m.advance(0.5)
+    f.wifi_restore()
+    m.advance(7)
     _ask(m, u, MQTT_OPEN, b"+QMTOPEN: 0,0")
     _ask(m, u, b'AT+QMTCONN=0,"c"', b"+QMTCONN: 0,0,0")
 
@@ -363,6 +369,7 @@ def test_ble_writes_wait_until_the_connection_settles():
     connects, in order, as a phone's do; later ones go straight through."""
     from marsemu.fc41d.module import BLE_SETTLE_S
     m, f, u = module(ble_rx_mode="raw")
+    _advertise(m, f)
     f.ble_connect()
     assert b"+QBLESTAT:CONNECTED" in u.rx
     u.rx.clear()
@@ -812,6 +819,7 @@ def test_a_phone_notices_when_the_module_restarts_or_goes_off():
     m, f, u = module()
     states = []
     f.on("ble_state", states.append)
+    _advertise(m, f)
     f.ble_connect()
     f.power_off()
     assert states == ["connected", "disconnected"] and not f.ble_connected
@@ -819,7 +827,73 @@ def test_a_phone_notices_when_the_module_restarts_or_goes_off():
     f.ble_write(b"lost")                        # nobody is there
     assert states == ["connected", "disconnected"] and not f.ble_connected
     f.power_on()
+    _advertise(m, f)
     f.ble_connect()
     f.on_tx(b"AT+QRST\r\n")
     m.advance(0.2)
     assert states == ["connected", "disconnected"] * 2
+
+
+def test_only_the_network_that_is_there_can_be_joined():
+    """The replies are those of the module's own firmware."""
+    m, f, u = module(wifi_connect_ms=100, version="FC41DAAR18A04M02_HM.bin_202409090159")
+    m.fc41d_test = f
+    _ask(m, u, b"AT+QSTAAPINFO?", b"ERROR")
+    _ask(m, u, b"AT+QSTAAPINFODEF=EmuNet,wrongpass1", b"OK", 20)
+    assert b"QSTASTAT" not in u.rx and not f.wifi_up            # it does not say what is wrong
+    _ask(m, u, b"AT+QSTAST", b"STATION_DOWN")
+    _ask(m, u, b"AT+QSTAAPINFODEF?", b'+QSTAAPINFODEF: "EmuNet","wrongpass1"')
+    _ask(m, u, b"AT+QSTAAPINFO=NoSuchNet,emulator", b"OK", 14)
+    assert u.rx.count(b"+QSTASTAT:SCAN_NO_AP") == 3 and not f.wifi_up
+    _ask(m, u, b"AT+QSTAAPINFO=EmuNet,emulator", b"+QSTASTAT:GOT_IP")
+    assert f.stored == ("EmuNet", "wrongpass1")                 # after a restart it is back to that
+    f.power_off()
+    f.power_on()
+    m.advance(30)
+    assert not f.wifi_up
+
+
+def test_the_network_comes_back():
+    m, f, u = module(wifi_connect_ms=100, boot_ms=10)
+    f.power_on()
+    m.advance(5)
+    assert f.got_ip
+    for _ in range(2):
+        f.wifi_disconnect()
+        f.wifi_restore()
+        f.wifi_disconnect()
+        u.rx.clear()
+        m.advance(20)
+        assert not f.wifi_up and u.rx.count(b"SCAN_NO_AP") == 3
+        f.wifi_restore()
+        m.advance(7)
+        assert f.got_ip
+
+
+def test_a_phone_waits_until_the_device_advertises():
+    m, f, u = module(ble_rx_mode="raw")
+    f.ble_write(b"early")
+    m.advance(5)
+    assert not f.ble_connected and not u.rx
+    _advertise(m, f)
+    u.rx.clear()
+    m.advance(3)
+    assert f.ble_connected and bytes(u.rx).endswith(b"early")
+    f.ble_disconnect()
+    f.on_tx(b"AT+QBLEADVSTOP\r\n")
+    m.advance(0.1)
+    f.ble_connect()
+    f.ble_disconnect()                                          # gave up
+    f.on_tx(b"AT+QBLEADVSTART\r\n")
+    m.advance(3)
+    assert not f.ble_connected
+
+
+def test_a_phone_writes_only_to_what_the_device_offers():
+    m, f, u = module(ble_rx_mode="raw")
+    _advertise(m, f)
+    f.ble_connect()
+    m.advance(2)
+    u.rx.clear()
+    f.ble_write(b"lost", "abcd")
+    assert not u.rx

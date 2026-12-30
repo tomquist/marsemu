@@ -251,7 +251,7 @@ def interactive(emu: Emulator, stop_evt: threading.Event):
             elif cmd == "wifi-down":
                 mod.post(mod.wifi_disconnect)
             elif cmd == "wifi-up":
-                mod.post(mod._wifi_connected)
+                mod.post(mod.wifi_restore)
             elif cmd == "gpio":
                 port, pin = parts[1][0].upper(), int(parts[1][1:])
                 lvl = int(parts[2])
