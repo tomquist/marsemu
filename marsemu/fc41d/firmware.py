@@ -68,7 +68,10 @@ def image_version(image: bytes) -> str:
     at = re.search(rb"\0(\d\d:\d\d:\d\d)\0", image[name.end():name.end() + 0x400])
     if not day or not at:
         return name.group().decode()
-    built = datetime.strptime(f"{day.group(1).decode()} {at.group(1).decode()}", "%b %d %Y %H:%M:%S")
+    try:
+        built = datetime.strptime(f"{day.group(1).decode()} {at.group(1).decode()}", "%b %d %Y %H:%M:%S")
+    except ValueError:                          # no such date
+        return name.group().decode()
     return f"{name.group().decode()}_{built + timedelta(seconds=30):%Y%m%d%H%M}"
 
 

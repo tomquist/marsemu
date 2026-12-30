@@ -700,6 +700,8 @@ class Fc41d(UartDevice):
 
     #: ms between two reports that the network is not there, as the module's own firmware sends them
     SCAN_MS = 6250.0
+    #: ms from the loss of the network until it is found if it is back, and from there to the report that it is not
+    FOUND_MS, NOT_FOUND_MS = 700.0, 720.0
 
     def _try_join(self, join: int) -> None:
         if join != self._join or self.wifi_up or not self.joining:
@@ -708,7 +710,8 @@ class Fc41d(UartDevice):
         if self.ap_down or ssid != self.cfg.ssid:
             if not self.ap_down:
                 log.warning("the module looks for the Wi-Fi network %r, but there is only %r (--ssid)", ssid, self.cfg.ssid)
-            self.urc("+QSTASTAT:SCAN_NO_AP", blank=False)
+            self.later(self.NOT_FOUND_MS, lambda: join == self._join and self.joining and not self.wifi_up and
+                       self.urc("+QSTASTAT:SCAN_NO_AP", blank=False), "wifi")
             self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
         elif password != self.cfg.password:         # the module says nothing about that
             log.warning("the module has another password than the Wi-Fi network %r (--wifi-password)", ssid)
@@ -744,7 +747,7 @@ class Fc41d(UartDevice):
             self._leave()
             self._ap_lost = True
             join = self._join
-            self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
+            self.later(self.FOUND_MS, lambda: self._try_join(join), "wifi")
 
     def _leave(self) -> None:
         self.wifi_up = self.got_ip = self._ap_lost = False
@@ -752,6 +755,8 @@ class Fc41d(UartDevice):
         for sid in list(self.sockets):
             self.socket_closed(sid)
         for s in list(self.mqtt.values()):
+            if s.lost:                      # since an earlier time; its clock goes on
+                continue
             s.epoch += 1                    # what is under way ends without success
             if s.connected:
                 self.net.mqtt_close(s)
@@ -1451,7 +1456,8 @@ class Fc41d(UartDevice):
             if s.lost and s.epoch == epoch:
                 s.connected = False
                 self.urc(f"+QMTCONN: {s.idx},1")
-                self.later(self.GIVE_UP_MS, lambda: s.lost and s.epoch == epoch and self._mqtt_drop(s, 2), "mqtt")
+                self.later(0.0 if self.got_ip else self.GIVE_UP_MS,
+                           lambda: s.lost and s.epoch == epoch and self._mqtt_drop(s, 2), "mqtt")
         self.later((heard + 2 * keepalive - now) * 1000.0, unanswered, "mqtt")
 
     #: ms the module tries to reach a broker that does not answer, before it gives up
@@ -1459,7 +1465,7 @@ class Fc41d(UartDevice):
 
     def _mqtt_end(self, s: MqttSession, command: str) -> None:
         """The MCU closes the connection."""
-        if s.lost:                          # the module says goodbye, and waits in vain
+        if s.lost and not self.got_ip:      # the module says goodbye, and waits in vain
             s.epoch += 1
             epoch = s.epoch
             self.later(self.GIVE_UP_MS, lambda: s.epoch == epoch and self._mqtt_ended(s, command), "mqtt")

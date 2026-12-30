@@ -396,7 +396,8 @@ Bluetooth name (`AT+QBLENAME`), without power too.
 When the network goes, the module closes its sockets and says so, but not its MQTT connection: it still calls that
 connected, answers `OK` to every `AT+QMTPUB`, which is lost, and does not open another one. The builds from 202501211626
 on report `+QMTSTAT: 0,1` when the access point is back. 202409090159 does not, nor does any build after `AT+QSTASTOP`:
-then it takes until a ping is not answered, up to two keepalive times and 10 s (`+QMTCONN: 0,1`, `+QMTSTAT: 0,2`).
+then it takes until a ping is not answered, up to two keepalive times, and without a network another 10 s
+(`+QMTCONN: 0,1`, `+QMTSTAT: 0,2`).
 
 On `AT+QWLANOTA` the model loads the package (`--http-rule`), answers when it has all of it, about 10 s later, and
 restarts with the package's version, which stays in the state directory. The builds from 202506141125 on take only signed

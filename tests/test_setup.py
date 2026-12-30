@@ -4,12 +4,14 @@ from types import SimpleNamespace
 from marsemu.plant.venus3_cli import configure_self_consumption
 
 
-def _device(answers_from: float, cls=SimpleNamespace, command="cd=2,"):
+def _device(answers_from: float, cls=SimpleNamespace, command="cd=2,", user=None):
     """A stand-in that answers commands from ``answers_from`` seconds on."""
     handlers, sent, jobs = {}, [], []
 
     def inject(topic, cmd):
         sent.append((sim.now, cmd))
+        for fn in handlers.get("mqtt_message", []):
+            fn(topic, cmd.encode())
         if sim.now >= answers_from:
             for fn in handlers.get("mqtt_publish", []):
                 fn("dev", cmd.encode())
@@ -20,6 +22,8 @@ def _device(answers_from: float, cls=SimpleNamespace, command="cd=2,"):
     configure_self_consumption(device)
     for fn in handlers["mqtt_subscribe"]:
         fn("ctrl")
+    if user:
+        jobs.append((3.0, lambda: inject("ctrl", user)))
     while jobs and sim.now < 60:
         job = min(jobs, key=lambda j: j[0])
         jobs.remove(job)
@@ -34,6 +38,12 @@ def test_mode_is_sent_again_until_the_device_answers():
     assert _device(0.0) == ["cd=2,md=0"]
     assert _device(5.0) == ["cd=2,md=0"] * 2
     assert _device(1e9) == ["cd=2,md=0"] * 4
+
+
+def test_the_setup_does_not_undo_what_someone_chose_meanwhile():
+    from marsemu.plant.jupiter import Jupiter
+    assert _device(1e9, Jupiter, user="cd=2,md=0") == ["cd=2,md=1", "cd=2,md=0"]
+    assert _device(1e9, Jupiter, user="cd=1") == ["cd=2,md=1"] * 4
 
 
 def test_a_jupiter_gets_its_meter_until_it_answers():

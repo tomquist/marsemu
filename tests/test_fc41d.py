@@ -967,6 +967,49 @@ def test_only_the_network_that_is_there_can_be_joined():
     assert not f.wifi_up
 
 
+def test_a_second_loss_does_not_hide_the_dead_connection():
+    """As measured with the module's own firmware 202409090159: the ping decides, however often the network goes."""
+    for losses in (1, 2, 3):
+        m, f, u = module(version="FC41DAAR18A04M02_HM.bin_202409090159")
+        m.fc41d_test = f
+        f.stored = ("EmuNet", "emulator")
+        f.power_on()
+        m.advance(5)
+        _ask(m, u, b'AT+QMTCFG="keepalive",0,20', b"OK")
+        _ask(m, u, b'AT+QMTOPEN=0,"broker",8883', b"+QMTOPEN: 0,0")
+        _ask(m, u, b'AT+QMTCONN=0,"client"', b"+QMTCONN: 0,0,0")
+        for _ in range(losses):
+            f.wifi_disconnect()
+            u.rx.clear()
+            m.advance(2)
+            assert u.rx.count(b"SCAN_NO_AP") == 1
+            f.wifi_restore()
+            m.advance(8)
+            assert f.got_ip and b"+QMT" not in u.rx
+        if losses == 2:                     # closing it is as quick as ever
+            _ask(m, u, b"AT+QMTCLOSE=0", b"+QMTCLOSE: 0,0", 0.1)
+            continue
+        u.rx.clear()
+        m.advance(41 - 10 * losses)
+        assert u.rx.endswith(b"\r\n+QMTCONN: 0,1\r\n\r\n+QMTSTAT: 0,2\r\n")       # at once: the network is there
+        _ask(m, u, b'AT+QMTOPEN=0,"broker",8883', b"+QMTOPEN: 0,0")
+
+
+def test_an_update_that_makes_no_sense_is_answered():
+    import time
+    m, f, u = module()
+    m.fc41d_test = f
+    f.got_ip = True
+    f.net.http_mode = "real"
+    f.on_tx(b"AT+QWLANOTA=nowhere\r\n")
+    end = time.time() + 5
+    while b"ERROR" not in u.rx and time.time() < end:
+        time.sleep(0.01)
+        m.advance(0.1)
+    assert b"ERROR" in u.rx
+    _ask(m, u, b"AT", b"OK")
+
+
 def test_the_network_comes_back():
     m, f, u = module(wifi_connect_ms=100, boot_ms=10)
     f.power_on()

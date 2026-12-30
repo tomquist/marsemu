@@ -340,14 +340,20 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
 
     def send_until_answered(cmd: str, t: str, answer: str, tries: int = 4) -> None:
         """Send a command, again until the device answers it.  Control 147 and 148 of the Venus lose one
-        that arrives right after they subscribed, the Jupiter C Plus 143 one right after its meter poll."""
+        that arrives right after they subscribed, the Jupiter C Plus 143 one right after its meter poll.
+        The same command from someone else is a later choice and counts."""
         got: List[bool] = []
+        own: List[bool] = []
+        e.on("mqtt_message", lambda _t, p: not own and bytes(p).startswith(cmd.split(",")[0].encode() + b",")
+             and got.append(True))
         e.on("mqtt_publish", lambda _t, p: bytes(p).startswith(answer.encode()) and got.append(True))
 
         def send(left: int) -> None:
             if got:
                 return
-            e.mqtt_inject(t, cmd)
+            own.append(True)
+            e.mqtt_inject(t, cmd)               # reports the message before it returns
+            own.clear()
             if left > 1:
                 device.sim.after(5.0, lambda: send(left - 1))
         send(tries)
