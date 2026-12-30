@@ -245,8 +245,8 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   baud rate that is 3.33 % (3.75 % with a whole divider) or more off the module's 115200 or the
   extension packs' 9600, 9 data bits or parity towards them, and a divider below 1 give garbage;
   a baud rate changed while the port is on is a note; bytes nobody reads
-  in time are lost (`strict_rx`; only a note while a flash operation holds the CPU,
-  as shipped firmware loses some then), and so are those that arrive while the receiver is off.
+  in time are lost (`strict_rx`; only a note while a flash operation holds the CPU
+  and before the firmware first turns on the receive interrupt or DMA, as shipped firmware loses some then), and so are those that arrive while the receiver is off.
 * *dma*: a channel moves nothing for a request that does not reach it, or while the
   UART's transmit requests are off; writes to a channel that is on are dropped (always on
   the N32G45x, listed here). Notes: a channel enabled again without a disable after
@@ -323,6 +323,11 @@ ports and SPI follow the rules above; different are:
   Listed is a change of the sequence or sample times during conversions.
 * *I2C*: a start needs `PE`; `TIMINGR` is fixed while it is on and must not make more than 1 MHz.
 * *fdcan*: its set-up needs `INIT` and `CCE`, and no frame is sent during it; it needs a kernel clock.
+
+Two things about the bootloader, which is not in the images, follow from what the firmwares do, and hold without strict
+mode too. The control boards 146 to 148 of the Venus C/E print on USART1 and wait without a time-out for its flag, but never turn its
+clock on: the bootloader must have left it on. And the place of the G4's bootloader has a vector table at least: the
+inverter boards 115 and 116 of the Venus D print a string from a null pointer at each start, which would not end in erased flash.
 
 Not covered here: the G4's timers beyond what the N32's rules say, write protection and
 the option bytes' effects, the ECC, how the bit rate of the FDCAN fits the other nodes, the clock of the I2C against

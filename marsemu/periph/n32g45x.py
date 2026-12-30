@@ -111,6 +111,8 @@ class Rcc(Base):
     def __init__(self, machine, name, base, **kw):
         #: called with (offset, old, new) on each write, with offset None on a reset
         self.watchers: List[Callable[[Optional[int], int, int], None]] = []
+        #: registers that a bootloader, which is not in the image, has changed before the application starts
+        self.left_on: Dict[int, int] = {}
         self._starting: Dict[str, object] = {}
         self._late = None
         super().__init__(machine, name, base, **kw)
@@ -121,7 +123,7 @@ class Rcc(Base):
         before = getattr(self, "regs", {}).get(self.CSR)
         flags = 0x0C000000 if before is None else before & 0xFFF80000
         super().reset()
-        self.regs.update(self._reset_values(flags))
+        self.regs.update({**self._reset_values(flags), **self.left_on})
         for ev in (*self._starting.values(), self._late):
             if ev:
                 ev.cancel()
@@ -899,6 +901,8 @@ class Usart(Base):
         self._tx_ev = self._tx_dma = self.dma_tx = None
         self._tx_prev, self._tx_first = [], 0
         self._cut, self._seen = False, 0
+        #: whether anything has fetched a received byte since the reset
+        self._fetched = False
         self._tx_hold.clear()
         self._polled = (0, None, 0, None, 0)
         self.rx.clear()
@@ -954,6 +958,7 @@ class Usart(Base):
     def read32(self, off):
         if off == self.O_RDR:
             v = self.regs.get(self.O_RDR, 0)
+            self._fetched = True
             # reading the data register clears RXNE; the error flags and IDLE only after a
             # read of the status register that showed them (F1-style parts)
             self._clr(self.RXNE | self._seen & 0x1F)
@@ -1068,7 +1073,11 @@ class Usart(Base):
         """Strict mode: the firmware sends while its transmitter is off."""
         if not self.m.strict or self.regs.get(self.O_CR1, 0) & self.CR1_UE and self.regs.get(self.O_CR1, 0) & 8:
             return False
-        self.m.violation("uart", self.name + " tx", f"{self.name} sends with its transmitter off")
+        # the firmware may rely on the bootloader for more than the clock: nobody knows how that leaves the port
+        rcc = self.m.bus.peripherals.get("RCC")
+        left = bool(getattr(rcc, "left_on", None)) and self.O_CR1 not in self.regs
+        self.m.violation("uart", self.name + " tx", f"{self.name} sends " + (
+            "without having set it up: that is up to the bootloader" if left else "with its transmitter off"), note=left)
         return True
 
     def tx_depth(self) -> int:
@@ -1161,16 +1170,22 @@ class Usart(Base):
         if dma is not None and dma.active() and (dma.ndtx or self.O_RDR != self.O_TDR):
             b = self.rx.popleft()
             dma.push(b)
+            self._fetched = True
             self.rx_total += 1
         else:
             unread = self.regs.get(self.O_STS, 0) & self.RXNE and not self.rx_fifo()
             if unread and not self._held:
                 self.rx_overruns += 1
                 if self.m.strict:
-                    # the CPU stood still for a flash operation: shipped firmware loses bytes that way too
+                    # Shipped firmware loses bytes, too, while the CPU stands still for a flash operation, and at its start
+                    # between the set-up of the port and that of its receiver: the Venus E Mini's inverter board 276
+                    # waits 0.76 s then, with the DC/DC board already sending, and clears the overrun after that.
                     flash = self.m.flash_held(self.byte_cycles())
-                    self.m.violation("uart", f"{self.name} overrun {flash}", f"{self.name} lost received bytes that "
-                                     "were not read in time" + flash * ", during a flash operation", note=flash)
+                    early = not (flash or self._fetched or self.regs.get(self.O_CR1, 0) & self.RXNE or
+                                 self.regs.get(self.O_CR3, 0) & self.CR3_DMAR)
+                    self.m.violation("uart", f"{self.name} overrun {flash} {early}", f"{self.name} lost received bytes that "
+                                     "were not read in time" + flash * ", during a flash operation" +
+                                     early * ", before the firmware began to receive", note=flash or early)
             if self.regs.get(self.O_STS, 0) & self.RXNE and not (unread and self.strict_rx):
                 # previous byte not consumed: hold the line (flow control)
                 self._held = True

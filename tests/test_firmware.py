@@ -55,7 +55,7 @@ def test_reaches_mqtt(name, pattern, budget):
 
 
 STRICT = [("b2500-HMJ-V110", f"{FW}/HMJ-2/V110/*.bin"), ("b2500-HMJ-V116", f"{FW}/HMJ-2/V116/*.bin"),
-          ("venus-HMG-V154", f"{FW}/HMG-50/V154/*.bin")]
+          ("venus-HMG-V146", f"{FW}/HMG-50/V146/*.bin"), ("venus-HMG-V154", f"{FW}/HMG-50/V154/*.bin")]
 #: B2500 builds of each generation, on the strict board
 STRICT_B2500 = ["HMJ-2/V110", "HMJ-2/V116", "HMA-1/V119", "HMA-1/V224", "HMA-1/V232", "HMA-1/V255", "HMB-1/V144"]
 if EXTRA:
@@ -76,6 +76,11 @@ def test_shipped_firmware_passes_strict_mode(name, pattern, seed):
     emu.run(seconds=20)
     assert [v for v in emu.machine.violations() if not v["note"]] == []
     assert emu.machine.fault is None and emu.machine.reset_count == 1
+
+
+def _found(v):
+    """What strict mode refused on the boards of a closed device."""
+    return [f for f in v.sim.violations() if not f["note"]]
 
 
 @pytest.mark.firmware
@@ -336,6 +341,7 @@ def test_venus_mini_with_its_inverter_and_dcdc_firmware():
         assert v.control.machine.reset_count == 1
     finally:
         v.close()
+    assert _found(v) == []
 
 
 def _venus3_images():
@@ -565,6 +571,7 @@ def test_venus_ce_power_stage_syncs_and_connects():
         assert abs(sum(house.grid().values())) < 100, f"house not covered: {house.grid()}, battery {v.ac_power:.0f} W"
     finally:
         v.close()
+    assert _found(v) == []
 
 
 @pytest.mark.firmware
@@ -836,6 +843,7 @@ def test_venus_d_micro_firmware_feeds_the_grid_and_charges_from_it():
     b.run(8)
     st = b.plant.status()
     assert st["ac_w"] < -650 and st["bat_w"] > 600, st
+    assert [f for f in b.m.violations() if not f["note"]] == []
 
 
 @pytest.mark.firmware
@@ -908,6 +916,7 @@ def test_venus_d_with_its_micro_firmware_on_can():
         assert abs(measured - v.battery_voltage()) < 0.5, (measured, v.battery_voltage(), v.pack.voltage)
     finally:
         v.close()
+    assert _found(v) == []
 
 
 @pytest.mark.firmware
@@ -932,6 +941,7 @@ def test_venus_e3_micro_firmware_feeds_the_grid_and_charges_from_it():
     b.run(8)
     st = b.plant.status()
     assert st["ac_w"] < -650 and st["bat_w"] > 600, st
+    assert [f for f in b.m.violations() if not f["note"]] == []
 
 
 @pytest.mark.firmware
@@ -948,6 +958,7 @@ def test_venus_e3_with_its_micro_firmware_on_can():
         assert (mi.err1, mi.err2) == (0, 0)
     finally:
         v.close()
+    assert _found(v) == []
 
 
 HMA_LAYOUT = {"pv_v1": ("ADC2", 5), "pv_i1": ("ADC2", 12), "out_i0": ("ADC1", 1), "out_i1": ("ADC1", 2)}

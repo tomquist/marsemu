@@ -324,3 +324,37 @@ def test_shipped_boards_are_strict_by_default():
     from tests.test_debug_options import image
     for profile in ("venus", "aux-g4", "ct00x"):
         assert Emulator(image(SPIN), profile=profile).machine.strict
+
+
+@pytest.mark.parametrize("irq", [0, 0x20])
+def test_bytes_lost_before_the_receiver_is_set_up_are_a_note(irq):
+    m = g4()
+    m.bus.write(0x4000440C, 1476)
+    m.bus.write(0x40004400, 0xD | irq)
+    m.bus.get("USART2").inject(b"abc")
+    m.run(seconds=0.001)
+    assert m.bus.read(0x4000441C) & 8 and [v["note"] for v in m.violations()] == [not irq]
+
+
+def test_the_bootloader_of_the_venus_ce_leaves_usart1_on():
+    from marsemu.emulator import Emulator
+    code = with_regs(STR).replace(struct.pack("<I", 0x08000100), struct.pack("<I", 0x08002900))
+    image = bytearray(b"\xff" * 0x400)
+    struct.pack_into("<16I", image, 0, 0x20003000, 0x08002A01, *[0x08002B01] * 14)
+    struct.pack_into("<2I", image, 0x100, 0x40013828, 0x41)     # USART1_TDR
+    image[0x200:0x200 + len(code)] = code
+    image[0x300:0x302] = SPIN
+    emu = Emulator(bytes(image), profile="venus")
+    assert emu.base == 0x08002800
+    emu.run(seconds=0.001)
+    m = emu.machine
+    assert m.bus.read(RCC + 0x60) == 1 << 14 and [v["note"] for v in m.violations()] == [True]
+    assert m.r32(0x08000000) == 0x20020000 and m.r32(0x08000004) == 0x08002A01
+
+
+def test_a_power_board_is_as_strict_as_the_control_board():
+    from marsemu.emulator import board_kwargs
+    assert board_kwargs({"strict": False, "strict_seed": 3, "state_dir": "x"}, {"cpi": 2}, "aux-g4") == {
+        "profile": "aux-g4", "strict": False, "strict_seed": 3, "cpi": 2}
+    assert board_kwargs({"strict": False}, {"strict": True}, "aux-g4")["strict"]
+    assert board_kwargs(None, None, "aux-g4") == {"profile": "aux-g4"}

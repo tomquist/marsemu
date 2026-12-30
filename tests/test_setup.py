@@ -54,6 +54,15 @@ def test_a_jupiter_gets_its_meter_until_it_answers():
     assert _device(5.0, Jupiter, "cd=16,") == [meter] * 2
 
 
+def test_a_venus_ce_gets_its_mode_after_the_meter_until_it_answers():
+    """Control 154 loses commands around its meter polls, and a meter command drops it back to manual mode."""
+    from marsemu.plant.venusce import VenusCE
+    meter, mode = "cd=18,meter=3,mac=112233445566", "cd=2,md=0"
+    assert _device(0.0, VenusCE, "cd=") == [meter, mode]
+    assert _device(3.0, VenusCE, "cd=") == [meter, meter, mode]
+    assert _device(1e9, VenusCE, "cd=") == [meter] * 4 + [mode] * 4
+
+
 def _b2500(answer, user=None, lost=lambda sent: False, profile="b2500-v3", v1=False):
     """Set up a stand-in B2500 whose status is ``answer(commands so far)``; the commands and messages.
     ``user(command, send)`` sees every command of the setup and may send its own."""

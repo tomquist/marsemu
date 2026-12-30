@@ -83,6 +83,7 @@ class _Board:
     def __init__(self, state_dir=None, soc="n32g45x"):
         from marsemu.core.machine import Machine
         from marsemu.periph import n32g45x, stm32
+        self.base = 0x08000000
         self.machine = Machine()
         if soc == "stm32g4":
             stm32.build_g4(self.machine, uid=bytes(12))

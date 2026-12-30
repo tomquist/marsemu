@@ -338,10 +338,11 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
     say = say or (lambda text: None)
     topics: List[str] = []
 
-    def send_until_answered(cmd: str, t: str, answer: str, tries: int = 4) -> None:
-        """Send a command, again until the device answers it.  Control 147 and 148 of the Venus lose one
-        that arrives right after they subscribed, the Jupiter C Plus 143 one right after its meter poll.
-        The same command from someone else is a later choice and counts."""
+    def send_until_answered(cmd: str, t: str, answer: str, tries: int = 4, then=lambda: None) -> None:
+        """Send a command, again until the device answers it; ``then`` go on, at least 2 s after the first
+        try.  Control 147 and 148 of the Venus lose one that arrives right after they subscribed, the
+        Jupiter C Plus 143 and the Venus C/E 154 one around their meter polls.  The same command from
+        someone else is a later choice and counts."""
         got: List[bool] = []
         own: List[bool] = []
         e.on("mqtt_message", lambda _t, p: not own and bytes(p).startswith(cmd.split(",")[0].encode() + b",")
@@ -349,14 +350,21 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
         e.on("mqtt_publish", lambda _t, p: bytes(p).startswith(answer.encode()) and got.append(True))
 
         def send(left: int) -> None:
-            if got:
+            if got or not left:
                 return
             own.append(True)
             e.mqtt_inject(t, cmd)               # reports the message before it returns
             own.clear()
-            if left > 1:
-                device.sim.after(5.0, lambda: send(left - 1))
+            device.sim.after(5.0, lambda: send(left - 1))
+
+        def wait(left: int) -> None:
+            """``then`` comes once, within 2 s of the answer or 5 s after the last try."""
+            if got or not left:
+                then()
+            else:
+                device.sim.after(1.0, lambda: wait(left - 1))
         send(tries)
+        device.sim.after(2.0, lambda: wait(5 * tries - 2))
 
     def setup():
         t = topics[0]
@@ -454,8 +462,8 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
         mode, meter_cd = ("1", 16) if isinstance(device, Jupiter) else ("0", 18)
         if getattr(device, "METER_BEFORE_MODE", False):
             # Venus C/E: setting the meter drops it back to manual mode, so the mode goes last
-            e.mqtt_inject(t, f"cd={meter_cd},meter=3,mac={ct_mac}")
-            device.sim.after(2.0, lambda: e.mqtt_inject(t, f"cd=2,md={mode}"))
+            send_until_answered(f"cd={meter_cd},meter=3,mac={ct_mac}", t, f"cd={meter_cd},", then=lambda:
+                                send_until_answered(f"cd=2,md={mode}", t, f"cd=2,md={mode}"))
             return
         send_until_answered(f"cd=2,md={mode}", t, f"cd=2,md={mode}")
         meter = f"cd={meter_cd},meter=3,mac={ct_mac}"
