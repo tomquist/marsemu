@@ -28,10 +28,10 @@ class PlantBench:
         from marsemu.plant.b2500 import B2500Plant
         m = Machine()
         n32g45x.build(m, uid=b"\0" * 12, flash_kb=256)
-        self.emu = SimpleNamespace(machine=m, profile=SimpleNamespace(name=profile), image=b"\0" * 64, base=0x08000000)
+        self.emu = SimpleNamespace(machine=m, image=b"\0" * 64, base=0x08000000,
+                                   profile=SimpleNamespace(name=profile, device_type="HMB-1" if profile == "b2500-v1" else "HMA-1"))
         self.plant = p = B2500Plant(self.emu, **kw)
         p._schedule = lambda: None                    # run() ticks it, not the machine's clock
-        p._layout_pending = False                     # no image to read the ADC layout from
         self.pack, self.afe = p.pack, p.afe
         for t in (p.tim8, p.tim2):                    # as the firmware sets them up: 4000 counts, PWM mode 1
             t.regs.update({0x2C: 3999, 0x1C: 0x6060})

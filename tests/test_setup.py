@@ -34,7 +34,7 @@ def test_mode_is_sent_again_until_the_device_answers():
     assert _device(1e9) == ["cd=2,md=0"] * 4
 
 
-def _b2500(answer, user=None, lost=lambda sent: False):
+def _b2500(answer, user=None, lost=lambda sent: False, profile="b2500-v3", v1=False):
     """Set up a stand-in B2500 whose status is ``answer(commands so far)``; the commands and messages.
     ``user(command, send)`` sees every command of the setup and may send its own."""
     from marsemu.plant.b2500 import B2500
@@ -45,14 +45,14 @@ def _b2500(answer, user=None, lost=lambda sent: False):
         sent.append(cmd)
         if lost(sent):
             return
-        handlers["mqtt_message"](topic, cmd.encode())
+        handlers.get("mqtt_message", lambda *a: None)(topic, cmd.encode())
         if user and not topic == "user":
             user(cmd, lambda c, dt: sim.after(dt, lambda: inject("user", c)))
         if cmd == "cd=1":
             handlers["mqtt_publish"]("dev", answer(sent).encode())
     dev = B2500.__new__(B2500)
-    dev.sim, dev.plant = sim, SimpleNamespace(v1=False)
-    dev.control = SimpleNamespace(image=b"meter=", on=lambda k, fn: handlers.setdefault(k, fn), mqtt_inject=inject)
+    dev.sim, dev.plant = sim, SimpleNamespace(v1=v1)
+    dev.control = SimpleNamespace(image=b"meter=", profile=SimpleNamespace(name=profile), on=lambda k, fn: handlers.setdefault(k, fn), mqtt_inject=inject)
     configure_self_consumption(dev, say=said.append)
     handlers["mqtt_subscribe"]("ctrl")
     sim.run(300)
@@ -64,6 +64,12 @@ def test_b2500_commands_are_sent_again_until_the_status_shows_them():
     assert sent.count("cd=3,md=0") == sent.count("cd=18,md=1") == 3
     sent, said = _b2500(lambda s: "cs=1,md=1,c1=4")             # still charges first
     assert sent.count("cd=3,md=0") == 6 and "did not take" in said[-1]
+
+
+def test_b2500_commands_are_those_of_the_firmware_not_of_the_board():
+    sent, _ = _b2500(lambda s: "cs=0,md=1,c1=4", v1=True)
+    assert any(c.startswith("cd=27,") for c in sent) and "cd=4,md=3" not in sent
+    assert _b2500(lambda s: "", profile="b2500-v1")[0] == ["cd=4,md=3"]
 
 
 def test_a_failed_b2500_phase_detection_is_reported_and_started_again():

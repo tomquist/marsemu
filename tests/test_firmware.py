@@ -1017,7 +1017,7 @@ def test_b2500_steers_against_the_ct_and_charges_from_pv(build):
 def test_b2500_v2_timers_soc_and_pv(build):
     """B2500 v2, old and new layout: the firmware writes its own defaults over
     the seeded record (timer 1: 800 W all day), takes the pack's SOC from it and
-    delivers the timer's power; PV is measured at the build's own scale."""
+    delivers the timer's power; PV is measured at the board's scale, which is not each build's."""
     from marsemu.plant.b2500 import B2500
     from marsemu.plant.battery import LfpPack
     files = sorted(glob.glob(f"{FW}/{build}/*.bin"))
@@ -1051,12 +1051,13 @@ def test_b2500_v2_timers_soc_and_pv(build):
             assert bus["soc"] == 37 and bus["direction"] == "discharging"
             assert abs(bus["pack_mv"] / 1000 - st["pack_v"]) < 0.15 and len(bus["cells_mv"]) == 14
             assert abs(-bus["current_ma"] / 1000 - (-st["i_a"])) < 1.0
-        # PV: measured at this build's scale; the old layout charges first (factory setting)
+        # PV: the old layout charges first (factory setting)
         v.set_pv([300, 200])
         v.run(60)
         ask()
         st = v.status()
-        assert abs(int(last["w1"]) - st["pv_w"][0]) < 6 and abs(int(last["w2"]) - st["pv_w"][1]) < 6
+        ratio = B2500_LAYOUTS[build][2] / v.plant.pv_i_ma[0]        # these builds count on 8.0 mA per step, the board has 8.25
+        assert all(abs(int(last[k]) - w * ratio) < 6 for k, w in zip(("w1", "w2"), st["pv_w"]))
         if build in ("HMA-1/V119", "HMA-1/V255"):
             assert v.pack.current_a > 5
     finally:

@@ -355,7 +355,7 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
 
     def setup():
         t = topics[0]
-        if isinstance(device, B2500) and device.plant.v1:
+        if isinstance(device, B2500) and e.profile.name == "b2500-v1":
             # v1 (HMB) has no meter support: switched outputs; turn both on
             say("B2500 v1: no CT support; switching both outputs on (cd=4,md=3)")
             e.mqtt_inject(t, "cd=4,md=3")

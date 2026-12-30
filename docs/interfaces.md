@@ -283,8 +283,7 @@ firmware's switches, so an output that is off can be told from one that delivers
 nothing. `cells_mv` are the cells of the pack model; `afe` (`bstatus` = BSTATUS1–3,
 `balance` = bit mask of the cells being discharged, `bad_crc` = writes with a wrong
 checksum) and `adc` (counts by signal) are what the firmware can read, and
-`adc_layout` says on which channel. Until the firmware has started its ADC DMA,
-`adc_layout` shows HMA V232's.
+`adc_layout` says on which channel; `board` is the board that decides this ([boards](devices.md)).
 
 ### Faults (B2500)
 
