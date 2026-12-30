@@ -59,6 +59,25 @@ After start-up the inverter waits about 20 s, tests the relays one by one,
 and connects.  The bus follows the battery through the DC/DC (about 390 V at 60 %
 SOC) in both directions; with the DC/DC idle the inverter lets it rise to 500 V.
 
+## Hardware protection
+
+Both boards use the comparators inside their MCUs, against thresholds that the
+firmware sets with the DAC.  Micro 276 and DC/DC 269, all **code**, checked in the emulator:
+
+| comparator | threshold | what the firmware does |
+|---|---|---|
+| inverter COMP2, PA3 | 3900 counts: 540 V at the bus channel's scale | counts the edges (EXTI 22); more than 5 stop it with fault bit `1000`; it starts again after 1000 ticks at 520.0 V or less, which shows that PA3 is the bus voltage |
+| inverter COMP3, PC1 | 2978 counts: 12.0 A (Micro 270: 2792, 9.6 A) at the bridge current's scale | HRTIM fault 5 switches the bridge off, the firmware switches it on again every period (a current limit); more than 200 edges with less than 20 V at the output are a short circuit, fault bit `80` |
+| DC/DC COMP3, PC1 | 3695 counts: 540 V at the bus channel's scale | one edge stops the converter, fault bit `2` |
+| DC/DC COMP1, PA1 | 2737 counts | 10 edges set fault bit `1` |
+
+The models feed bus voltage and bridge current to these pins, so the
+comparators trip when the model exceeds the thresholds.  That PC1 is the bridge
+current (inverter) and the bus voltage (DC/DC) follows from the round values at
+those scales only.  What the DC/DC's PA1 measures is **not known**: at the
+scales of its current sensors the threshold does not fit the firmware's other
+limits.  It trips only by hand (`dcdc_pa1`).
+
 ## Not from the firmware (estimates)
 
 * The DC/DC's ratio of 60: it puts the bus at 360 V, below which the inverter
@@ -74,4 +93,4 @@ SOC) in both directions; with the DC/DC idle the inverter lets it rise to 500 V.
 * Bus capacitance, filter inductor and capacitor, resistances, heating.
 * The two processes exchange bus voltage and battery current every 2 ms, so the
   DC/DC sees the 100 Hz ripple in steps and its fast protections are not tested.
-* Hardware protection comparators, fan and LEDs: not modelled (never tripping).
+* Fan and LEDs: not modelled.

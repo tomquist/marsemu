@@ -170,6 +170,13 @@ How exact the DMA, the ADC and the serial blocks are:
   without scan mode the first channel of the sequence converts (shipped firmware relies on it).
   The STM32 ADCs raise no interrupts and have no watchdog; the G4's
   are triggered by a timer's TRGO or the HRTIM.
+* **Comparators, DAC and HRTIM faults** (STM32G4, after RM0440): COMP1 to 7 compare a pin that a
+  board model drives with a DAC channel or a share of VREFINT, and pass edges on to EXTI and
+  to the HRTIM's fault inputs. An HRTIM fault switches the outputs off that enable it and
+  leaves them off until the firmware enables them again, which works only once the fault is over.
+  Not modelled: hysteresis, blanking, the fault inputs' filters and pins, the DAC's hardware
+  triggers and waves, external events (a cycle-by-cycle current limit), delays.
+* **Analog pins** read 0 in the input register on the STM32s, whatever drives them (RM0440 9.3.12).
 
 Anything not modelled is a plain register file. Busy-wait loops on such
 registers are broken automatically (after 200 identical reads without a write

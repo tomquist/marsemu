@@ -20,6 +20,7 @@ from typing import Dict, Optional
 
 from . import n32g45x as n32
 from .n32g45x import Base, I2cDevice, RegI2cDevice
+from .comp import Comp, DacG4
 from .hrtim import Hrtim, HrtimUnit
 
 log = logging.getLogger("emu.periph")
@@ -167,6 +168,7 @@ class GpioV2(n32.Gpio):
     IDR = 0x10
 
     def reset(self):
+        before = self._drives()
         Base.reset(self)
         if self.port == "A":
             self.regs[0x00] = 0xABFFFFFF
@@ -174,6 +176,12 @@ class GpioV2(n32.Gpio):
             self.regs[0x00] = 0xFFFFFEBF
         else:
             self.regs[0x00] = 0xFFFFFFFF
+        self._notify_drives(before)
+
+    def driven(self, pin: int) -> Optional[int]:
+        """The level the port's output register drives on ``pin``, or None in the other
+        modes (what an alternate function drives is not known here)."""
+        return self.pin_out(pin) if self.regs.get(0x00, 0) >> 2 * pin & 3 == 1 else None
 
     def _idr(self) -> int:
         moder = self.regs.get(0x00, 0)
@@ -189,15 +197,15 @@ class GpioV2(n32.Gpio):
     def _compute_idr(self, moder, pupdr, odr) -> int:
         v = 0
         for pin in range(16):
-            if pin in self.inputs:
+            mode = (moder >> (2 * pin)) & 3
+            if mode == 3:           # analog: the input stage is off and reads 0 (RM0440, 9.3.12)
+                bit = 0
+            elif pin in self.inputs:
                 bit = self.inputs[pin]
             else:
-                mode = (moder >> (2 * pin)) & 3
                 pull = (pupdr >> (2 * pin)) & 3
                 if mode == 1 or mode == 2:
                     bit = (odr >> pin) & 1
-                elif mode == 3:
-                    bit = 0
                 elif pull == 1:
                     bit = 1
                 elif pull == 2:
@@ -217,6 +225,7 @@ class GpioV2(n32.Gpio):
 
     def write32(self, off, v):
         old = self.regs.get(0x14, 0)
+        drives = self._drives() if self.drive_watchers else None
         if off == 0x18:  # BSRR
             self.regs[0x14] = old & ~(v >> 16) | v & 0xFFFF     # set wins (from memory)
         elif off == 0x28:  # BRR
@@ -229,6 +238,8 @@ class GpioV2(n32.Gpio):
                 if (new ^ old) >> pin & 1:
                     for w in self.watchers:
                         w(pin, (new >> pin) & 1)
+        if drives is not None:
+            self._notify_drives(drives)
 
 
 # --------------------------------------------------------------------------- USART
@@ -1033,6 +1044,7 @@ G4_CLASSES = {
     "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "TAMP": TampG4, "CRC": CrcV2,
     "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": WwdgStm32, "DMA1": DmaV1, "DMA2": DmaV1,
     "FDCAN1": Fdcan, "FDCAN2": Fdcan, "FDCAN3": Fdcan, "CORDIC": Cordic,
+    "COMP": Comp, "DAC1": DacG4, "DAC2": DacG4, "DAC3": DacG4, "DAC4": DacG4,
 }
 
 
@@ -1040,6 +1052,11 @@ class ExtiG4(n32.Exti):
     SELECTOR = "SYSCFG"
     LEVEL = False
     LINE_IRQ = {line: irq for line, irq in n32.Exti.LINE_IRQ.items() if line != 20}
+
+
+class ExtiG474(ExtiG4):
+    #: the comparators (RM0440, table 101 and the vector table)
+    LINE_IRQ = {**ExtiG4.LINE_IRQ, 21: 64, 22: 64, 29: 64, 30: 65, 31: 65}
 
 
 def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
@@ -1063,7 +1080,7 @@ def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
         elif name in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5"):
             p = AdcV2(machine, name, base)
         elif name == "EXTI":
-            p = ExtiG4(machine, name, base)
+            p = ExtiG474(machine, name, base)
         elif name.startswith("FDCAN") and name != "FDCAN":
             p = Fdcan(machine, name, base, ram_index=int(name[-1]) - 1)
         elif name == "HRTIM_Master" or name.startswith("HRTIM_TIM"):

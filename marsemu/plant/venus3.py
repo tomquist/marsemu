@@ -730,6 +730,7 @@ class VenusBoard:
             "bms_i_a": mi.bms_i,
             "limits": [round(x) for x in mi.limits()], "connected": mi.connected, "mos": self.mos(),
             "temp_c": round(self.pack.temp_c, 1),
+            **({"protection": mi.board_status["protection"]} if getattr(mi, "board_status", None) else {}),
             **({"packs": [{"soc": round(p.soc * 100, 2), "pack_v": round(p.voltage, 2), "i_a": round(p.current_a, 2),
                            "mos": m} for p, m in zip(self.packs, self.mos_all())]} if len(self.packs) > 1 else {}),
             **self.sim.battery_status(), **self.sim.health(),

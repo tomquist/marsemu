@@ -174,7 +174,9 @@ layout; `eeprom.bin` in `--state-dir`).
 The PLL locks on the emulated grid, the LLC charges the DC bus, the BMS
 reports and grants its permissions, the firmware closes the grid relay, finds
 its phase with its own 2 kW charge or discharge test and covers the house
-(within the 50-70 W its controller leaves on the grid). The plant's
+(within the 50-70 W its controller leaves on the grid). The hardware protection is
+the Venus D's on other pins (PE7, PE8, PE10, PE11, status PE12, reset PB3): it trips
+on request ([faults](interfaces.md#faults-venus)) and stays latched until the firmware resets it. The plant's
 inductance, bus capacitance and LLC ratio are estimates. It runs at about a
 sixth of real time.
 
@@ -244,7 +246,8 @@ they share the DC bus. The DC/DC starts the bus from the battery; the
 inverter tests its relays and is on the grid after about 25 s. This runs at
 0.1 to 0.2× real time. `v.power.set_grid(present=False, load_w=200)` is a power
 cut with 200 W on the backup socket. Where the board models come from and what
-is estimated: [`venusmini-boards.md`](venusmini-boards.md).
+is estimated: [`venusmini-boards.md`](venusmini-boards.md). The comparators in both MCUs
+watch bus voltage and bridge current, and can be made to trip ([faults](interfaces.md#faults-venus)).
 
 With the protocol models:
 
@@ -317,7 +320,8 @@ The inverter board ("micro", STM32G474, profile `aux-g4`) runs the Venus D's
 Micro 115/116 and builds of it, and the Venus E 3.0's Micro 116–119 and 1210, on `marsemu.plant.micro.MicroPlant`: the grid and the backup
 port behind their relays, the full bridge and its filter driven by the HRTIM
 compares, the DC bus, the LLC to the battery, the board's sensors on the
-firmware's own ADC channels and scaling, the protection latch, the
+firmware's own ADC channels and scaling, the
+[hardware protection](venusd-micro.md#hardware-protection) and its latch, the
 zero-crossing capture and the settings EEPROM.  The firmware soft-starts the
 LLC, closes the grid relays, feeds or charges what the control asks for, runs
 the backup output on its own when the grid goes, and stops discharging at its
@@ -400,7 +404,9 @@ front end on I2C2, two PV inputs (analog converters with PWM references, the
 firmware runs the MPPT), two outputs (current sources referenced by the DAC)
 and a microinverter on each output, modelled as an MPP tracker because the
 firmware shapes the output like a PV panel and lets the inverter find the
-power. Register-level details are in `plant/b2500.py`.
+power. Register-level details are in `plant/b2500.py`. The MCU has no hardware trip
+input: HMA V232, HMJ V110 and V118, and HMB V121 to V124 set up no external interrupt, comparator
+or timer break in their first 15 s. The hardware protections of the battery are the front end's.
 
 `--inverter-w` caps what each microinverter input draws, in W DC (AC is 4.5 %
 less), from the start-up sweep on. With 0, or `plant.inverters[k].connected =

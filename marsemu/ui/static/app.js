@@ -1028,6 +1028,7 @@ function renderHudCommon() {
   document.querySelectorAll("[data-speed]").forEach((x) => x.setAttribute("aria-pressed", String(+x.dataset.speed === SN.speed)));
   for (const [id, k] of [["fWifi", "wifi"], ["fCt", "ct"], ["fHot", "heat"]]) if (document.activeElement !== $(id)) $(id).checked = !!S.f[k];
   if (document.activeElement !== $("fAfe")) $("fAfe").checked = !!(SN.overrides || {}).afe;
+  if (document.activeElement !== $("fBus")) $("fBus").checked = !!(SN.overrides || {}).bus_overvoltage;
 }
 /* --------------------------------------------------------- inspector */
 let sel = "mcu";
@@ -1660,6 +1661,8 @@ $("scHouseExport").addEventListener("click", () => control({ op: "scenario", nam
 $("scGridLoss").addEventListener("click", () => control({ op: "scenario", name: "grid_loss" }));
 for (const [id, name] of [["fWifi", "wifi"], ["fCt", "ct"], ["fHot", "heat"], ["fAfe", "afe"]])
   $(id).addEventListener("change", (e) => control({ op: "fault", name, on: e.target.checked }));
+/* the comparator's output stays on as long as the box is ticked */
+$("fBus").addEventListener("change", (e) => control({ op: "fault", name: "bus_overvoltage", on: e.target.checked, value: "hold" }));
 
 /* -------------------------------------------------------------- trace */
 const TRACE = [
@@ -1787,7 +1790,7 @@ function buildLayout(model, channels) {
   $("houseHead").textContent = ct ? "House and batteries" : pv ? "House and sun" : "House";
   const hmi = model === "HMI";
   $("scStep").hidden = ct; $("fHot").parentElement.hidden = ct || hmi; $("fCt").parentElement.hidden = ct || hmi;
-  $("fAfe").parentElement.hidden = model !== "B2500";
+  $("fAfe").parentElement.hidden = model !== "B2500"; $("fBus").parentElement.hidden = model !== "Venus C/E";
   $("askBtn").textContent = `Ask for status (${statusCmd()})`;
   if (channels) buildFilters(channels);
   sel = "mcu";

@@ -59,6 +59,8 @@ def test_dcdc_board_reads_its_bridges_and_drives_its_sensors():
     assert abs(a1[9] * 900 / 4096 - 450 + 50) < 0.2 and abs(a1[1] * 230 / 4096 - 115 + 50) < 0.05
     assert abs(a2[17] * 1.07698 - 3300) < 1 and abs(a2[13] * 1.07698 - 3200) < 1
     gpio = emu.machine.bus.get
+    for port in "ABC":                         # inputs, as the firmware makes them: analog pins read 0
+        gpio(f"GPIO{port}").write32(0x00, 0)
     assert gpio("GPIOA").read32(0x10) >> 12 & 1 == 1 and gpio("GPIOB").read32(0x10) >> 6 & 1 == 0
     assert gpio("GPIOC").read32(0x10) >> 13 & 1 == 0, "the strap the firmware waits for"
     h = emu.machine.hrtim

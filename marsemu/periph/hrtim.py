@@ -13,6 +13,11 @@ source) get clock events, so idle units cost nothing.  The whole timer is
 off until a power-stage model sets :attr:`Hrtim.active` (tens of kHz of
 interrupts slow the emulation down a lot); until then the ADCs convert once
 when started, as without a trigger.
+
+The fault inputs (RM0440, 28.3.17) are modelled for the comparators
+(``FLTxSRC`` = 1): while one is active the outputs of the timers it is enabled
+for (``FLTxR``) leave the run state and cannot be enabled again.  Their pins,
+filters, blanking and event counters are not.
 """
 from __future__ import annotations
 
@@ -27,6 +32,8 @@ _TRG_BITS_13 = {"M": (0, 1, 2, 3, 4), "A": (None, 10, 11, 12, 13), "B": (None, 1
 _TRG_BITS_24 = {"M": (0, 1, 2, 3, 4), "A": (None, 10, 11, 12, None), "B": (None, 14, 15, 16, None),
                 "C": (None, 18, 19, 20, None), "D": (None, 21, 22, 23, None), "E": (None, 24, 25, 26, None),
                 "F": (None, 28, 29, 30, 31)}
+#: comparator on fault input 1-6 with FLTxSRC = 1 (RM0440, table 84)
+FAULT_COMP = (2, 4, 6, 1, 3, 5)
 
 
 class HrtimUnit(Base):
@@ -95,6 +102,8 @@ class HrtimUnit(Base):
         self.regs[off] = v
         if off in (0x00, 0x0C, 0x14, 0x6C) and self.hrtim:
             self.hrtim.update()
+        elif off in (0x64, 0x68) and self.hrtim:         # OUTxR, FLTxR
+            self.hrtim.apply_faults()
 
     # clock
     def running(self) -> bool:
@@ -169,29 +178,114 @@ class Hrtim:
         self.period_listeners: List[Callable[[HrtimUnit], None]] = []
         #: output enable bits (OENR/ODISR): TA1 bit 0, TA2 1, TB1 2, ... TF2 11
         self.outputs = 0
-        common_w, common_r = self.common.write32, self.common.read32
+        #: outputs in the fault state (ODSR), same bits
+        self.faulted = 0
+        #: active fault inputs, FLT1 = bit 0
+        self.fault_inputs = 0
+        self._flags = 0             # DLLRDY, FLT1-5 and FLT6 in ISR
+        common_w, common_r, common_reset = self.common.write32, self.common.read32, self.common.reset
+
+        def reset_common():
+            common_reset()
+            self.outputs = self.faulted = self.fault_inputs = self._flags = 0
 
         def write_common(off, v):
             if off == 0x14:      # OENR: enable outputs
                 self.outputs |= v & 0xFFF
+                self.faulted &= ~v
+                if self.fault_inputs:
+                    self.apply_faults()
                 return
-            if off == 0x18:      # ODISR: disable outputs
+            if off == 0x18:      # ODISR: disable outputs, out of the fault state too
                 self.outputs &= ~v & 0xFFF
+                self.faulted &= ~v
                 return
+            if off == 0x0C:      # ICR
+                self._flags &= ~v
             common_w(off, v)
             if 0x3C <= off <= 0x48:
                 self.update()
+            elif off in (0x50, 0x54, 0x88, 0x8C):
+                self._fault_setup()
+            elif off == 0x10:
+                self._fault_irq()
+            elif off == 0x4C and v & 3:      # DLLCR: a calibration, over at once
+                self._flags |= 1 << 16
 
         def read_common(off):
             if off == 0x14:      # OENR reads the enable state
                 return self.outputs
-            if off in (0x18, 0x1C):  # ODISR reads 0; ODSR: no output disabled by a fault
+            if off == 0x18:      # ODISR reads 0
                 # (not through the generic register file: HAL's ``ODISR |= x`` reads it
                 # every time, and its busy-wait breaker would eventually answer all
                 # ones and disable every output)
                 return 0
+            if off == 0x1C:
+                return self.faulted
+            if off == 0x08:
+                return self._flags
             return common_r(off)
-        self.common.write32, self.common.read32 = write_common, read_common
+        self.common.write32, self.common.read32, self.common.reset = write_common, read_common, reset_common
+        for n in self.common.irqs.values():
+            machine.level_sources.setdefault(16 + n, []).append(self._fault_request)
+
+    # -- fault inputs
+    def _fault_bits(self, n: int) -> int:
+        """FLTxE, FLTxP, FLTxSRC[1:0] of fault input ``n`` (1-6) as bits 0-3."""
+        r = self.common.regs
+        v = r.get(0x50, 0) >> 8 * (n - 1) if n < 5 else r.get(0x54, 0) >> 8 * (n - 5)
+        return v & 7 | (r.get(0x54, 0) >> 15 + n & 1) << 3
+
+    def _fault_setup(self) -> None:
+        """The configuration changed: check it, and look at the inputs again."""
+        comp = self.m.bus.peripherals.get("COMP")
+        for n in range(1, 7):
+            bits = self._fault_bits(n)
+            if bits & 1 and self.m.strict and bits >> 2 != 1:
+                self.m.violation("unmodelled", f"HRTIM_FLT{n}", f"HRTIM fault input {n} is on, but marsemu models the "
+                                 "comparators as sources only", note=True)
+            k = FAULT_COMP[n - 1]
+            self._fault_input(n, bits & 1 and bits >> 2 == 1 and comp is not None and comp.output(k) == bool(bits & 2))
+
+    def comp_output(self, k: int, level: bool) -> None:
+        """The output of comparator ``k`` changed."""
+        if k in FAULT_COMP:
+            n = FAULT_COMP.index(k) + 1
+            bits = self._fault_bits(n)
+            if bits & 1 and bits >> 2 == 1:
+                self._fault_input(n, level == bool(bits & 2))
+
+    def _fault_input(self, n: int, active) -> None:
+        bit = 1 << n - 1
+        if bool(active) == bool(self.fault_inputs & bit):
+            return
+        self.fault_inputs ^= bit
+        if active:
+            self._flags |= 1 << (n - 1 if n < 6 else 6)      # bit 5 is SYSFLT
+            self.apply_faults()
+            self._fault_irq()
+
+    def _fault_request(self) -> bool:
+        return bool(self._flags & 0x7F & self.common.regs.get(0x10, 0))
+
+    def _fault_irq(self) -> None:
+        if self._fault_request():
+            for n in self.common.irqs.values():
+                self.m.nvic.set_pending(16 + n)
+
+    def apply_faults(self) -> None:
+        """Take the running outputs of the timers with an active fault input to the
+        fault state; one whose FAULTx bits (OUTxR) are 0 ignores it."""
+        if not self.fault_inputs or not self.outputs:
+            return
+        for i, key in enumerate("ABCDEF"):
+            regs = self.units[key].regs
+            if not regs.get(0x68, 0) & 0x3F & self.fault_inputs:
+                continue
+            out = regs.get(0x64, 0)
+            hit = (bool(out & 0x30) | bool(out & 0x300000) << 1) << 2 * i & self.outputs
+            self.outputs &= ~hit
+            self.faulted |= hit
 
     @property
     def active(self) -> bool:

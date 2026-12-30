@@ -557,6 +557,13 @@ def _add(sub, cmd: str, model: str) -> None:
                        help="power limit of the microinverter input on each output, W DC; 0: nothing connected")
         v.add_argument("--extension-packs", type=int, default=0, choices=[0, 1, 2],
                        help="extension battery packs on the bus (same SOC as --soc)")
+    if cmd in ("venus3", "venusd", "venusce", "venusmini"):
+        v.add_argument("--fault", action="append", type=timed_fault, default=[], metavar="T:NAME=VALUE",
+                       help="from T virtual seconds on, let a hardware protection of the inverter board trip "
+                            "(VALUE: trip, hold or clear)" + ("" if cmd == "venusce" else "; with the board's firmware")
+                            + ", e.g. 60:"
+                            + ("inverter_overcurrent" if cmd == "venusmini" else "bus_overvoltage") + "=trip")
+    if cmd == "b2500":
         v.add_argument("--fault", action="append", type=timed_fault, default=[], metavar="T:NAME=VALUE",
                        help="from T virtual seconds on, let a sensor or part fail, e.g. 60:cell1=2000 (mV), "
                             "60:ntc1=open, 60:afe=nack, 60:ext1=off; 90:cell1=clear ends it (repeatable; "
@@ -695,22 +702,29 @@ def cmd_venus3(args) -> int:
     if args.cmd == "b2500" and temp_given:           # also when the rest is resumed
         for q in [v.pack] + v.plant.ext_packs:
             q.temp_c = q.ambient_c = args.temp
-    set_faults = None
-    if args.cmd == "b2500":
+    from .protection import fault_target
+    set_faults, target = None, fault_target(v)
+    if target is None and getattr(args, "fault", None):
+        print("--fault: only with the firmware of the inverter board ("
+              + ("--micro and --dcdc)" if args.cmd == "venusmini" else "--micro)"), file=sys.stderr)
+        v.close()
+        return 2
+    if target is not None:
         try:
-            faults = [(at, *v.plant.check_override(name, value)) for at, name, value in args.fault]
+            faults = [(at, *target.check_override(name, value)) for at, name, value in args.fault]
         except ValueError as exc:
             print(f"--fault: {exc}", file=sys.stderr)
+            v.close()
             return 2
         for at, name, value in faults:
-            v.sim.at(at, lambda name=name, value=value: v.plant.override(name, value))
+            v.sim.at(at, lambda name=name, value=value: target.override(name, value))
 
         def set_faults(body: dict) -> dict:
             """From the HTTP thread: check here, apply on the simulation's own."""
-            checked = dict(v.plant.check_override(name, value) for name, value in body.items())
+            checked = dict(target.check_override(name, value) for name, value in body.items())
             for name, value in checked.items():
-                v.sim.after(0, lambda name=name, value=value: v.plant.override(name, value))
-            now = {**v.plant.overrides, **checked}
+                v.sim.after(0, lambda name=name, value=value: target.override(name, value))
+            now = {**target.overrides, **checked}
             return {"faults": {name: value for name, value in now.items() if value is not None}}
     mppt = getattr(v, "mppt", None)
     set_pv = v.set_pv if hasattr(v, "set_pv") else (mppt.set_pv if mppt else None)
