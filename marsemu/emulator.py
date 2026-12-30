@@ -81,7 +81,7 @@ def write_whole(path: str, data: bytes) -> None:
 
 
 def board_kwargs(control: Optional[dict], own: Optional[dict]) -> dict:
-    """The options of a device's further N32G45x board: its own ones, and as strict as the control board."""
+    """The options of a device's further board with a strict mode: its own ones, and as strict as the control board."""
     shared = {k: v for k, v in (control or {}).items() if k in ("strict", "strict_seed")}
     return {"profile": "aux", **shared, **(own or {})}
 
@@ -118,14 +118,15 @@ class Emulator:
         p = self.profile
         #: device type the board is "factory programmed" as (e.g. HMA-1)
         self.device_type = device_type
-        #: refuse what the chip refuses (see core.strict): the default where it is known, the N32G45x
+        #: refuse what the chip refuses (see core.strict, c28x.strict): the default where it is known
         if strict is None:
-            strict = p.soc == "n32g45x"
-        if strict and p.soc != "n32g45x":
+            strict = p.soc in ("n32g45x", "f2803x")
+        if strict and p.soc not in ("n32g45x", "f2803x"):
             from .core.strict import NotSupported
-            raise NotSupported(f"strict mode is for the N32G45x boards, not {p.name} ({p.soc})")
+            raise NotSupported(f"strict mode is for the N32G45x and F2803x boards, not {p.name} ({p.soc})")
         if p.soc == "f2803x":
-            self._init_c28x(network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip)
+            self._init_c28x(network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip,
+                            strict, strict_seed)
             return
         self.machine = m = Machine(hz=p.hz, flash_size=p.flash_kb * 1024,
                                    sram_size=(p.sram_kb if strict else max(p.sram_kb, 256)) * 1024,
@@ -226,7 +227,8 @@ class Emulator:
             self.fc41d.power_from_gpio(m.bus.get("GPIO" + port), pin)
         log.info("profile %s: %s", p.name, p.description)
 
-    def _init_c28x(self, network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip):
+    def _init_c28x(self, network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip,
+                   strict=False, strict_seed=0):
         """A TI C2000 device (F2803x): interpreted C28x core + CLA, the SoC
         peripherals, the FC41D on its SCI and an EEPROM on I2C."""
         from .c28x import f2803x
@@ -244,6 +246,9 @@ class Emulator:
             else:
                 from .c28x.f2803x_native import accelerate_peripherals
                 accelerate_peripherals(m)
+        if strict:
+            from .c28x.strict import enable
+            enable(m, strict_seed)
         self.uid = uid or hashlib.sha1(image).digest()[:12]
         self.state_dir = state_dir
         self.persist: List = []

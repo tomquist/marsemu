@@ -58,6 +58,9 @@ PIE_LINES = ((9, 5), (9, 6))
 #: frame time when the bit timing is not set up, Hz
 DEFAULT_BITRATE = 500_000
 
+#: bits that need EALLOW, by register half (TRM 14.7.1.5; the registers protected as a whole are in strict.py)
+PROTECTED_BITS = {CANMC: 0xFEC0, CANTIOC: 0x0008, CANRIOC: 0x0008}
+
 #: write-1-to-clear flag registers
 _W1C = (CANTA, CANAA, CANRMP)
 
@@ -126,6 +129,12 @@ class ECan(C28xPeripheral):
 
     def write(self, off, v):
         base = off & ~1
+        g = self.m.guard
+        if g is not None and off in PROTECTED_BITS and not self.m.cpu.eallow:
+            keep, cur = PROTECTED_BITS[off], self.regs.get(off, 0)
+            if (v ^ cur) & keep:
+                g.no_eallow(f"ECANA.{self.reg_name(off)} (bits 0x{(v ^ cur) & keep:04x})")
+                v = v & ~keep | cur & keep
         if base in _W1C:
             self.regs[off] = self.regs.get(off, 0) & ~v
             if base == CANRMP:

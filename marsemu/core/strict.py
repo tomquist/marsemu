@@ -25,7 +25,7 @@ device.  In strict mode, the default on N32G45x boards,
 Each is an entry of :meth:`marsemu.core.machine.Machine.violations`; an access to
 a peripheral without its clock is only a note there, as shipped firmware makes
 some before it turns the clock on.  No entry does not prove that a firmware works on a device: see docs/internals.md for what
-strict mode does not cover."""
+strict mode does not cover.  The C2000 boards (F2803x) have their own strict mode: :mod:`marsemu.c28x.strict`."""
 from __future__ import annotations
 
 import logging

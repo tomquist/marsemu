@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Callable, Dict, List, Optional
 
 from .machine import C28xPeripheral
@@ -9,11 +10,15 @@ from .machine import C28xPeripheral
 log = logging.getLogger("emu.f2803x")
 
 OSCCLK = 10_000_000          # internal oscillator
+#: the boards' crystal: with the firmware's PLL setting (x12, /2) it makes the 60 MHz that its 500 kbit/s CAN needs
+XTAL = 10_000_000
 
 
 class SysCtrl(C28xPeripheral):
-    """Clocking, PLL and the watchdog (0x7010).  The PLL locks at once; the
-    core clock of the virtual timeline stays at the machine's frequency."""
+    """Clocking, PLL and the watchdog (0x7010).  The core clock of the virtual
+    timeline stays at the machine's frequency; strict mode compares it with
+    what the firmware sets up.  The PLL locks at once, in strict mode after
+    the lock period."""
 
     reg_names = {0x0: "XCLK", 0x1: "PLLSTS", 0x2: "CLKCTL", 0x3: "PLLLOCKPRD", 0x4: "INTOSC1TRIM",
                  0x6: "INTOSC2TRIM", 0x9: "PCLKCR2", 0xB: "LOSPCP", 0xC: "PCLKCR0", 0xD: "PCLKCR1",
@@ -25,16 +30,25 @@ class SysCtrl(C28xPeripheral):
 
     def __init__(self, m, name, base, size):
         super().__init__(m, name, base, size)
-        self.reset_values = {0x1: 0x0001, 0x2: 0x6400, 0x3: 0xFFFF, 0xB: 0x0002, 0x11: 0, 0x12: 0x0001,
+        # PLLSTS: the boot ROM leaves DIVSEL at 3 (TRM 2.2.3)
+        self.reset_values = {0x1: 0x0181, 0x2: 0x0000, 0x3: 0xFFFF, 0xB: 0x0002, 0x10: 0x2700, 0x11: 0, 0x12: 0x0005,
                              0x19: 0x0000}
         self.wd_enabled = True      # the emulator option; WDDIS still applies
         self._wd_ev = None
         self._wd_start = 0
         self._key = 0
         self.wd_resets = 0
+        self._wd_reset = False       # the watchdog is what resets the chip
+        self._lock_t = 0
+        self._check_ev = None
 
     def reset(self):
         super().reset()
+        if self._wd_reset:
+            self.regs[0x19] |= 0x80      # WDFLAG
+            self._wd_reset = False
+        self._lock_t = 0
+        self.recheck()
         self._key = 0
         self._wd_restart()
 
@@ -47,6 +61,69 @@ class SysCtrl(C28xPeripheral):
     def lspclk(self) -> int:
         div = self.r(0xB) & 7
         return self.sysclk // (2 * div) if div else self.sysclk
+
+    def _osc(self) -> int:
+        """Frequency of OSCCLK."""
+        ctl = self.r(0x2)
+        if not ctl & 1:
+            return 0 if ctl & 0x100 else OSCCLK
+        return (0 if ctl & 0x400 else OSCCLK) if ctl & 2 else XTAL
+
+    def configured_hz(self) -> float:
+        """SYSCLKOUT as the firmware set it up (TRM table 1-24)."""
+        osc = self._osc()
+        n = 0 if self.r(0x1) & 0x4 else self.r(0x11)        # PLLOFF
+        return osc * max(1, n) / (4, 4, 2, 1)[self.r(0x1) >> 7 & 3]
+
+    def recheck(self) -> None:
+        """Strict mode: the clocks or the flash's wait states changed; look at them once they had time to settle."""
+        if self._check_ev is not None:
+            self._check_ev.cancel()
+            self._check_ev = None
+        if self.m.guard is not None:
+            self._check_ev = self.m.clock.after(self.m.clock.hz // 4, self._check, "clock-check")
+
+    def _check(self) -> None:
+        self._check_ev = None
+        m = self.m
+        hz = self.configured_hz()
+        if abs(hz - m.clock.hz) > 1:
+            m.violation("clock", "SYSCLKOUT", f"the firmware runs the CPU at {hz / 1e6:g} MHz; marsemu runs it at "
+                        f"{m.clock.hz / 1e6:g}")
+            return
+        # 40 ns for the flash, 60 ns for the OTP (datasheet table 6-2)
+        fl = m.get("FLASH")
+        need, otp = max(1, math.ceil(40e-9 * m.clock.hz) - 1), max(1, math.ceil(60e-9 * m.clock.hz) - 1)
+        page, rand = fl.r(0x6) >> 8 & 0xF, fl.r(0x6) & 0xF
+        if page < need or rand < need or rand < page or fl.r(0x7) & 0x1F < otp:
+            m.violation("flash", "wait states", f"too few flash wait states for {m.clock.hz / 1e6:g} MHz: FBANKWAIT = "
+                        f"0x{fl.r(0x6):04x}, FOTPWAIT = 0x{fl.r(0x7):04x}")
+
+    def _relock(self) -> None:
+        """The PLL locks again: PLLLOCKPRD cycles of OSCCLK (TRM 1.3.2.4)."""
+        self._lock_t = self.m.clock.cycles + self.r(0x3) * self.m.clock.hz // max(1, self._osc())
+
+    def _write_strict(self, off, v) -> None:
+        """The PLL's rules (TRM table 1-24 and its notes, 1.3.2.3)."""
+        say = self.m.guard.say
+        div = self.r(0x1) >> 7 & 3
+        if off == 0x11:
+            n, osc = v & 0xF, self._osc()
+            if div >= 2:
+                say("clock", "PLLCR", f"PLLCR written with PLLSTS.DIVSEL = {div}: it has to be 0 or 1 then")
+            if n > 12:
+                say("clock", "PLLCR value", f"PLLCR = {n} is reserved")
+            elif n and osc and n * osc < 50e6:
+                say("clock", "VCOCLK", f"the PLL makes {n * osc / 1e6:g} MHz: it needs at least 50")
+            self._relock()
+        elif off == 0x1:
+            if v >> 7 & 3 != div and self.m.clock.cycles < self._lock_t:
+                say("clock", "DIVSEL", "PLLSTS.DIVSEL changed before the PLL was locked (PLLLOCKS)")
+        elif off == 0x2 and (v ^ self.r(0x2)) & 1:
+            if v & 3 == 3 and self.r(0x2) & 0x6000 != 0x6000:
+                say("clock", "INTOSC2", "switched to INTOSC2 without turning XTALOSC and XCLKIN off first: the missing "
+                    "clock detection switches back")
+            self.regs[0x11] = 0          # another OSCCLK bypasses the PLL
 
     # --- watchdog -------------------------------------------------------------
     def _wd_period_cycles(self) -> int:
@@ -70,6 +147,7 @@ class SysCtrl(C28xPeripheral):
             self._wd_restart()
             return
         self.wd_resets += 1
+        self._wd_reset = True
         self.m.request_reset("watchdog")
 
     def read(self, off):
@@ -77,14 +155,15 @@ class SysCtrl(C28xPeripheral):
             per = self._wd_period_cycles()
             return min(255, (self.m.clock.cycles - self._wd_start) * 256 // max(1, per))
         if off == 0x1:
-            return self.r(0x1) | 1
-        if off == 0x19:
-            return self.r(0x19) & 0xBF | (self.r(0x19) & 0x40) | 0x80 * 0
-        if off == 0x12:
-            return self.r(0x12)
+            return self.r(0x1) & ~1 | (self.m.guard is None or self.m.clock.cycles >= self._lock_t)
+        if off == 0x15:   # WDKEY reads as WDCR
+            return self.r(0x19)
         return super().read(off)
 
     def write(self, off, v):
+        strict = self.m.guard is not None
+        if strict and off in (0x1, 0x2, 0x11):
+            self._write_strict(off, v)
         if off == 0x15:   # WDKEY
             if v == 0x55:
                 self._key = 0x55
@@ -93,14 +172,27 @@ class SysCtrl(C28xPeripheral):
                 self._wd_restart()
             else:
                 self._key = 0
+                if strict and v != 0xAA:
+                    self.m.guard.say("watchdog", "key", f"WDKEY = 0x{v:04x}: neither 0x55 nor 0xAA",
+                                         note=True)
             return
         if off == 0x19:   # WDCR: WDCHK must be 101
             if (v >> 3) & 7 != 5:
-                if self.wd_enabled:
-                    log.warning("WDCR written with a bad WDCHK (0x%04x): watchdog reset", v)
-                    self.m.request_reset("WDCR check bits")
+                # at once, even with the watchdog off (software resets the chip this way)
+                if self.r(0x12) & 2:
+                    self.m.wake_nmi_wd()
+                    return
+                log.warning("WDCR written with a bad WDCHK (0x%04x): watchdog reset", v)
+                self._wd_reset = True
+                self.m.request_reset("WDCR check bits")
                 return
-            self.regs[0x19] = v & 0x47
+            cur = self.r(0x19)
+            if (v ^ cur) & 0x40 and not self.r(0x12) & 1:
+                if strict:
+                    self.m.guard.say("watchdog", "WDDIS", "WDCR.WDDIS changed after SCSR.WDOVERRIDE was "
+                                     "cleared: ignored")
+                v = v & ~0x40 | cur & 0x40
+            self.regs[0x19] = v & 0x47 | cur & ~v & 0x80        # WDFLAG: write 1 to clear
             self._wd_restart()
             return
         if off == 0x12:   # SCSR: WDOVERRIDE is write-1-to-clear
@@ -108,16 +200,36 @@ class SysCtrl(C28xPeripheral):
             ov = cur & 1
             if v & 1:
                 ov = 0
-            self.regs[0x12] = ov | (v & 2)
+            self.regs[0x12] = ov | (v & 2) | 4      # (WDINTS: no watchdog interrupt)
             return
-        if off == 0x1:    # PLLSTS: MCLKCLR etc.; PLL lock stays set
-            self.regs[0x1] = (v & 0x0180) | 1
+        if off == 0x1:    # PLLSTS: MCLKCLR reads 0, MCLKSTS and PLLLOCKS are read-only
+            self.regs[0x1] = (v & 0x81E4) | 1
+            self.recheck()
             return
-        if off == 0x11:   # PLLCR: relock (instant)
+        if off == 0x11:   # PLLCR
             self.regs[0x11] = v & 0xF
-            self.regs[0x1] = self.r(0x1) | 1
+            self.recheck()
             return
         super().write(off, v)
+        if strict and off in (0x9, 0xC, 0xD, 0x10):
+            self.m.guard.clocks()
+        if off == 0x2:
+            self.recheck()
+
+
+class Flash(C28xPeripheral):
+    """The flash's control registers (0x0A80)."""
+
+    reg_names = {0: "FOPT", 2: "FPWR", 3: "FSTATUS", 4: "FSTDBYWAIT", 5: "FACTIVEWAIT", 6: "FBANKWAIT", 7: "FOTPWAIT"}
+    protected = True
+
+    def __init__(self, m, name, base, size):
+        super().__init__(m, name, base, size)
+        self.reset_values = {6: 0x0F0F, 7: 0x001F}
+
+    def write(self, off, v):
+        super().write(off, v)
+        self.m.sysctrl.recheck()
 
 
 #: F2803x PIE channels by (group, channel)
@@ -192,9 +304,12 @@ class Pie(C28xPeripheral):
             self.m.interrupt(g)
 
     def vector(self, k: int) -> int:
-        cpu = self.m.cpu
+        mem = self.m.cpu.mem
+
+        def vec(a):
+            return mem[a] | mem[a + 1] << 16
         if not self.ctrl & 1:
-            return cpu.rd32(0x3FFFC0 + 2 * k)
+            return vec(0x3FFFC0 + 2 * k)
         if 1 <= k <= 12:
             pend = self.ifr[k] & self.ier[k]
             if pend:
@@ -202,11 +317,13 @@ class Pie(C28xPeripheral):
                 self.ifr[k] &= ~(1 << (y - 1))
                 self.counts[(k, y)] = self.counts.get((k, y), 0) + 1
                 self.ctrl = (self.ctrl & 1) | ((0xD40 + ((k - 1) * 8 + y - 1) * 2) & 0xFFFE)
-                return cpu.rd32(0xD40 + ((k - 1) * 8 + y - 1) * 2)
+                return vec(0xD40 + ((k - 1) * 8 + y - 1) * 2)
             # the flag was cleared before the CPU took it: PIE gives INTx.1's vector
             log.debug("INT%d taken with no PIE flag pending", k)
-            return cpu.rd32(0xD40 + (k - 1) * 16)
-        return cpu.rd32(0xD00 + 2 * k)
+            if self.m.guard is not None:
+                self.m.guard.lost_vector(k)
+            return vec(0xD40 + (k - 1) * 16)
+        return vec(0xD00 + 2 * k)
 
     def read(self, off):
         if off == 0:
@@ -233,6 +350,9 @@ class Pie(C28xPeripheral):
             return
         g = off // 2
         if 1 <= g <= 12:
+            old = self.ier[g] if off % 2 == 0 else self.ifr[g]
+            if self.m.guard is not None and old & ~v:
+                self.m.guard.pie_cleared(off, old, v)
             if off % 2 == 0:
                 self.ier[g] = v & 0xFF
             else:

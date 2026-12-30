@@ -442,6 +442,8 @@ class Compiler:
         cpu = self.cpu
         if cpu.ptype[a >> 6] != IO:
             return None
+        if getattr(cpu, "g", None) is not None:     # strict mode: every access is checked
+            return None
         p = cpu.io[a >> 6]
         if hasattr(p, "_find"):   # a page shared by several blocks
             p = p._find(a)
@@ -661,7 +663,10 @@ class Compiler:
 
     def _emit(self, op, ir, out, F, B, setf, seti, newflags, fl_zn_f, fl_zn_i, cond_expr, ld32f, ld32i, st32,  # noqa: C901
               ld16, st16, kind, cur, mar_pending):
-        if op == "nop" or op in ("eallow", "edis"):
+        if op in ("eallow", "edis"):
+            out.append(f"c.meallow = {int(op == 'eallow')}")
+            return
+        if op == "nop":
             return
         if op == "par":
             _, kop, store, dd, ee, ff, aa, mode, lsw = ir

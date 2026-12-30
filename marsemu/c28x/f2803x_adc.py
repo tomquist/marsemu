@@ -54,7 +54,10 @@ class Adc(C28xPeripheral):
                  0x15: "ADCINTSOCSEL2", 0x18: "ADCSOCFLG1", 0x1A: "ADCSOCFRC1", 0x1C: "ADCSOCOVF1",
                  0x1E: "ADCSOCOVFCLR1", **{0x20 + i: f"ADCSOC{i}CTL" for i in range(16)}, 0x40: "ADCREFTRIM",
                  0x41: "ADCOFFTRIM", 0x4C: "COMPHYSTCTL", 0x4F: "ADCREV"}
-    protected = False   # (most registers are EALLOW protected; the firmware sets EALLOW anyway)
+    protected = False   # (most registers are EALLOW protected: strict mode enforces it)
+    #: ACQPS values the TRM calls invalid (table 8-19)
+    BAD_ACQPS = frozenset((*range(0x00, 0x06), *range(0x10, 0x15), *range(0x1D, 0x22), *range(0x2A, 0x2F),
+                           *range(0x37, 0x3C)))
 
     def __init__(self, m, name, base, size):
         super().__init__(m, name, base, size)
@@ -88,7 +91,8 @@ class Adc(C28xPeripheral):
         self.socctl = [0] * 16
         self.pending = self.intflg = self.intovf = 0
         self.rr = 15
-        self.regs[0x0] = 0x4000   # ADCENABLE reads 1
+        self.regs[0x0] = 0x4000 if self.m.guard is None else 0      # without strict mode the ADC is always on
+        self._power_t = 0
         self.regs[0x4F] = 0x0003
         if self._ev:
             self._ev.cancel()
@@ -116,12 +120,29 @@ class Adc(C28xPeripheral):
             else:
                 self._ev = self.m.clock.at(self.busy_until, self._convert, "adc")
 
+    def _strict(self, guard) -> bool:
+        """Strict mode: can the ADC convert at all?  (TRM 8.8: its power-up sequence)"""
+        ctl = self.r(0x0)
+        if not ctl & 0x4000:
+            guard.adc(0)
+            return False
+        if ctl & 0xE0 != 0xE0:
+            guard.adc(1, ctl)
+        elif self.m.clock.cycles - self._power_t < self.m.clock.hz // 1000:
+            guard.adc(2)
+        for i in range(16):
+            if self.pending >> i & 1 and self.socctl[i] & 0x3F in self.BAD_ACQPS:
+                guard.adc(3, i, self.socctl[i] & 0x3F)
+        return True
+
     def _clk_div(self) -> int:
         return 2 if self.r(0x1) & 1 else 1
 
     def _convert(self) -> None:
         """Convert everything pending, back to back, in round-robin order."""
         self._ev = None
+        if self.m.guard is not None and not self._strict(self.m.guard):
+            return
         t = 0
         regs = self.regs
         div = 2 if regs.get(0x1, 0) & 1 else 1
@@ -203,7 +224,7 @@ class Adc(C28xPeripheral):
     # --- registers --------------------------------------------------------------
     def read(self, off):
         if off == 0x0:
-            return (self.r(0x0) & 0x40FF) | 0x4000
+            return (self.r(0x0) & 0x40FF) | (0x4000 if self.m.guard is None else 0)
         if off == 0x4:
             return self.intflg
         if off == 0x6:
@@ -224,6 +245,8 @@ class Adc(C28xPeripheral):
             if v & 0x8000:
                 self.reset()
                 return
+            if v & 0xE0 == 0xE0 and self.r(0x0) & 0xE0 != 0xE0:
+                self._power_t = self.m.clock.cycles
             self.regs[0] = v & 0x40FF
             return
         if off == 0x5:

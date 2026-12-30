@@ -14,6 +14,7 @@ from array import array
 from typing import Callable, Dict, List, Optional
 
 from ..core.clock import Clock
+from ..core.machine import Machine
 from .cpu import C28x, CpuFault
 
 log = logging.getLogger("emu.c28x")
@@ -67,6 +68,9 @@ class C28xPeripheral:
     # --- the CPU's interface (absolute word addresses) ------------------------
     def read16(self, a: int) -> int:
         off = a - self.base
+        g = self.m.guard
+        if g is not None and g.attr[a] and not g.access(a, None):
+            return 0
         v = self.read(off)
         if self.m.tracers:
             for t in self.m.tracers:
@@ -78,7 +82,11 @@ class C28xPeripheral:
         if self.m.tracers:
             for t in self.m.tracers:
                 t("w", self, off, 2, v)
-        if self.protected and not self.m.cpu.eallow:
+        g = self.m.guard
+        if g is not None:
+            if g.attr[a] and not g.access(a, v):
+                return
+        elif self.protected and not self.m.cpu.eallow:
             return
         self.write(off, v)
 
@@ -106,12 +114,18 @@ class _PageSplitter:
 
     def read16(self, a):
         p = self._find(a)
-        return p.read16(a) if p is not None else 0
+        if p is not None:
+            return p.read16(a)
+        if self.m.guard is not None:
+            self.m.guard.missing(a, None)
+        return 0
 
     def write16(self, a, v):
         p = self._find(a)
         if p is not None:
             p.write16(a, v)
+        elif self.m.guard is not None:
+            self.m.guard.missing(a, v)
 
     def peek16(self, a):
         p = self._find(a)
@@ -141,12 +155,18 @@ class C28xMachine:
 
     #: word address of the flash (set by the SoC)
     flash_base = 0
+    #: strict mode (see :mod:`.strict`) and its rules
+    strict = False
+    guard = None
+    violation = Machine.violation
+    violations = Machine.violations
 
     def __init__(self, hz: int = 60_000_000, slice_cycles: int = 20000):
         self.clock = Clock(hz)
         self.cpu = C28x(self.clock)
         self.slice_cycles = slice_cycles
         self.peripherals: Dict[str, C28xPeripheral] = {}
+        self._violations: Dict[tuple, dict] = {}
         self.consoles: List[Callable[[str, str], None]] = []
         self.reset_hooks: List[Callable[[], None]] = []
         self.slice_hooks: List[Callable[[], None]] = []
@@ -370,6 +390,8 @@ class C28xMachine:
         cpu.reset()
         for p in self.peripherals.values():
             p.reset()
+        if self.guard is not None:
+            self.guard.reset()
         # the state the boot ROM leaves when it branches to flash
         cpu.objmode = 1
         cpu.amode = 0

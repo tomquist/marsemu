@@ -17,19 +17,31 @@ static inline uint32_t cb(Cla *s, float f) {
     return b;
 }
 
-static inline uint32_t cla_rd16(Core *c, uint32_t a) { return rd16(c, a & 0xFFFF); }
-static inline void cla_wr16(Core *c, uint32_t a, uint32_t v) { wr16(c, a & 0xFFFF, v); }
+/* memory as the CLA sees it (cla_ptype: the CPU's page types unless in strict mode) */
+static inline uint32_t cla_rd16(Core *c, uint32_t a) {
+    a &= 0xFFFF;
+    return c->cla_ptype[a >> 6] == PT_IO ? io_read(c, a) : c->mem[a];
+}
+static inline void cla_wr16(Core *c, uint32_t a, uint32_t v) {
+    a &= 0xFFFF;
+    v &= M16;
+    uint8_t t = c->cla_ptype[a >> 6];
+    if (t == PT_RAM) mem_set(c, a, (uint16_t)v);
+    else if (t == PT_IO) io_write(c, a, v);
+    else if (t == PT_CODE) wr16(c, a, v);
+    else rom_write(c, a, v);
+}
 static inline uint32_t cla_rd32(Core *c, uint32_t a) {
     a &= 0xFFFE;
-    if (c->ptype[a >> 6] == PT_RAM || c->ptype[a >> 6] == PT_CODE) return c->mem[a] | ((uint32_t)c->mem[a + 1] << 16);
-    uint32_t lo = rd16(c, a);
-    return lo | (rd16(c, a + 1) << 16);
+    if (c->cla_ptype[a >> 6] != PT_IO) return c->mem[a] | ((uint32_t)c->mem[a + 1] << 16);
+    uint32_t lo = io_read(c, a);
+    return lo | (io_read(c, a + 1) << 16);
 }
 static inline void cla_wr32(Core *c, uint32_t a, uint32_t v) {
     a &= 0xFFFE;
-    if (c->ptype[a >> 6] == PT_RAM) { mem_set(c, a, v & M16); mem_set(c, a + 1, v >> 16); return; }
-    wr16(c, a, v & M16);
-    wr16(c, a + 1, v >> 16);
+    if (c->cla_ptype[a >> 6] == PT_RAM) { mem_set(c, a, v & M16); mem_set(c, a + 1, v >> 16); return; }
+    cla_wr16(c, a, v & M16);
+    cla_wr16(c, a + 1, v >> 16);
 }
 
 static int cla_cond(int k, int nf, int zf, int tf, int luf, int lvf) {
@@ -149,14 +161,14 @@ static int cla_step(Core *c, Cla *s, uint32_t pc, uint32_t msw, uint32_t lsw, in
         else { *mar_reg = r; *mar_val = cla_rd16(c, ad); }
         return 0;
     }
-    if ((msw & 0xFFF0) == 0x7700) {   /* MMOV32 MSTF,mem32 */
+    if ((msw & 0xFFF0) == 0x7700) {   /* MMOV32 MSTF,mem32 (leaves MEALLOW alone) */
         uint32_t v = cla_rd32(c, cla_ea(s, mode, lsw));
         s->lvf = v & 1; s->luf = v >> 1 & 1; s->nf = v >> 2 & 1; s->zf = v >> 3 & 1; s->tf = v >> 6 & 1;
         s->rndf32 = v >> 9 & 1; s->mrpc = (v >> 12) & 0xFFF;
         return 0;
     }
     if ((msw & 0xFFF0) == 0x7740) {
-        uint32_t v = (uint32_t)(s->lvf | s->luf << 1 | s->nf << 2 | s->zf << 3 | s->tf << 6 | s->rndf32 << 9) | (s->mrpc & 0xFFF) << 12;
+        uint32_t v = (uint32_t)(s->lvf | s->luf << 1 | s->nf << 2 | s->zf << 3 | s->tf << 6 | s->rndf32 << 9 | s->meallow << 11) | (s->mrpc & 0xFFF) << 12;
         cla_wr32(c, cla_ea(s, mode, lsw), v);
         return 0;
     }
@@ -241,7 +253,9 @@ static int cla_step(Core *c, Cla *s, uint32_t pc, uint32_t msw, uint32_t lsw, in
         if (x == 0) { s->lvf = 1; s->mr[la] = 0x7F7FFFFFu | (s->mr[lb] & 0x80000000u); } else s->mr[la] = cb(s, 1.0f / x); return 0; }
     case 0x7F40: s->tf = cla_cond((int)(lsw & 0xF), s->nf, s->zf, s->tf, s->luf, s->lvf); return 0;
     case 0x7F80: return 1;
-    case 0x7F60: case 0x7FA0: case 0x7F90: case 0x7FB0: return 0;
+    case 0x7F90: s->meallow = 1; return 0;
+    case 0x7FB0: s->meallow = 0; return 0;
+    case 0x7F60: case 0x7FA0: return 0;
     }
     if ((msw & 0xFFC0) == 0x7FC0) {
         int r = (msw >> 5) & 1;
@@ -269,15 +283,16 @@ static PyObject *cla_state(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "O!|OOOk", &CoreType, &core, &mr, &mar, &fl, &mrpc)) return NULL;
     Cla *s = &((Core *)core)->cla;
     if (mr) {
-        uint32_t f6[6];
-        if (get_u32_list(mr, s->mr, 4) < 0 || get_u32_list(mar, s->mar, 2) < 0 || get_u32_list(fl, f6, 6) < 0) return NULL;
+        uint32_t f6[7];
+        if (get_u32_list(mr, s->mr, 4) < 0 || get_u32_list(mar, s->mar, 2) < 0 || get_u32_list(fl, f6, 7) < 0) return NULL;
         s->nf = f6[0]; s->zf = f6[1]; s->tf = f6[2]; s->luf = f6[3]; s->lvf = f6[4]; s->rndf32 = f6[5];
+        s->meallow = f6[6];
         s->mrpc = (uint32_t)mrpc;
         Py_RETURN_NONE;
     }
-    return Py_BuildValue("[kkkk][kk][iiiiii]k", (unsigned long)s->mr[0], (unsigned long)s->mr[1], (unsigned long)s->mr[2],
+    return Py_BuildValue("[kkkk][kk][iiiiiii]k", (unsigned long)s->mr[0], (unsigned long)s->mr[1], (unsigned long)s->mr[2],
                          (unsigned long)s->mr[3], (unsigned long)s->mar[0], (unsigned long)s->mar[1], s->nf, s->zf, s->tf,
-                         s->luf, s->lvf, s->rndf32, (unsigned long)s->mrpc);
+                         s->luf, s->lvf, s->rndf32, s->meallow, (unsigned long)s->mrpc);
 }
 
 /* run a task from entry to MSTOP at the core's current time; 0, or -1 on an error */
@@ -285,9 +300,13 @@ static int cla_exec_(Core *c, uint32_t entry, long *steps_out, long *unknown_out
 
 /* the CLA's reads and writes are never part of a CPU loop's pass */
 static int cla_exec(Core *c, uint32_t entry, long *steps_out, long *unknown_out) {
-    int was = c->spin ? c->spin->event : 0;
+    int was = c->spin ? c->spin->event : 0, w32 = c->w32;
     if (c->spin) c->spin->event = 1;
+    c->in_cla = 1;
+    c->w32 = 0;            /* (the CPU's access that started the task may have been a 32-bit one) */
     int r = cla_exec_(c, entry, steps_out, unknown_out);
+    c->in_cla = 0;
+    c->w32 = w32;
     if (c->spin) c->spin->event = was;
     return r;
 }
@@ -306,6 +325,7 @@ static int cla_exec_(Core *c, uint32_t entry, long *steps_out, long *unknown_out
     long steps = 0, unknown = -1;
     while (steps < 200000) {
         steps++;
+        if (c->attr && pc > 0x9FFF) { unknown = (long)pc; break; }      /* past the program RAM */
         for (int i = 0; i < npend; i++) {
             if (--pend_n[i] <= 0) {
                 s.mar[pend_r[i]] = pend_v[i];

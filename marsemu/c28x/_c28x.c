@@ -58,7 +58,7 @@ typedef struct {
 typedef struct {
     uint32_t mr[4];
     uint32_t mar[2];
-    int nf, zf, tf, luf, lvf, rndf32;
+    int nf, zf, tf, luf, lvf, rndf32, meallow;
     uint32_t mrpc;
 } Cla;
 
@@ -98,6 +98,16 @@ typedef struct {
 } Spin;
 #define IOC_SIZE 0x8000u
 
+/* strict mode (marsemu/c28x/strict.py): what is wrong with an access to a word
+   below 0x8000, and what the core tells Python */
+#define AT_SIZE 0x8000u
+#define AT_PROT 1          /* needs EALLOW to be written */
+#define AT_ABSENT 2        /* nothing there */
+#define AT_CLOCK 4         /* its clock is off */
+#define AT_ONLY16 8        /* 32-bit accesses are ignored */
+#define AT_ONLY32 16       /* wants 32-bit accesses */
+enum { ST_ACCESS = 0, ST_MMEMCFG, ST_PIE, ST_VECTOR, ST_CLA_ILLEGAL, ST_ADC };
+
 typedef struct {
     PyObject_HEAD
     Cla cla;
@@ -123,6 +133,15 @@ typedef struct {
     uint16_t *mem;
     uint8_t *ptype;
     PyObject *io;          /* list: page -> peripheral object with read16/write16 */
+    /* the CLA's view of the first 64K words: the CPU's, or its own one in strict mode */
+    uint8_t *cla_ptype;
+    PyObject *cla_io;
+    Py_buffer attrbuf, cla_ptbuf;
+    const uint8_t *attr;   /* strict mode: AT_* per word, or NULL */
+    PyObject *cb_strict;   /* fn(what, a, b, c) -> bool */
+    int64_t ms;            /* cycles in a millisecond */
+    int in_cla;            /* the CLA is the one that reads and writes */
+    int w32;               /* a half of a 32-bit access */
     PyObject *clock;
     PyObject *cb_decode;   /* fn(addr) -> tuple */
     PyObject *cb_py;       /* fn(addr) -> None: run the Python closure */
@@ -184,8 +203,8 @@ static inline void spin_write(Core *c, uint32_t a, uint32_t v) {
 /* a load from RAM while recording: values from before the pass are inputs */
 static inline void spin_read(Core *c, uint32_t a) {
     Spin *s = c->spin;
-    if (s->event || c->ptype[a >> 6] != PT_RAM) return;
-    if (a >= SPIN_MEM) { s->bad = 1; return; }
+    if (s->event) return;
+    if (a >= SPIN_MEM) { if (c->ptype[a >> 6] == PT_RAM) s->bad = 1; return; }
     if (s->wgen[a] != s->gen) spin_add(s, a);
 }
 
@@ -225,12 +244,32 @@ static int fp_io_write(Core *c, uint32_t a, uint32_t v);
 
 static int fp_tracing(Core *c);
 
+/* strict mode: tell Python; its answer, 0 on an error too */
+static int strict_cb(Core *c, int what, long a, long b, long d) {
+    sync_clock(c);
+    PyObject *r = PyObject_CallFunction(c->cb_strict, "illl", what, a, b, d);
+    if (!r) { c->err = 1; return 0; }
+    int go = PyObject_IsTrue(r);
+    Py_DECREF(r);
+    return go > 0;
+}
+
+/* strict mode: may this access to a native register go on?  (The registers
+   modelled in Python ask themselves, see C28xPeripheral.read16.) */
+static inline int strict_ok(Core *c, uint32_t a, int wr, uint32_t v) {
+    uint32_t at = c->attr[a];
+    if (!at) return 1;
+    uint32_t hit = AT_ABSENT | AT_CLOCK | (c->w32 ? AT_ONLY16 : AT_ONLY32);
+    if (wr && !(c->in_cla ? c->cla.meallow : c->eallow)) hit |= AT_PROT;
+    return !(at & hit) || strict_cb(c, ST_ACCESS, (long)a, wr ? (long)v : -1, 0);
+}
+
 static uint32_t io_read(Core *c, uint32_t a) {
     if (c->fp) { uint32_t v; if (fp_io_read(c, a, &v)) { if (c->spin && !c->spin->event) c->spin->bad = 1; return v & M16; } }
     IoCache *ce = (c->ioc && a < IOC_SIZE && c->ioc[a].on && !fp_tracing(c)) ? &c->ioc[a] : NULL;
     if (ce && ce->epoch == c->epoch) { if (c->spin) c->spin->cache = 1; return ce->val; }
     sync_clock(c);          /* (marks the spin state dirty: a read of a model) */
-    PyObject *p = PyList_GET_ITEM(c->io, a >> 6);
+    PyObject *p = PyList_GET_ITEM(c->in_cla ? c->cla_io : c->io, a >> 6);
     PyObject *pa = PyLong_FromUnsignedLong(a);
     PyObject *r = PyObject_CallMethodObjArgs(p, s_read16, pa, NULL);
     Py_XDECREF(pa);
@@ -246,7 +285,7 @@ static void io_write(Core *c, uint32_t a, uint32_t v) {
     if (c->spin && !c->spin->event) c->spin->bad = 1;     /* an effect: never skipped */
     if (c->fp && fp_io_write(c, a, v & M16)) return;
     sync_clock(c);
-    PyObject *p = PyList_GET_ITEM(c->io, a >> 6);
+    PyObject *p = PyList_GET_ITEM(c->in_cla ? c->cla_io : c->io, a >> 6);
     PyObject *pa = PyLong_FromUnsignedLong(a), *pv = PyLong_FromUnsignedLong(v & M16);
     PyObject *r = PyObject_CallMethodObjArgs(p, s_write16, pa, pv, NULL);
     Py_XDECREF(pa); Py_XDECREF(pv);
@@ -261,6 +300,14 @@ static inline uint32_t rd16(Core *c, uint32_t a) {
     return c->mem[a];
 }
 
+/* a store to a page that is read-only (flash; in strict mode others too) */
+static void rom_write(Core *c, uint32_t a, uint32_t v) {
+    if (c->cb_romw == Py_None) return;
+    sync_clock(c);
+    PyObject *r = PyObject_CallFunction(c->cb_romw, "kk", (unsigned long)a, (unsigned long)v);
+    if (!r) c->err = 1; else Py_DECREF(r);
+}
+
 static inline void wr16(Core *c, uint32_t a, uint32_t v) {
     a &= M22;
     uint8_t t = c->ptype[a >> 6];
@@ -268,18 +315,17 @@ static inline void wr16(Core *c, uint32_t a, uint32_t v) {
     if (t == PT_RAM) { if (c->spin) spin_write(c, a, v); c->mem[a] = (uint16_t)v; return; }
     if (t == PT_IO) { io_write(c, a, v); return; }
     if (t == PT_CODE) { spin_dirty(c); c->mem[a] = (uint16_t)v; invalidate(c, a); return; }
-    if (c->cb_romw != Py_None) {
-        sync_clock(c);
-        PyObject *r = PyObject_CallFunction(c->cb_romw, "kk", (unsigned long)a, (unsigned long)v);
-        if (!r) c->err = 1; else Py_DECREF(r);
-    }
+    rom_write(c, a, v);
 }
 
 static inline uint32_t rd32(Core *c, uint32_t a) {
     a &= 0x3FFFFE;
     if (c->ptype[a >> 6] == PT_IO) {
+        c->w32 = 1;
         uint32_t lo = io_read(c, a);
-        return lo | (io_read(c, a + 1) << 16);
+        lo |= io_read(c, a + 1) << 16;
+        c->w32 = 0;
+        return lo;
     }
     if (c->spin && c->spin->rec) { spin_read(c, a); spin_read(c, a + 1); }
     return c->mem[a] | ((uint32_t)c->mem[a + 1] << 16);
@@ -291,8 +337,10 @@ static inline void wr32(Core *c, uint32_t a, uint32_t v) {
         if (c->spin) { spin_write(c, a, v & M16); spin_write(c, a + 1, v >> 16); }
         c->mem[a] = v & M16; c->mem[a + 1] = v >> 16; return;
     }
+    c->w32 = 1;
     wr16(c, a, v & M16);
     wr16(c, a + 1, v >> 16);
+    c->w32 = 0;
 }
 
 /* ------------------------------------------------------------ status */
@@ -796,6 +844,7 @@ static int Core_init(Core *c, PyObject *args, PyObject *kw) {
     }
     c->mem = (uint16_t *)c->membuf.buf;
     c->ptype = (uint8_t *)c->ptbuf.buf;
+    c->cla_ptype = c->ptype; c->cla_io = c->io;
     Py_INCREF(c->io); Py_INCREF(c->clock); Py_INCREF(c->cb_decode); Py_INCREF(c->cb_py); Py_INCREF(c->cb_hook);
     Py_INCREF(c->cb_take); Py_INCREF(c->cb_romw); Py_INCREF(c->cb_iack); Py_INCREF(c->cb_trap);
     c->lo = PyMem_Calloc(CACHE_LO, sizeof(Entry));
@@ -827,6 +876,10 @@ static void Core_dealloc(Core *c) {
     }
     if (c->membuf.obj) PyBuffer_Release(&c->membuf);
     if (c->ptbuf.obj) PyBuffer_Release(&c->ptbuf);
+    if (c->attr) {
+        PyBuffer_Release(&c->attrbuf); PyBuffer_Release(&c->cla_ptbuf);
+        Py_XDECREF(c->cla_io); Py_XDECREF(c->cb_strict);
+    }
     Py_XDECREF(c->io); Py_XDECREF(c->clock); Py_XDECREF(c->cb_decode); Py_XDECREF(c->cb_py);
     Py_XDECREF(c->cb_hook); Py_XDECREF(c->cb_take); Py_XDECREF(c->cb_romw); Py_XDECREF(c->cb_iack);
     Py_XDECREF(c->cb_trap);
@@ -896,7 +949,9 @@ static PyMethodDef Core_methods[] = {
 U32(acc) U32(p) U32(xt) U32(rpc) U32(pc) U32(sp) U32(dp) U32(ier) U32(ifr) U32(dbgier) U32(dbgstat) U32(rptc)
 INT(sxm) INT(ovm) INT(tc) INT(c) INT(z) INT(n) INT(v) INT(pm) INT(ovc) INT(intm) INT(dbgm) INT(page0) INT(vmap)
 INT(spa) INT(loop) INT(eallow) INT(idlestat) INT(amode) INT(objmode) INT(m0m1map) INT(xf) INT(arp)
-INT(rpt_pending) INT(rpt_i) INT(rpt_last) INT(bio) INT(idle_wait) INT(halted)
+INT(rpt_pending) INT(rpt_i) INT(rpt_last) INT(bio) INT(idle_wait) INT(halted) INT(in_cla) INT(w32)
+static PyObject *get_meallow(Core *c, void *x) { return PyLong_FromLong(c->cla.meallow); }
+static int set_meallow(Core *c, PyObject *v, void *x) { c->cla.meallow = (int)PyLong_AsLong(v); return PyErr_Occurred() ? -1 : 0; }
 I64(wait_pc) I64(wait_left) I64(limit)
 static PyObject *get_insn_count(Core *c, void *x) { return PyLong_FromUnsignedLongLong(c->insn_count); }
 static int set_insn_count(Core *c, PyObject *v, void *x) { c->insn_count = PyLong_AsUnsignedLongLong(v); return 0; }
@@ -911,7 +966,7 @@ static PyGetSetDef Core_getset[] = {
     GS(sxm) GS(ovm) GS(tc) GS(c) GS(z) GS(n) GS(v) GS(pm) GS(ovc) GS(intm) GS(dbgm) GS(page0) GS(vmap)
     GS(spa) GS(loop) GS(eallow) GS(idlestat) GS(amode) GS(objmode) GS(m0m1map) GS(xf) GS(arp)
     GS(rpt_pending) GS(rpt_i) GS(rpt_last) GS(bio) GS(idle_wait) GS(halted) GS(wait_pc) GS(wait_left) GS(limit)
-    GS(insn_count)
+    GS(insn_count) GS(in_cla) GS(w32) GS(meallow)
     {"st0", (getter)get_st0, (setter)set_st0_, NULL, NULL},
     {"st1", (getter)get_st1, (setter)set_st1_, NULL, NULL},
     {NULL}
@@ -932,10 +987,35 @@ static PyTypeObject CoreType = {
 #include "_cla.h"
 #include "_f2803x_api.h"
 
+/* strict_enable(core, attr, cla_ptype, cla_io, report, ms) */
+static PyObject *strict_enable(PyObject *self, PyObject *args) {
+    PyObject *core, *attr, *pt, *io, *cb;
+    long long ms;
+    if (!PyArg_ParseTuple(args, "O!OOOOL", &CoreType, &core, &attr, &pt, &io, &cb, &ms)) return NULL;
+    Core *c = (Core *)core;
+    if (c->attr) { PyErr_SetString(PyExc_RuntimeError, "strict mode is on already"); return NULL; }
+    if (!PyList_Check(io) || PyList_GET_SIZE(io) < 0x400) { PyErr_SetString(PyExc_ValueError, "cla_io"); return NULL; }
+    if (PyObject_GetBuffer(attr, &c->attrbuf, PyBUF_WRITABLE) < 0) return NULL;
+    if (PyObject_GetBuffer(pt, &c->cla_ptbuf, PyBUF_WRITABLE) < 0) { PyBuffer_Release(&c->attrbuf); return NULL; }
+    if (c->attrbuf.len < (Py_ssize_t)AT_SIZE || c->cla_ptbuf.len < 0x400) {
+        PyBuffer_Release(&c->attrbuf); PyBuffer_Release(&c->cla_ptbuf);
+        PyErr_SetString(PyExc_ValueError, "tables too small");
+        return NULL;
+    }
+    Py_INCREF(io); Py_INCREF(cb);
+    c->attr = (const uint8_t *)c->attrbuf.buf;
+    c->cla_ptype = (uint8_t *)c->cla_ptbuf.buf;
+    c->cla_io = io;
+    c->cb_strict = cb;
+    c->ms = ms;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef module_methods[] = {
     {"cla_run", (PyCFunction)cla_run, METH_VARARGS, "run a CLA task natively"},
     {"cla_state", (PyCFunction)cla_state, METH_VARARGS, "get or set the CLA registers kept in the core"},
     {"fp_enable", (PyCFunction)fp_enable, METH_VARARGS, "native F2803x peripherals on these IO pages"},
+    {"strict_enable", (PyCFunction)strict_enable, METH_VARARGS, "strict mode: rules per word, the CLA's view, reports"},
     {"fp_callbacks", (PyCFunction)fp_callbacks, METH_VARARGS, "Python callbacks of the native peripherals"},
     {"fp", (PyCFunction)fp_op, METH_VARARGS, "an operation on the native peripherals"},
     {"fp_state", (PyCFunction)fp_state, METH_VARARGS, "state of a native peripheral"},
