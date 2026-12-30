@@ -33,7 +33,6 @@ Protocol facts used here (Micro v119 / BMS v115 / Control v151):
 from __future__ import annotations
 
 import logging
-import math
 import struct
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence
@@ -42,6 +41,7 @@ from ..periph.ka495xx import Ka495xx
 from .battery import LfpPack, _interp
 from .canbus import CanBus, Frame, Node
 from .cosim import CoSim, EmulatorCanNode
+from .node import BatteryNode
 
 log = logging.getLogger(__name__)
 
@@ -106,9 +106,11 @@ class VenusMicro(Node):
     name = "micro"
 
     def __init__(self, sim: CoSim, pack: LfpPack, stage: Optional[PowerStage] = None,
-                 spec: MicroSpec = MICRO_E3_119, hw_variant: int = 0xFFFF):
+                 spec: MicroSpec = MICRO_E3_119, hw_variant: int = 0xFFFF, terminals=None):
+        """``terminals``: the bus the inverter is on (a :class:`~.node.BatteryNode`); without it, the pack."""
         self.sim = sim
         self.pack = pack
+        self.terminals = terminals or pack
         self.stage = stage or PowerStage()
         self.spec = spec
         self.version = spec.version
@@ -298,7 +300,7 @@ class VenusMicro(Node):
     # ---------------------------------------------------------------- limits
     def limits(self):
         """(max discharge W >= 0, max charge W <= 0) like Ctrl_SetPowerReferenceClamped."""
-        v = self.pack.voltage
+        v = self.terminals.voltage
         cap = self.spec.max_power_w
         dis = min(self.discharge_limit_w, cap, self.bms_dis_i * v) if self.bms_flags & 2 else 0.0
         chg = min(self.charge_limit_w, cap, self.bms_chg_i * v * self.spec.charge_bms_factor) if self.bms_flags & 1 else 0.0
@@ -335,6 +337,11 @@ class VenusMicro(Node):
         target = min(hi, max(lo, target))
         if abs(target) < st.deadband_w:
             target = 0.0
+        # without a battery the power stage stops at once; what the board reports then is not known
+        under, over = getattr(self.terminals, "under", False), getattr(self.terminals, "over", False)
+        if (under and (target >= 0 or self.ac_power > 0)) or (over and (target < 0 or self.ac_power < 0)):
+            target = self.ac_power = 0.0
+            self.connected = False
         # grid connection sequence
         if target != 0.0 and not self.connected:
             if self._connect_at is None:
@@ -392,7 +399,7 @@ class VenusMicro(Node):
         struct.pack_into("<HHHH", b, 0x10, int(st.grid_v * 10), int(st.grid_hz * 10), 0, 1)
         hi, lo = self.limits()
         struct.pack_into("<hhhH", b, 0x18, int(round(self.ac_meas)), 0, int(round(self.dc_meas)),
-                         int(self.pack.voltage * 10))
+                         int(self.terminals.voltage * 10))
         struct.pack_into("<hhhh", b, 0x20, int(self.temp_llc * 10), int(self.temp_inv * 10), int(hi), int(lo))
         struct.pack_into("<IIII", b, 0x28, int(self.charge_wh / 1000), int(self.discharge_wh / 1000),
                          int(self.charge_wh), int(self.discharge_wh))
@@ -507,18 +514,6 @@ def _build_bms(image, kwargs, make_front, index=0):
 
 
 # --------------------------------------------------------------------------- assembly
-class BatteryTerminals:
-    """What a converter on the battery bus sees of it: its voltage (see
-    :meth:`VenusBoard.battery_voltage`)."""
-
-    def __init__(self, board: "VenusBoard"):
-        self.board = board
-
-    @property
-    def voltage(self) -> float:
-        return self.board.battery_voltage()
-
-
 class VenusBoard:
     """A Venus E 3.0 / D on one timeline: control and BMS firmware, inverter
     model, battery pack, plus optional extra DC sources (the D's MPPT).
@@ -625,6 +620,8 @@ class VenusBoard:
                 nxt.set_chain_in(prev.chain_out())
                 prev.emu.machine.bus.get(port).watchers.append(
                     lambda p, lvl, pin=pin, nxt=nxt: p == pin and nxt.set_chain_in(lvl))
+        #: the packs behind their MOSFETs, and the bus the converters are on
+        self.node = BatteryNode(self.packs, lambda: getattr(self.micro, "bms_chg_v", 0.0))
         self.micro = self.make_micro(stage, micro)
         self.sim.tickers.append(self._tick)
         self._acc = 0.0
@@ -635,53 +632,16 @@ class VenusBoard:
             from .micro import firmware_micro
             return firmware_micro(self.sim, self.bus, self._micro_image, self.terminals, parallel=self.parallel,
                                   **self._micro_kwargs)
-        return self.bus.attach(VenusMicro(self.sim, self.pack, stage, spec=spec))
-
-    #: whether every pack's charge MOSFET was open at the last step (see battery_voltage)
-    charge_blocked = False
-    #: capacitance of the DC bus between the converters and the packs, F.  An effective
-    #: value: it stands for the DC-link capacitors plus how fast the converters'
-    #: constant-voltage loops react, and only matters while every charge MOSFET is open
-    BUS_CAP_F = 0.5
-    #: how far above the BMS charge voltage the bus may rise before the converters'
-    #: over-voltage protection cuts in (the surplus is then not delivered), V
-    BUS_OVP_MARGIN_V = 2.0
-    _v_bus: Optional[float] = None
+        return self.bus.attach(VenusMicro(self.sim, self.pack, stage, spec=spec, terminals=self.terminals))
 
     def battery_voltage(self) -> float:
-        """The voltage at the battery terminals, as the DC/DC converters on them see
-        it: the first pack's voltage, or, while no pack takes charge current (every
-        charge MOSFET open), the DC bus.  The bus rises with what the converters
-        put in beyond what the others take out, until a charger's constant-voltage
-        loop backs off; it falls back to the packs' voltage as soon as more is taken
-        out than put in, because the packs then discharge through their discharge
-        MOSFETs."""
-        v = self.pack.voltage
-        if self.charge_blocked and self._v_bus is not None:
-            v = max(v, self._v_bus)
-        return v
-
-    def _blocked_bus(self, dc: float, dt: float) -> float:
-        """Step the DC bus while every charge MOSFET is open: ``dc`` W go into it
-        (+) or are drawn from it (-) for ``dt`` s.  Returns the power the packs take
-        (<= 0: they can only discharge)."""
-        c = self.BUS_CAP_F
-        floor = self.pack.voltage
-        v0 = max(self._v_bus or floor, floor)
-        e = 0.5 * c * v0 * v0 + dc * dt
-        e_floor = 0.5 * c * floor * floor
-        if e <= e_floor:
-            # the packs hold the bus at their voltage and supply the rest
-            self._v_bus = floor
-            return (e - e_floor) / dt
-        limit = (getattr(self.micro, "bms_chg_v", 0.0) or 3.6 * self.CELLS) + self.BUS_OVP_MARGIN_V
-        self._v_bus = min(math.sqrt(2.0 * e / c), max(limit, floor))
-        return 0.0
+        """The voltage at the battery terminals, as the converters on them see it (see :class:`~.node.BatteryNode`)."""
+        return self.node.voltage
 
     @property
-    def terminals(self) -> "BatteryTerminals":
-        """The battery terminals for a converter model (``voltage`` is :meth:`battery_voltage`)."""
-        return BatteryTerminals(self)
+    def terminals(self) -> BatteryNode:
+        """The battery terminals for a converter model."""
+        return self.node
 
     def make_bms_front(self, emu, pack, index: int = 0):
         """The model of the BMS board around its MCU (front end, EEPROM, ...);
@@ -698,29 +658,7 @@ class VenusBoard:
             for src in self.dc_sources:
                 src.step(now, dt)
             dc = self.micro.dc_power + sum(src.dc_power for src in self.dc_sources)
-            mos = self.mos_all()
-            # a pack takes charge current only through its closed charge MOSFET; a
-            # pack whose BMS has not said yet counts as closed
-            chg = [m.get("charge", True) for m in mos]
-            self.charge_blocked = not any(chg)
-            if self.charge_blocked:
-                dc = self._blocked_bus(dc, dt)
-            else:
-                self._v_bus = None
-            if len(self.packs) == 1:
-                self.pack.step(dt, self.pack.current_for_power(dc))
-                return
-            # packs on the DC bus: the power goes through the packs whose relay/MOSFET for
-            # that direction is closed (the BMS rotates one active pack at a time)
-            want = "charge" if dc > 0 else "discharge"
-            # (by position: LfpPack is a dataclass, two packs in the same state compare equal)
-            live = [bool(m.get(want)) for m in mos]
-            if not any(live):
-                live = [True] * len(self.packs)
-            total_ah = sum(p.capacity_ah for p, on in zip(self.packs, live) if on)
-            for p, on in zip(self.packs, live):
-                share = dc * p.capacity_ah / total_ah if on else 0.0
-                p.step(dt, p.current_for_power(share))
+            self.node.step(dc, dt, self.mos_all())
 
     def run(self, seconds: float, until=None) -> None:
         self.sim.run(seconds, until)
@@ -786,7 +724,8 @@ class VenusBoard:
         return {
             "t": round(self.sim.now, 3), "ac_w": round(mi.ac_power, 1), "ref_w": round(mi.reference, 1),
             "dc_w": round(mi.dc_power, 1), "soc": round(self.soc * 100, 2), "bms_soc": mi.bms_soc,
-            "pack_v": round(self.pack.voltage, 2), "i_a": round(sum(p.current_a for p in self.packs), 2),
+            "pack_v": round(self.pack.voltage, 2), "bus_v": round(self.node.voltage, 2),
+            "i_a": round(sum(p.current_a for p in self.packs), 2),
             "bms_i_a": mi.bms_i,
             "limits": [round(x) for x in mi.limits()], "connected": mi.connected, "mos": self.mos(),
             "temp_c": round(self.pack.temp_c, 1),

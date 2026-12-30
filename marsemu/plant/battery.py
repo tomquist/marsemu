@@ -74,11 +74,13 @@ class Cell:
         return v + self.over * (OVERCHARGE_V if self.over > 0 else OVERDISCHARGE_V) if self.over else v
 
     def voltage(self, current_a: float) -> float:
-        v = self.ocv() + current_a * self.r_ohm + self.v_rc
-        if self.charge_knee_v and current_a > 0 and self.soc > self.charge_knee_soc:
-            x = (min(1.0, self.soc) - self.charge_knee_soc) / (1.0 - self.charge_knee_soc)
-            v += self.charge_knee_v * x ** 4
-        return v
+        return self.ocv() + current_a * self.r_ohm + self.v_rc + (self.knee() if current_a > 0 else 0.0)
+
+    def knee(self) -> float:
+        """What charging adds at this SOC (``charge_knee_v``), V."""
+        if not self.charge_knee_v or self.soc <= self.charge_knee_soc:
+            return 0.0
+        return self.charge_knee_v * ((min(1.0, self.soc) - self.charge_knee_soc) / (1.0 - self.charge_knee_soc)) ** 4
 
 
 @dataclass
@@ -127,6 +129,16 @@ class LfpPack:
     @property
     def ocv(self) -> float:
         return sum(c.ocv() for c in self.cells)
+
+    @property
+    def rest_voltage(self) -> float:
+        """The voltage the moment the current stops."""
+        return sum(c.ocv() + c.v_rc for c in self.cells)
+
+    @property
+    def charge_from_voltage(self) -> float:
+        """The voltage above which it takes current: ``rest_voltage``, plus the cells' rise under charge."""
+        return self.rest_voltage + sum(c.knee() for c in self.cells)
 
     @property
     def mean_soc(self) -> float:

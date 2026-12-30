@@ -627,13 +627,12 @@ def cmd_venus3(args) -> int:
         stage.start_delay_s = args.start_delay
     cls = {"venusd": VenusD, "venusa": VenusA, "jupiter": Jupiter, "b2500": B2500,
            "venusmini": VenusMini, "venusce": VenusCE}.get(args.cmd, VenusE3)
-    pack = LfpPack(soc=args.soc / 100.0, temp_c=args.temp, ambient_c=args.temp, capacity_ah=cls.CAPACITY_AH,
-                   cells_n=cls.CELLS)
+    pack_kw = dict(soc=args.soc / 100.0, temp_c=args.temp, ambient_c=args.temp, capacity_ah=cls.CAPACITY_AH,
+                   cells_n=cls.CELLS, **getattr(cls, "PACK_KW", {}))
+    pack = LfpPack(**pack_kw)
     extra = {"pv": [float(x) for x in args.pv.split(",")]} if hasattr(args, "pv") else {}
     if getattr(args, "packs", 1) > 1:
-        extra["packs"] = [pack] + [LfpPack(soc=args.soc / 100.0, temp_c=args.temp, ambient_c=args.temp,
-                                           capacity_ah=cls.CAPACITY_AH, cells_n=cls.CELLS)
-                                   for _ in range(args.packs - 1)]
+        extra["packs"] = [pack] + [LfpPack(**pack_kw) for _ in range(args.packs - 1)]
     if getattr(args, "mppt", None):
         extra["mppt"] = args.mppt
     if getattr(args, "ethernet_port", None):

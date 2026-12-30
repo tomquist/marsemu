@@ -70,6 +70,7 @@ from typing import Optional, Sequence
 from .battery import LfpPack
 from .canbus import CanBus, Frame, Node
 from .cosim import CoSim, EmulatorCanNode
+from .node import BatteryNode
 from .venus3 import MicroSpec, PowerStage, VenusMicro
 from .venusd import DBmsFrontEnd, MpptNode
 
@@ -103,8 +104,8 @@ class JupiterInverter(VenusMicro):
 
     name = "inverter"
 
-    def __init__(self, sim, pack, stage=None, version: int = 106):
-        super().__init__(sim, pack, stage, spec=JUPITER_INV)
+    def __init__(self, sim, pack, stage=None, version: int = 106, terminals=None):
+        super().__init__(sim, pack, stage, spec=JUPITER_INV, terminals=terminals)
         self.version = version
         self.started = False
         self._head02 = None
@@ -187,7 +188,7 @@ class JupiterInverter(VenusMicro):
         grid_i = abs(self.ac_meas) / st.grid_v * 100 if st.grid_v else 0
         day, month = int(self.energy_day_wh), int(self.energy_month_wh)
         return [1 if self.running() else 0, self.err1 & 0xFFFF, 0, st.grid_v * 10, grid_i, 100, st.grid_hz * 100,
-                self.pack.voltage * 10, int(round(self.ac_meas)), self.temp_inv * 10,
+                self.terminals.voltage * 10, int(round(self.ac_meas)), self.temp_inv * 10,
                 day & 0xFFFF, day >> 16, 0, 0, month & 0xFFFF, month >> 16]
 
 
@@ -318,14 +319,16 @@ class Jupiter:
         self.control = Emulator(control, **(control_kwargs or {}))
         self.sim.add_emulator(self.control)
         self.control_can = self.bus.attach(EmulatorCanNode(self.control, "CAN1", "control"))
-        self.micro = self.bus.attach(JupiterInverter(self.sim, self.pack, stage))
+        #: the pack behind the BMS's MOSFETs (the BMS model has none), and the bus the converters are on
+        self.node = BatteryNode([self.pack], lambda: self.micro.bms_chg_v)
+        self.micro = self.bus.attach(JupiterInverter(self.sim, self.pack, stage, terminals=self.node))
         if mppt is not None:
             # the C Plus's MPPT board with its firmware (JPLS-8H 213/217), see plant/mppt.py
             from .mppt import firmware_mppt
-            self.mppt = firmware_mppt(self.sim, self.bus, mppt, self.pack, pv, parallel=parallel,
+            self.mppt = firmware_mppt(self.sim, self.bus, mppt, self.node, pv, parallel=parallel,
                                       kwargs=mppt_kwargs)
         else:
-            self.mppt = self.bus.attach(JupiterMppt(self.sim, self.pack, pv, version=206))
+            self.mppt = self.bus.attach(JupiterMppt(self.sim, self.node, pv, version=206))
         self.bms = self.bms_emu = self.front = None
         #: the C Plus BMS firmware runs (in its own process with ``parallel``, else here)
         self.bms_firmware = bms is not None
@@ -361,7 +364,7 @@ class Jupiter:
             for s in self.dc_sources:
                 s.step(now, dt)
             dc = self.micro.dc_power + sum(s.dc_power for s in self.dc_sources)
-            self.pack.step(dt, self.pack.current_for_power(dc))
+            self.node.step(dc, dt, [self.mos()])
 
     def run(self, seconds: float, until=None) -> None:
         self.sim.run(seconds, until)
@@ -395,7 +398,7 @@ class Jupiter:
         return {
             "t": round(self.sim.now, 3), "ac_w": round(mi.ac_power, 1), "ref_w": round(mi.reference, 1),
             "dc_w": round(mi.dc_power, 1), "soc": round(self.pack.soc * 100, 2), "bms_soc": mi.bms_soc,
-            "pack_v": round(self.pack.voltage, 2), "i_a": round(self.pack.current_a, 2), "bms_i_a": mi.bms_i,
+            "pack_v": round(self.pack.voltage, 2), "bus_v": round(self.node.voltage, 2), "i_a": round(self.pack.current_a, 2), "bms_i_a": mi.bms_i,
             "limits": [round(x) for x in mi.limits()], "connected": mi.connected,
             "mos": self.mos(),
             "temp_c": round(self.pack.temp_c, 1), "pv_w": round(sum(self.mppt.pv_w), 1),

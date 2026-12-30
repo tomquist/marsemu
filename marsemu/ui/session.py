@@ -830,7 +830,7 @@ class VenusBoardSession(CanBoardSession):
         cls = {"VenusE3": venus3.VenusE3, "VenusD": venusd.VenusD, "VenusA": venusa.VenusA}[self.DEVICE]
         n = min(self.n_packs, cls.MAX_PACKS)
         packs = [LfpPack(cells_n=cls.CELLS, capacity_ah=cls.CAPACITY_AH, soc=soc / 100.0, temp_c=self.ambient_c,
-                         ambient_c=self.ambient_c, spread=0.01) for _ in range(n)]
+                         ambient_c=self.ambient_c, spread=0.01, **cls.PACK_KW) for _ in range(n)]
         self.stage = venus3.PowerStage(ambient_c=self.ambient_c)
         kw = {"pv": self.sun} if self.PV_INPUTS else {}
         if self.mppt_image:
