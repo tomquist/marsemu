@@ -900,3 +900,68 @@ def test_a_long_step_ends_at_the_runaway_limit():
         moved = p.charged_ah if amps > 0 else p.discharged_ah
         assert moved == pytest.approx(room * 50, abs=1e-6) and abs(p.current_a) == pytest.approx(moved)
         assert abs(p.cells[0].over) == pytest.approx(OVERCHARGE_MAX if amps > 0 else OVERDISCHARGE_MAX)
+
+
+def test_models_of_a_bms_stop_outside_their_temperature_limits():
+    from types import SimpleNamespace
+    from marsemu.plant.b2500 import ExtensionPack
+    from marsemu.plant.jupiter import PylonBms
+    pack = LfpPack(cells_n=16, capacity_ah=50, soc=0.5)
+    bms = PylonBms(None, pack)
+    uart = SimpleNamespace(tx_listeners=[])
+    ext = ExtensionPack(SimpleNamespace(machine=SimpleNamespace(bus=SimpleNamespace(get=lambda n: uart))), 1, pack)
+    for temp, charge, discharge in ((25, 1, 1), (-1, 0, 1), (4, 0, 1), (6, 1, 1), (56, 0, 1), (52, 0, 1), (49, 1, 1),
+                                    (61, 0, 0), (56, 0, 0), (-25, 0, 0), (-16, 0, 0), (-14, 0, 1), (25, 1, 1)):
+        pack.temp_c = temp
+        ext.protect()
+        assert ext.fets == discharge | charge << 1, temp
+        assert [x > 0 for x in bms.limits()] == [charge, discharge], temp
+
+
+def test_cells_are_told_to_be_damaged_once_with_the_worst_value(caplog):
+    t = [0.0]
+    pack = LfpPack(cells_n=16, capacity_ah=1, soc=0.99, runaway=True, clock=lambda: t[0])
+    for t[0] in range(200):
+        pack.step(1.0, 1.0)
+    (a,) = pack.abuse()
+    assert a["kind"] == "overcharge" and 0 < a["t"] < 199 and "4.5" in a["text"]
+    pack = LfpPack(cells_n=16, capacity_ah=1, soc=0.01, runaway=True, temp_c=-5.0, ambient_c=-5.0)
+    for _ in range(200):
+        pack.step(1.0, -1.0)
+    assert [a["kind"] for a in pack.abuse()] == ["overdischarge"]          # discharging in the cold is fine
+    pack.step(1.0, 0.005)                                                  # so is a trickle
+    assert len(pack.abuse()) == 1
+    pack.step(1.0, 1.0)
+    assert [a["kind"] for a in pack.abuse()] == ["overdischarge", "cold charge"]
+    assert len([r for r in caplog.records if "battery:" in r.getMessage()]) == 3
+    pack = LfpPack(cells_n=16, capacity_ah=1, soc=0.0, runaway=True)       # full to empty, within the limits
+    for amps in (1.0, -1.0):
+        for _ in range(3550):
+            pack.step(1.0, amps)
+    assert pack.abuse() == []
+
+
+def test_strict_mode_lists_what_damages_the_battery():
+    from types import SimpleNamespace
+    from marsemu.plant.cosim import CoSim
+    for strict in (True, False):
+        sim, pack = CoSim(), LfpPack(cells_n=16, capacity_ah=1, soc=1.0, runaway=True, temp_c=-5.0, ambient_c=-5.0)
+        sim.emulators.append(SimpleNamespace(machine=SimpleNamespace(strict=strict, violations=list)))
+        sim._names[id(sim.emulators[0])] = "control"
+        sim.add_battery(pack)
+        assert sim.battery_status() == {} and sim.violations() == []
+        sim.now = 7.0
+        for _ in range(60):
+            pack.step(1.0, 1.0)
+        assert len(sim.battery_status()["abuse"]) == 2
+        assert [(v["kind"], v["note"], v["mcu"], v["t"]) for v in sim.violations()] == (
+            [("cold charge", True, "battery", 7.0), ("overcharge", False, "battery", 7.0)] if strict else [])
+
+
+def test_a_jupiter_c_plus_has_the_pack_its_bms_reports():
+    from marsemu.plant.jupiter import Jupiter, PylonBms
+    for control, bms, ah, wh in (("fw/JPLS-8H/143/x.bin", None, 50.0, 2560), ("x.bin", "bms.bin", 50.0, 2560),
+                                 ("jpls/a/b/c/x.bin", None, 100.0, 5120), ("HMN-1/V142/x.bin", None, 100.0, 5120),
+                                 (b"JPLS", None, 100.0, 5120)):
+        assert Jupiter.capacity_ah(control, bms) == ah
+        assert PylonBms(None, LfpPack(cells_n=16, capacity_ah=ah)).capacity_wh == wh

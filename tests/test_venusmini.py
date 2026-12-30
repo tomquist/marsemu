@@ -7,7 +7,7 @@ from marsemu.periph import n32g45x
 from marsemu.plant.battery import LfpPack
 from marsemu.plant.cosim import CoSim
 from marsemu.plant.venusmini import (CONTROL, DCDC, INVERTER, FrameParser, MiniDcdc, MiniInverter, crc16, frame,
-                                     ntc_raw)
+                                     VenusMini, ntc_raw)
 
 
 class FakeEmu:
@@ -173,3 +173,58 @@ def test_cells_rise_at_the_end_of_a_charge_and_relax_at_rest():
     assert abs(c.voltage(10.0) - (3.38 + 10 * c.r_ohm + 0.25)) < 1e-9
     c.soc = 0.5
     assert abs(c.voltage(10.0) - (3.38 + 10 * c.r_ohm)) < 1e-9      # no rise away from full
+
+
+def _mini(soc=0.5):
+    """The battery side of a VenusMini around its protocol models, without its control."""
+    from types import SimpleNamespace
+    v = VenusMini.__new__(VenusMini)
+    v.pack = LfpPack(cells_n=2, capacity_ah=314, soc=soc, runaway=True)
+    v.dcdc = SimpleNamespace(on=True, discharge_allowed=True, charge_allowed=True)
+    v.inverter = MiniInverter(FakeEmu(), CoSim())
+    v.inverter.enabled, v.inverter.conducts = v._battery_allows, v._battery_conducts
+    v._acc = v.t = 0.0
+
+    def run(seconds):
+        for _ in range(int(seconds * 100)):
+            v.t += 0.0101
+            v._tick(v.t, 0.0101)
+    v.run = run
+    return v
+
+
+def test_switching_the_dcdc_off_ends_the_battery_current():
+    v = _mini()
+    v.inverter.mode, v.inverter.mode_power = 2, 800
+    v.run(5)
+    assert v.inverter.connected and v.pack.current_a < -100
+    v.dcdc.on = False
+    v.run(0.02)
+    assert v.inverter.ac_power == 0 and not v.inverter.connected
+    assert abs(v.pack.current_a * v.pack.voltage + v.inverter.stage.standby_w) < 0.1    # the boards' supply
+    v.dcdc.on = True
+    v.run(1)
+    assert v.inverter.ac_power == 0, "it starts again from the beginning"
+    v.run(4)
+    assert v.inverter.ac_power > 700
+
+
+def test_the_inverter_stops_feeding_in_when_the_bus_is_too_low():
+    v = _mini(soc=0.0)
+    v.inverter.mode, v.inverter.mode_power = 2, 800
+    v.run(5)
+    assert v.pack.voltage < 6.0 and v.inverter.ac_power == 0
+    v.inverter.mode = 1                            # it can charge
+    v.run(5)
+    assert v.inverter.ac_power < -700 and v.pack.current_a > 50
+
+
+def test_a_pack_that_takes_no_more_ends_the_charge():
+    v = _mini()
+    v.inverter.mode, v.inverter.mode_power = 1, 800
+    v.run(5)
+    assert v.inverter.ac_power < -700
+    for c in v.pack.cells:
+        c.soc, c.over = 1.0, 0.03
+    v.run(0.02)
+    assert v.inverter.ac_power == 0 and v.pack.current_a <= 0

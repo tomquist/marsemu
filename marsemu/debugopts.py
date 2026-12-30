@@ -231,10 +231,11 @@ class DebugTools:
         if not getattr(self.emu.machine, "strict", False) and not all_:
             return 0
         found = [v for v in all_ if not v["note"]]
-        print("strict: would not work on the chip:" if found else "strict: nothing found (this is no proof that it "
+        print("strict: would not work on the device:" if found else "strict: nothing found (this is no proof that it "
               "works on a device)")
         for v in found + [v for v in all_ if v["note"]]:
             mcu = f"{v['mcu']}: " if v.get("mcu", "control") != "control" else ""
-            print(f"  {mcu}{'note' if v['note'] else v['kind']}: {v['text']}, first at t={v['t']:.3f} pc=0x{v['pc']:08x}"
+            print(f"  {mcu}{'note' if v['note'] else v['kind']}: {v['text']}, first at t={v['t']:.3f}"
+                  + (f" pc=0x{v['pc']:08x}" if v["pc"] is not None else "")
                   + (f", {v['count']} times" if v["count"] > 1 else ""), flush=True)
         return 3 if found else 0

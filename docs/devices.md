@@ -297,12 +297,18 @@ converts its front end's current reading with fixed constants (180 mV/32768
 per count over a 0.25 mΩ shunt, the same as the Venus D BMS); there is no
 per-unit calibration.
 
+A C Plus has a 50 Ah pack: its BMS firmware reports 2560 Wh, and V38 counts the
+charge as for about 50 Ah (49 to 46 % over 1.87 Ah). A C/E gets 100 Ah. The
+controls of both have the same code, so without a BMS image the file's name or
+folder (`JPLS`) decides.
+
 ```text
 [    60.0] ac   800.0 W  ref   800.0 W  pv  600.0 W  grid  -400.0 W  …   ← phase detection probe
 [    70.0] ac   395.0 W  ref   395.0 W  pv  600.0 W  grid     5.0 W  soc  50.1% …  3.2 A
 ```
 
-The BMS model's limits (50 A, half above 95 % SOC, off when full or at 2.8 V)
+The BMS model's limits (50 A, half above 95 % SOC, off when full, at 2.8 V, and
+for charging outside 0 to 55 °C, discharging outside -20 to 60 °C)
 are simple rules, not firmware.
 
 ## Inverter board (Venus D, Venus E 3.0)
@@ -414,10 +420,14 @@ then reads 0 A: how the real board feeds it is not known.
 
 At the ends of the battery the cell voltage runs away: up to 4.5 V at 3 % past
 full, down to 1.5 V at 2 % past empty (estimated slopes), so the cut-off
-voltages can be reached. After that the pack takes or gives nothing. The Venus E 3.0, D, A, C/E and the
-Jupiter do the same. The Venus E Mini's pack keeps the older behaviour (voltage
-and SOC stop at 0 and 100 % while current still flows); `LfpPack(runaway=True)`
-turns it on there, `runaway=False` off elsewhere.
+voltages can be reached. After that the pack takes or gives nothing. The other
+devices' packs do the same; `LfpPack(runaway=False)` turns it off (voltage and
+SOC then stop at 0 and 100 % while current still flows).
+
+The model's cells take no damage, but it tells what damages real ones, on every device: a cell above 3.8 V
+while charging or below 2.0 V while discharging, and charging below 0 °C (rounded, usual limits for LFP, not those
+of the cells in a device). It logs a warning the first time, `status()["abuse"]` lists it with the worst value, and
+`sim.violations()` has it under `battery`, so in strict mode the exit code is 3; charging in the cold is only a note.
 
 The front end also protects the pack by itself, with the thresholds and delays
 the firmware writes to it: cell voltage, temperature and current limits open the
@@ -551,8 +561,10 @@ voltage, current and temperatures in `cd=26`).
 
 The packs share the current by capacity. An extension pack stops discharging
 below 2.60 V and charging above 3.65 V in any cell (assumed limits, near where
-the firmware stops the main pack), and the others take over its share; `fets` in
-`status()["ext"]` shows what it allows (1 discharge, 2 charge). Packs of
+the firmware stops the main pack), nor does it charge outside 0 to 55 °C or
+discharge outside -20 to 60 °C (assumed, usual for LFP cells). The others take
+over its share; `fets` in `status()["ext"]` shows what it allows (1 discharge,
+2 charge). Packs of
 different charge do not equalise through each other: what flows between them
 depends on the connection in the real device, which is not known.
 

@@ -295,7 +295,7 @@ a transfer the MCU broke off, the format of what a UART receives (parity, framin
 transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
 everything the plant models simplify. On
 a whole device the battery boards (N32G45x) are as strict as the control board, and the list names the board
-(`sim.violations()` once the device is closed); inverter, DC/DC and MPPT boards have no strict mode.
+(`sim.violations()` once the device is closed), and what damaged the battery's cells ([devices](devices.md)); inverter, DC/DC and MPPT boards have no strict mode.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)
 
