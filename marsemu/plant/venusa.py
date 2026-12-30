@@ -119,7 +119,7 @@ class VenusA(VenusBoard):
 
     def __init__(self, control, bms, *, pv: Sequence[float] = (0, 0, 0, 0), **kw):
         super().__init__(control, bms, **kw)
-        self.mppt = self.bus.attach(AMppt(self.sim, self.pack, pv, version=1211))
+        self.mppt = self.bus.attach(AMppt(self.sim, self.terminals, pv, version=1211))
         self.mppt.cv_source = lambda: self.micro.bms_chg_v or None
         self.dc_sources.append(self.mppt)
 

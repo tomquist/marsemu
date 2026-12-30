@@ -59,7 +59,9 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
+
+from .node import BatteryNode
 
 log = logging.getLogger(__name__)
 
@@ -99,10 +101,14 @@ class PowerStageSpec:
 class PowerStage:
     """The analog side of a Venus C/E control board (see the module doc)."""
 
-    def __init__(self, emu, pack, spec: Optional[PowerStageSpec] = None, llc_irq_divider: int = 30):
+    def __init__(self, emu, pack, spec: Optional[PowerStageSpec] = None, llc_irq_divider: int = 30,
+                 mos: Callable[[], dict] = dict, charge_voltage: Callable[[], float] = lambda: 0.0):
+        """``mos``: the BMS's MOSFETs, ``charge_voltage``: what it asks for, V (see :class:`~.node.BatteryNode`)."""
         self.emu = emu
         self.m = m = emu.machine
         self.pack = pack
+        self.node = BatteryNode([pack], charge_voltage)
+        self.mos = mos
         self.spec = spec or PowerStageSpec()
         self.hrtim = m.hrtim
         self.adc = {n: m.bus.get(n) for n in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5")}
@@ -118,7 +124,7 @@ class PowerStage:
         self.bat_ah = 0.0         # charge moved since the last step_pack(), Ah (+ = into the battery)
         self.bat_s = 0.0          # ... over this much time (the control's own clock)
         self.samples = 0
-        self._vbat = pack.voltage
+        self._vbat = self.node.voltage
         self._ibat = 0.0
         self.llc_irq_divider = llc_irq_divider
         # fault inputs (hardware trip latches on PE7/8/10/11): inactive
@@ -194,8 +200,6 @@ class PowerStage:
         master = units["M"]
         ts = master.period_cycles() / self._hz or 1 / 30000.0
         self.samples += 1
-        if self.samples % 300 == 1:       # battery voltage changes slowly
-            self._vbat = self.pack.voltage
         vbat = self._vbat
         old = self.theta
         theta = old + TWO_PI * s.grid_hz * ts
@@ -236,6 +240,8 @@ class PowerStage:
             target = s.llc_ratio * self.llc_gain() * vbat
             r = s.llc_r_ohm if self._gpio_a.pin_out(12) else s.precharge_r_ohm
             i_llc = (target - vbus) / r
+            if i_llc < 0 and self.node.over:         # over-voltage protection on the battery side
+                i_llc = 0.0
         vbus = max(0.0, vbus + (i_llc - i_dc) * ts / s.c_bus_f)
         self.vbus = vbus
         p_llc = i_llc * vbus                                        # into the bus
@@ -259,12 +265,13 @@ class PowerStage:
         a3[2] = _clip(REF + ibat / IBAT_PER_COUNT)
 
     def step_pack(self) -> None:
-        """Move the charge of the samples since the last call into the pack, at
-        their average current over their own duration (the co-simulation's
-        slices and the control's clock do not line up exactly)."""
+        """Move the charge of the samples since the last call through the pack's
+        MOSFETs, at their average current over their own duration (the
+        co-simulation's slices and the control's clock do not line up exactly)."""
         if self.bat_s <= 0:
             return
-        self.pack.step(self.bat_s, self.bat_ah * 3600.0 / self.bat_s)
+        self.node.step(self.bat_ah * 3600.0 / self.bat_s * self._vbat, self.bat_s, [self.mos()])
+        self._vbat = self.node.voltage
         self.bat_ah = self.bat_s = 0.0
 
     def status(self) -> dict:
@@ -330,8 +337,17 @@ class VenusCE:
             self.front = make_front(self.bms, self.pack)
             self.sim.add_emulator(self.bms, "bms")
             self.bms_can = self.bus.attach(EmulatorCanNode(self.bms, "CAN1", "bms"))
-        self.stage = PowerStage(self.control, self.pack, spec, llc_irq_divider=llc_irq_divider)
+        self.stage = PowerStage(self.control, self.pack, spec, llc_irq_divider=llc_irq_divider, mos=self.mos,
+                                charge_voltage=lambda: self._charge_v)
+        self.bus.monitors.append(self._watch)
         self.sim.tickers.append(lambda now, dt: self.stage.step_pack())
+
+    #: the charge voltage in the BMS's last limits frame, V (0: none yet)
+    _charge_v = 0.0
+
+    def _watch(self, f) -> None:
+        if f.sender is self.bms_can and not f.ext and f.ident == 0x351 and len(f.data) >= 2:
+            self._charge_v = int.from_bytes(f.data[:2], "little") / 10.0
 
     # -- device interface
     def run(self, seconds: float, until=None) -> None:
@@ -365,7 +381,7 @@ class VenusCE:
             "t": round(self.sim.now, 3), "ac_w": st["ac_w"], "dc_w": st["bat_w"], "vbus": st["vbus"],
             "grid_relay": st["relay"], "inverter": st["bridge"], "llc": st["llc"],
             "soc": round(self.pack.soc * 100, 2), "pack_v": round(self.pack.voltage, 2),
-            "i_a": round(self.pack.current_a, 2), "temp_c": round(self.pack.temp_c, 1), "mos": self.mos(),
+            "bus_v": round(self.stage.node.voltage, 2), "i_a": round(self.pack.current_a, 2), "temp_c": round(self.pack.temp_c, 1), "mos": self.mos(),
             "limits": [2500, -2500], **self.sim.health(),
         }
 

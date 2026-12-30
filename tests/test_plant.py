@@ -604,47 +604,131 @@ def test_full_lfp_pack_rests_below_the_charge_limit_and_reaches_it_charging():
     assert abs(LfpPack(soc=0.5).voltage - LfpPack(soc=0.5, ocv_curve=lambda s: _interp(LFP_OCV_RESTING, s)).voltage) < 1e-9
 
 
-def _blocked_board():
-    from types import SimpleNamespace
-    from marsemu.plant.venus3 import VenusBoard
-    board = SimpleNamespace(pack=SimpleNamespace(voltage=55.2), charge_blocked=False, _v_bus=None,
-                            micro=SimpleNamespace(bms_chg_v=57.6), CELLS=16,
-                            BUS_CAP_F=VenusBoard.BUS_CAP_F, BUS_OVP_MARGIN_V=VenusBoard.BUS_OVP_MARGIN_V)
-    board.battery_voltage = lambda: VenusBoard.battery_voltage(board)
-    board.step = lambda dc, dt=0.01: VenusBoard._blocked_bus(board, dc, dt)
-    return board
+OPEN, CLOSED = {"charge": False, "discharge": False}, {"charge": True, "discharge": True}
+NO_CHARGE, NO_DISCHARGE = {"charge": False, "discharge": True}, {"charge": True, "discharge": False}
 
 
-def test_battery_terminals_rise_with_a_surplus_while_no_pack_takes_charge():
-    from marsemu.plant.venus3 import BatteryTerminals
-    board = _blocked_board()
-    t = BatteryTerminals(board)
-    assert t.voltage == 55.2
-    board.charge_blocked = True
-    assert t.voltage == 55.2                       # nothing put in yet
-    c = board.BUS_CAP_F
-    assert board.step(300.0) == 0.0                # 300 W surplus: the packs take none ...
-    e = 0.5 * c * board._v_bus ** 2 - 0.5 * c * 55.2 ** 2
-    assert abs(e - 300.0 * 0.01) < 1e-9            # ... it charges the bus
-    assert t.voltage > 55.2
-    for _ in range(1000):                          # a charger that does not back off
-        board.step(3000.0)
-    assert abs(t.voltage - (57.6 + board.BUS_OVP_MARGIN_V)) < 1e-9
-    board.micro.bms_chg_v = 0.0                    # no limit received yet: 3.6 V per cell
-    board.step(3000.0)
-    assert abs(t.voltage - (57.6 + board.BUS_OVP_MARGIN_V)) < 1e-9
+def _node(*packs, **kw):
+    from marsemu.plant.node import BatteryNode
+    return BatteryNode(list(packs) or [LfpPack(cells_n=16, capacity_ah=100, soc=0.5)], **kw)
 
 
-def test_battery_terminals_fall_to_the_packs_when_more_is_drawn_than_put_in():
-    board = _blocked_board()
-    board.charge_blocked = True
-    board.step(500.0)
-    v = board._v_bus
-    stored = 0.5 * board.BUS_CAP_F * (v * v - 55.2 * 55.2)
-    p = board.step(-1000.0)                        # the bus gives what it holds, the packs the rest
-    assert board.battery_voltage() == 55.2
-    assert abs(p * 0.01 - (-1000.0 * 0.01 + stored)) < 1e-9
-    assert abs(board.step(-800.0) - -800.0) < 1e-9
+def _stored(node):
+    return 0.5 * node.CAP_F * node.voltage ** 2
+
+
+def test_the_bus_rises_with_a_surplus_while_no_pack_takes_charge():
+    volts = [57.6]
+    node = _node(charge_voltage=lambda: volts[0])
+    pack = node.packs[0]
+    assert node.voltage == pack.voltage
+    e = _stored(node)
+    node.step(300.0, 0.01, [NO_CHARGE])
+    assert pack.current_a == 0 and abs(_stored(node) - e - 3.0) < 1e-9 and not node.over
+    for volts[0] in (57.6, 0.0):                   # no limit received yet: 3.6 V per cell
+        for _ in range(1000):                      # a charger that does not back off
+            node.step(3000.0, 0.01, [NO_CHARGE])
+        assert abs(node.voltage - (57.6 + node.OVP_MARGIN_V)) < 1e-9 and node.over
+    e = _stored(node)
+    v = pack.voltage
+    node.step(-40000.0, 0.01, [NO_CHARGE])         # the bus gives what it holds, the pack the rest
+    assert abs(pack.current_a * pack.voltage * 0.01 - (-400.0 + e - 0.5 * node.CAP_F * v * v)) < 5
+    node.step(500.0, 0.01, [CLOSED])
+    assert pack.current_a > 0 and abs(node.voltage - pack.voltage) < 0.01
+
+
+def test_an_open_discharge_mosfet_ends_the_discharge():
+    for mos in (OPEN, NO_DISCHARGE):
+        node = _node()
+        pack = node.packs[0]
+        for _ in range(100):
+            node.step(-1000.0, 0.01, [mos])
+            assert pack.current_a == 0
+        assert node.under and node.voltage > 1.0
+        for _ in range(200):
+            node.step(1000.0, 0.01, [mos])
+        # charge current still flows, through the body diode, once the bus is at the pack's voltage
+        assert (pack.current_a > 15) == (mos is NO_DISCHARGE)
+
+
+def test_an_empty_or_full_pack_is_like_an_open_switch():
+    for soc, power in ((0.002, -1000.0), (0.998, 1000.0)):
+        node = _node(LfpPack(cells_n=16, capacity_ah=1, soc=soc))
+        for _ in range(20000):
+            node.step(power, 0.01, [CLOSED])
+        assert node.packs[0].current_a == 0 and (node.under if power < 0 else node.over)
+        node.step(-power, 0.01, [CLOSED])
+        for _ in range(300):
+            node.step(-power, 0.01, [CLOSED])
+        assert node.packs[0].current_a * power < 0     # and it recovers
+
+
+def test_the_bus_is_at_the_voltage_of_the_packs_that_are_on_it():
+    a, b = (LfpPack(cells_n=16, capacity_ah=50, soc=s) for s in (0.2, 0.95))
+    node = _node(a, b)
+    node.step(500.0, 0.01, [OPEN, CLOSED])
+    assert a.current_a == 0 and b.current_a > 0 and abs(node.voltage - b.voltage) < 0.15 and b.voltage > a.voltage + 1
+
+
+def test_no_current_spike_when_a_switch_closes_onto_a_bus_at_another_voltage():
+    for power, mos in ((-1000.0, NO_CHARGE), (3000.0, NO_DISCHARGE), (-1000.0, CLOSED), (3000.0, CLOSED)):
+        node = _node()
+        pack = node.packs[0]
+        for _ in range(1000):
+            node.step(power, 0.01, [OPEN])
+        assert abs(node.voltage - pack.voltage) > 5
+        node.step(0.0, 0.01, [mos])
+        assert abs(pack.current_a) < 0.01 and abs(node.voltage - pack.voltage) < 0.01
+        node.step(-power, 0.01, [mos])
+        assert abs(pack.current_a) < 80
+
+
+def test_packs_at_different_voltages_charge_each_other_where_their_switches_allow():
+    def pair(low, high, dc=0.0):
+        a, b = (LfpPack(cells_n=16, capacity_ah=50, soc=s) for s in (0.05, 0.9))
+        node = _node(a, b)
+        for _ in range(3):
+            node.step(dc, 0.01, [low, high])
+        return node, a, b
+    for low, high in ((CLOSED, CLOSED), (NO_DISCHARGE, CLOSED), (CLOSED, NO_CHARGE)):
+        node, a, b = pair(low, high)
+        assert a.current_a > 10 and abs(a.current_a + b.current_a) < 0.01
+        assert a.voltage < node.voltage < b.voltage
+    for low, high in ((NO_CHARGE, CLOSED), (CLOSED, NO_DISCHARGE), (OPEN, CLOSED), (NO_CHARGE, NO_DISCHARGE)):
+        node, a, b = pair(low, high)
+        assert abs(a.current_a) < 1e-6 and abs(b.current_a) < 1e-6
+    node, a, b = pair(NO_CHARGE, CLOSED, -500.0)      # the lower pack cannot pull the bus down
+    assert a.current_a == 0 and abs(-b.current_a * node.voltage - 500) < 1
+    node, a, b = pair(CLOSED, NO_DISCHARGE, -500.0)
+    assert b.current_a == 0 and abs(-a.current_a * node.voltage - 500) < 1 and node.voltage < a.rest_voltage
+
+
+def test_a_drained_bus_can_be_charged_again():
+    node = _node()
+    for _ in range(3000):
+        node.step(-1000.0, 0.01, [NO_DISCHARGE])
+    assert node.voltage > 1                       # the power stages of micro.py and venusce.py need that
+    for _ in range(300):
+        node.step(500.0, 0.01, [NO_DISCHARGE])
+    assert node.packs[0].current_a > 5
+
+
+def test_the_inverter_model_stops_without_a_battery():
+    sim, bus, ctl, micro = _micro()
+    node = _node(micro.pack)
+    micro.terminals = node
+    micro.connected, micro.ac_power = True, 800.0
+    micro.reference = 800.0
+    micro.bms_seen, micro.bms_flags, micro.bms_dis_i, micro.bms_chg_i = sim.now, 3, 50.0, 50.0
+    for k in range(200):
+        micro.step(sim.now, 0.01)
+        node.step(micro.dc_power, 0.01, [NO_DISCHARGE])
+    assert micro.ac_power == 0 and not micro.connected and node.packs[0].current_a == 0
+    micro.reference = -800.0                       # but it can charge
+    for k in range(600):
+        micro.step(sim.now + k * 0.01, 0.01)
+        node.step(micro.dc_power, 0.01, [NO_DISCHARGE])
+    assert node.packs[0].current_a > 10
 
 
 def test_venus_micro_telemetry_reports_the_grid_permit_while_idle():
@@ -661,7 +745,7 @@ def test_stacked_packs_in_the_same_state_share_power_only_through_closed_mosfets
            {"charge": True, "discharge": True}]
     board = SimpleNamespace(_key_press=None, fronts=[None] * 3, _acc=0.0, packs=packs, pack=packs[0],
                             micro=SimpleNamespace(step=lambda now, dt: None, dc_power=1000.0),
-                            dc_sources=[], mos_all=lambda: mos, charge_blocked=False, _v_bus=None)
+                            dc_sources=[], mos_all=lambda: mos, node=_node(*packs))
     VenusBoard._tick(board, 0.0, 0.01)
     assert [p.current_a > 0 for p in packs] == [False, False, True]   # equal packs are not the same pack
     assert abs(packs[2].current_a * packs[2].voltage - 1000.0) < 5.0         # all of it, once
@@ -679,11 +763,11 @@ def test_an_inverter_board_with_its_firmware_sees_the_battery_terminals(monkeypa
     board = VenusBoard.__new__(VenusBoard)
     board.sim = board.bus = None
     board.parallel, board._micro_image, board._micro_kwargs = False, b"image", {}
-    board.pack = SimpleNamespace(voltage=55.2)
+    board.node = _node()
     seen = board.make_micro(None, None)
-    assert seen.voltage == 55.2
-    board.charge_blocked, board._v_bus = True, 58.0
-    assert seen.voltage == 58.0
+    before = seen.voltage
+    board.node.step(1000.0, 0.1, [NO_CHARGE])
+    assert seen.voltage > before + 1 and board.node.packs[0].current_a == 0
 
 
 def test_closing_a_venus_d_releases_its_ethernet_port():

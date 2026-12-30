@@ -129,6 +129,11 @@ class LfpPack:
         return sum(c.ocv() for c in self.cells)
 
     @property
+    def rest_voltage(self) -> float:
+        """The voltage the moment the current stops."""
+        return sum(c.ocv() + c.v_rc for c in self.cells)
+
+    @property
     def mean_soc(self) -> float:
         return sum(c.soc for c in self.cells) / len(self.cells)
 

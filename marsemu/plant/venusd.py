@@ -174,6 +174,8 @@ class MpptNode(Node):
         cur = sum(self.pv_w)
         step = self.slew * dt
         new = cur + max(-step, min(step, target - cur))
+        if getattr(self.pack, "over", False):           # over-voltage protection
+            new = 0.0
         self.pv_w = [new * a / avail for a in self.available] if avail > 0 else [0.0] * 4
         self.dc_power = new * self.efficiency
 
