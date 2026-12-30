@@ -543,7 +543,7 @@ class Fc41d(UartDevice):
                 while rest < len(buf) and buf[rest] in (13, 10):
                     rest += 1
                 del self.buf[:rest]
-                header = [unq(f) for f in fields]
+                header = fields                         # it takes no quotes here
                 self.emit("at", pfx + ",".join(fields) + f",<{n} bytes hex>")
                 with self._rejecting(pfx + ",".join(fields)):
                     self.inline_QBLEGATTSNTFY(header, bytes.fromhex(hexpart.decode()))
@@ -602,8 +602,8 @@ class Fc41d(UartDevice):
             return
         m = re.match(r"AT\+([A-Z0-9_]+)(=\?|\?|=(.*))?$", line, re.I | re.S)
         if not m:
-            log.info("unknown AT syntax: %r", line)
-            self.error()
+            with self._rejecting(line):
+                raise Rejected("no AT command")
             return
         name = m.group(1).upper()
         if m.group(2) == "=?":
@@ -620,7 +620,8 @@ class Fc41d(UartDevice):
                 self._unknown.add(name)
                 log.warning("AT+%s: the module does not know it, or this model does not (--fc41d-firmware runs the "
                             "module's own firmware) -> ERROR", name)
-            self.error()
+            with self._rejecting(line):
+                raise Rejected("unknown")
             return
         with self._rejecting(line), self._answering(name):
             need(mode in FORMS.get(name, mode), "no such form of the command")
@@ -1369,7 +1370,9 @@ class Fc41d(UartDevice):
                 self.http_resp = None               # it is output already
                 wait = self.round_trip_ms(self.cfg.http_ms)
                 self.urc(f"+QHTTP{method}: 0,{status},{len(data)}", wait)
-                self.send(f'\r\n+QHTTPURC: "recv",{len(data)}\r\n'.encode() + data + b"\r\n", wait)
+                body = f'\r\n+QHTTPURC: "recv",{len(data)}\r\n'.encode() + data + b"\r\n"
+                # (not into the reply to a command)
+                (self.send_after_reply if self.cfg.reply_ms else self.send)(body, wait)
             else:
                 self.urc(f"+QHTTP{method}: 0,{status},{len(data)}", self.round_trip_ms(self.cfg.http_ms))
         self.net.http(method, url, dict(self.http_cfg["headers"]), body, lambda st, d: self.post(lambda: done(st, d)))
@@ -1415,7 +1418,10 @@ class Fc41d(UartDevice):
         self.emit("tcp_open", sock)
 
         def opened(err: int) -> None:
-            if err and self.sockets.get(sid) is sock:
+            if self.sockets.get(sid) is not sock:       # closed in the meantime
+                self.net.socket_close(sock)
+                return
+            if err:
                 del self.sockets[sid]                   # the connection number is free again
             self.urc(f"+QIOPEN: {sid},{err}", 20)
         self.net.socket_open(sock, opened)

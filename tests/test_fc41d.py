@@ -885,3 +885,63 @@ def test_no_address_after_the_network_has_gone():
     u.rx.clear()
     m.advance(5)
     assert not f.got_ip and b"GOT_IP" not in u.rx
+
+
+def test_every_rejection_is_reported():
+    m, f, u = module()
+    seen = []
+    f.on("at_error", lambda line, why: seen.append(line))
+    lines = ["AT+QNOSUCH", "AT+QNOSUCH", "ATX", "AT+QVERSION=1"]
+    for line in lines:
+        f.on_tx(line.encode() + b"\r\n")
+    assert seen == lines and u.rx.count(b"ERROR") == 4
+
+
+def test_a_characteristic_is_named_without_quotes():
+    """As with the module's own firmware."""
+    m, f, u = module(ble_rx_mode="raw")
+    m.fc41d_test = f
+    got = []
+    f.on("ble_notify", lambda uuid, data: got.append(data))
+    _advertise(m, f)
+    f.ble_connect()
+    uuid = f.ble_chars[-1].encode()
+    for args in (b"%s,hello", b"%s,5,68656c6c6f"):
+        _ask(m, u, b"AT+QBLEGATTSNTFY=" + args % uuid, b"OK")
+        _ask(m, u, b"AT+QBLEGATTSNTFY=" + args % (b'"%s"' % uuid), b"ERROR")
+    assert got == [b"hello"] * 2
+
+
+@pytest.mark.parametrize("err", [0, 566])
+def test_a_connection_made_after_the_network_has_gone_is_dropped(err):
+    m, f, u = module()
+    m.fc41d_test = f
+    f.wifi_up = f.got_ip = True
+    pending, closed = [], []
+    f.net.socket_open = lambda s, cb: pending.append(cb)
+    f.net.socket_close = closed.append
+    _ask(m, u, b'AT+QIOPEN=1,"TCP","192.168.1.9",80,0,1', b"OK")
+    f.wifi_disconnect()
+    m.advance(0.1)
+    u.rx.clear()
+    closed.clear()
+    pending[0](err)
+    m.advance(0.5)
+    assert b"QIOPEN" not in u.rx and len(closed) == 1 and 1 not in f.sockets
+
+
+def test_an_http_body_does_not_split_a_reply():
+    m, f, u = module(http_ms=300)
+    f.cfg.reply_ms = 5
+    f.wifi_up = f.got_ip = True
+    f.certs["CA"] = b"c" * 1000
+    f.net.http = lambda method, url, headers, body, cb: cb(200, b"body")
+    for line in (b'AT+QHTTPCFG="response/output",1', b'AT+QHTTPCFG="url","http://h/x"', b"AT+QHTTPGET=60"):
+        f.on_tx(line + b"\r\n")
+        m.advance(0.02)
+    u.rx.clear()
+    m.advance(0.27)
+    f.on_tx(b'AT+QSSLCERT="CA",1\r\n')
+    m.advance(1)
+    rx = bytes(u.rx)
+    assert rx.index(b"c" * 1000) < rx.index(b"OK") < rx.index(b"+QHTTPURC")

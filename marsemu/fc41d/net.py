@@ -236,7 +236,7 @@ class Network:
                     data = so.recv(1500)
                     if not data:
                         break
-                    mod.post(lambda d=data: mod.socket_received(s.sid, d))
+                    mod.post(lambda d=data: mod.sockets.get(s.sid) is s and mod.socket_received(s.sid, d))
             except OSError as e:
                 log.info("socket %d: %s", s.sid, e)
                 if s.conn is None:
