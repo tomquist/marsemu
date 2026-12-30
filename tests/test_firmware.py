@@ -1456,6 +1456,8 @@ def test_ui_session_venus_mini_steers_and_logs_its_uarts():
     try:
         deadline = time.time() + 600
         while (n := s.read()["snapshot"])["t"] < 90 and not n["error"] and time.time() < deadline:
+            if abs(n["grid"]) < 60 and n["ac"] > 400:       # it regulates; the rest is there by then
+                break
             time.sleep(0.5)
         r = s.read()
     finally:
