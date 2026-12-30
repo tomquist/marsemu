@@ -703,6 +703,61 @@ def test_packs_at_different_voltages_charge_each_other_where_their_switches_allo
     assert b.current_a == 0 and abs(-a.current_a * node.voltage - 500) < 1 and node.voltage < a.rest_voltage
 
 
+def test_a_full_pack_shows_the_converters_its_voltage_under_charge():
+    from marsemu.plant.venusd import VenusD
+    for n in (1, 2):
+        packs = [LfpPack(cells_n=16, capacity_ah=50, soc=1.0, **VenusD.PACK_KW) for _ in range(n)]
+        node = _node(*packs)
+        for _ in range(100):
+            node.step(500.0, 0.01, [CLOSED] * n)
+        drop = packs[0].current_a * node.path_ohm
+        assert packs[0].current_a > 3 and node.voltage > 57.5
+        assert abs(node.voltage - drop - packs[0].voltage) < 0.02
+        for _ in range(100):
+            node.step(-500.0, 0.01, [CLOSED] * n)
+        assert packs[0].current_a < -3 and node.voltage < 16 * 3.45
+
+
+def test_a_pack_that_only_charges_does_not_hide_one_far_below_that_supplies_the_load():
+    low, high = LfpPack(cells_n=16, capacity_ah=50, soc=0.0), LfpPack(cells_n=16, capacity_ah=50, soc=1.0)
+    node = _node(low, high)
+    for c in low.cells:
+        c.over = -0.019                            # nearly at the end of its runaway: about 27 V
+    for mos in (OPEN, NO_DISCHARGE):
+        node.voltage = node._v = low.rest_voltage
+        node.step(-500.0, 0.001, [CLOSED, mos])
+        assert high.current_a == 0 and abs(low.current_a * node.voltage + 500) < 1
+
+
+def test_the_bus_voltage_is_the_highest_that_balances_the_power():
+    import random
+    rnd = random.Random(1)
+    for _ in range(150):
+        n = rnd.randint(1, 4)
+        node = _node(*(LfpPack(cells_n=16, capacity_ah=50) for _ in range(n)))
+        rest = [rnd.uniform(25, 58) for _ in range(n)]
+        full = [e + rnd.choice((0.0, 2.4)) for e in rest]
+        chg, dis = [rnd.random() < 0.7 for _ in rest], [rnd.random() < 0.7 for _ in rest]
+        power = rnd.choice((-1, 1)) * rnd.uniform(10, 5000)
+        if not any(chg if power > 0 else dis):
+            continue
+        r = sum(c.r_ohm for c in node.packs[0].cells) + node.path_ohm
+
+        def taken(v):
+            return v * sum((v - f) / r if c and v > f else (v - e) / r if d and v < e else 0.0
+                           for e, f, c, d in zip(rest, full, chg, dis))
+        v, currents = node._solve(power, rest, full, chg, dis)
+        assert abs(v * sum(currents) - power) < 1e-6 * abs(power) + 1e-6
+        assert all(taken(v + k * (70 - v) / 2000) >= power - 1e-6 for k in range(1, 2001))
+
+
+def test_packs_that_cannot_give_the_power_give_what_they_can():
+    node = _node()
+    e, r = node.packs[0].rest_voltage, sum(c.r_ohm for c in node.packs[0].cells)
+    v, (i,) = node._solve(-1e6, [e], [e], [True], [True])
+    assert abs(v - e / 2) < 1e-9 and abs(i + e / 2 / r) < 1e-6
+
+
 def test_a_drained_bus_can_be_charged_again():
     node = _node()
     for _ in range(3000):
@@ -729,6 +784,20 @@ def test_the_inverter_model_stops_without_a_battery():
         micro.step(sim.now + k * 0.01, 0.01)
         node.step(micro.dc_power, 0.01, [NO_DISCHARGE])
     assert node.packs[0].current_a > 10
+
+
+def test_the_inverter_model_stops_the_power_that_flows_not_the_one_asked_for():
+    from types import SimpleNamespace
+    for power, bus in ((800.0, {"under": True, "over": False}), (-800.0, {"under": False, "over": True})):
+        sim, _, ctl, micro = _micro()
+        micro.terminals = SimpleNamespace(voltage=52.0, **bus)
+        micro.connected, micro.ac_power, micro.reference = True, power, -power     # changing direction
+        micro.bms_seen, micro.bms_flags, micro.bms_dis_i, micro.bms_chg_i = sim.now, 3, 50.0, 50.0
+        micro.step(sim.now, 0.01)
+        assert micro.ac_power == 0 and not micro.connected
+        for k in range(600):
+            micro.step(sim.now + k * 0.01, 0.01)
+        assert micro.ac_power * -power > 0         # the other direction is still possible
 
 
 def test_venus_micro_telemetry_reports_the_grid_permit_while_idle():

@@ -338,7 +338,8 @@ class VenusMicro(Node):
         if abs(target) < st.deadband_w:
             target = 0.0
         # without a battery the power stage stops at once; what the board reports then is not known
-        if getattr(self.terminals, "under", False) and target >= 0 or getattr(self.terminals, "over", False) and target < 0:
+        under, over = getattr(self.terminals, "under", False), getattr(self.terminals, "over", False)
+        if (under and (target >= 0 or self.ac_power > 0)) or (over and (target < 0 or self.ac_power < 0)):
             target = self.ac_power = 0.0
             self.connected = False
         # grid connection sequence

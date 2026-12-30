@@ -18,7 +18,7 @@ the BMS's pre-charge path.  The bus is then simply at the pack's voltage.
 from __future__ import annotations
 
 import math
-from typing import Callable, List, Sequence
+from typing import Callable, Sequence
 
 from .battery import LfpPack
 
@@ -78,11 +78,12 @@ class BatteryNode:
         dis = [bool(m.get("discharge", True)) and p.can_discharge for m, p in zip(mos, self.packs)]
         self.charge_blocked, self.discharge_blocked = not any(chg), not any(dis)
         rest = [p.rest_voltage for p in self.packs]
+        full = [p.charge_from_voltage for p in self.packs]
         # the packs feed the bus below `low` and take from it above `high`
         low = max((e for e, on in zip(rest, dis) if on), default=self.FLOOR_V)
-        high = min((e for e, on in zip(rest, chg) if on), default=max(self.limit, low))
+        high = min((e for e, on in zip(full, chg) if on), default=max(self.limit, low))
         if low >= high and any(chg) and any(dis):
-            self.voltage, currents = self._solve(dc, rest, chg, dis)
+            self.voltage, currents = self._solve(dc, rest, full, chg, dis)
             self._v = self.voltage
         else:
             half_c = 0.5 * self.CAP_F
@@ -93,32 +94,40 @@ class BatteryNode:
             p = (e - half_c * self._v ** 2) / dt
             p = min(max(p, dc), 0.0) if dc < 0 else max(min(p, dc), 0.0)
             if p < 0 and any(dis) or p > 0 and any(chg):
-                self.voltage, currents = self._solve(p, rest, chg, dis)
+                self.voltage, currents = self._solve(p, rest, full, chg, dis)
             else:
                 self.voltage, currents = self._v, [0.0] * len(rest)
         for pack, i in zip(self.packs, currents):
             pack.step(dt, i)
 
-    def _solve(self, power: float, rest: Sequence[float], chg: Sequence[bool], dis: Sequence[bool]):
-        """The bus voltage at which the packs take ``power`` together, and their currents (+ = charge)."""
-        ohm = [sum(c.r_ohm for c in p.cells) + self.path_ohm for p in self.packs]
+    def _solve(self, power: float, rest: Sequence[float], full: Sequence[float], chg: Sequence[bool],
+               dis: Sequence[bool]):
+        """The bus voltage at which the packs take ``power`` together, and their currents (+ = charge).
 
-        def currents(v: float) -> List[float]:
-            return [(v - e) / r if (c if v > e else d) else 0.0 for e, r, c, d in zip(rest, ohm, chg, dis)]
-        on = [e for e, c, d in zip(rest, chg, dis) if c or d]
-        top = max(on)
-        if len(rest) == 1:
-            v = (top + math.sqrt(max(top * top + 4 * ohm[0] * power, 0.0))) / 2
-            return v, currents(v)
-        # v * sum(currents) grows with v from top / 2 on, where the packs give the most they can
-        a, b = top / 2, top + max(power, 0.0) * max(ohm) / top
-        for _ in range(45):
-            v = (a + b) / 2
-            if v * sum(currents(v)) < power:
-                a = v
-            else:
-                b = v
-        return b, currents(b)
+        Between two of the voltages at which a pack starts or stops to conduct, the packs' power is
+        ``a v^2 - b v``.  From the top down, the first stretch that reaches ``power`` has the voltage
+        the bus settles at.  Where the packs cannot give as much, it is the one at which they give most."""
+        ohm = [sum(c.r_ohm for c in p.cells) + self.path_ohm for p in self.packs]
+        edges = sorted({0.0, *(e for e, on in zip(rest, dis) if on), *(f for f, on in zip(full, chg) if on)})
+        if power > 0:
+            edges.append(edges[-1] + power * max(ohm) / edges[-1])
+        most, v = 0.0, edges[-1]
+        for lo, hi in zip(edges[-2::-1], edges[:0:-1]):
+            mid = (lo + hi) / 2
+            on = [(f if mid > f else e, r) for e, f, r, c, d in zip(rest, full, ohm, chg, dis)
+                  if (mid > f and c) or (mid < e and d)]
+            a, b = sum(1 / r for _, r in on), sum(e / r for e, r in on)
+            if not on:
+                continue
+            root = b * b + 4 * a * power
+            if root >= 0 and (b + math.sqrt(root)) / (2 * a) >= lo - 1e-9:
+                v = min((b + math.sqrt(root)) / (2 * a), hi)
+                break
+            top = min(max(b / (2 * a), lo), hi)
+            if (a * top - b) * top < most:
+                most, v = (a * top - b) * top, top
+        return v, [(v - f) / r if c and v > f else (v - e) / r if d and v < e else 0.0
+                   for e, f, r, c, d in zip(rest, full, ohm, chg, dis)]
 
 
 __all__ = ["BatteryNode"]
