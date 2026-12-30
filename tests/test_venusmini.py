@@ -210,10 +210,11 @@ def test_switching_the_dcdc_off_ends_the_battery_current():
 
 
 def test_the_inverter_stops_feeding_in_when_the_bus_is_too_low():
-    v = _mini(soc=0.0)
+    v = _mini(soc=0.005)
     v.inverter.mode, v.inverter.mode_power = 2, 800
     v.run(5)
-    assert v.pack.voltage < 6.0 and v.inverter.ac_power == 0
+    assert v.pack.min_cell_v() > 2.5 and v.pack.voltage < 6.0      # the bus stops it, not the cells' limit
+    assert v.inverter.ac_power == 0
     v.inverter.mode = 1                            # it can charge
     v.run(5)
     assert v.inverter.ac_power < -700 and v.pack.current_a > 50

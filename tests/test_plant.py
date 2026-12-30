@@ -1,4 +1,5 @@
 """Plant models: AFE protocol, FDCAN reception, CAN bus timing, Venus inverter model."""
+import pathlib
 import struct
 
 import pytest
@@ -939,6 +940,10 @@ def test_cells_are_told_to_be_damaged_once_with_the_worst_value(caplog):
         for _ in range(3550):
             pack.step(1.0, amps)
     assert pack.abuse() == []
+    # a cell model of one's own can get there before it is full
+    pack = LfpPack(soc=0.9999, charge_knee_v=0.25, runaway=True)
+    pack.step(0.01, 20)
+    assert not any(c.over for c in pack.cells) and [a["kind"] for a in pack.abuse()] == ["overcharge"]
 
 
 def test_strict_mode_lists_what_damages_the_battery():
@@ -964,4 +969,6 @@ def test_a_jupiter_c_plus_has_the_pack_its_bms_reports():
                                  ("jpls/a/b/c/x.bin", None, 100.0, 5120), ("HMN-1/V142/x.bin", None, 100.0, 5120),
                                  (b"JPLS", None, 100.0, 5120)):
         assert Jupiter.capacity_ah(control, bms) == ah
+        if isinstance(control, str):
+            assert Jupiter.capacity_ah(pathlib.Path(control), bms or "") == ah      # (an empty argument is no image)
         assert PylonBms(None, LfpPack(cells_n=16, capacity_ah=ah)).capacity_wh == wh

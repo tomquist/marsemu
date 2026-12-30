@@ -190,11 +190,10 @@ class LfpPack:
         i = self.current_a
         if i > ABUSE_CHARGE_C_RATE * self.capacity_ah and self.temp_c < ABUSE_CHARGE_C:
             self._note("cold charge", self.temp_c, min)
-        if i and any(c.over for c in self.cells):          # only past full or empty does the voltage get there
-            if i > 0 and self.max_cell_v() > ABUSE_HIGH_V:
-                self._note("overcharge", self.max_cell_v(), max)
-            elif i < 0 and self.min_cell_v() < ABUSE_LOW_V:
-                self._note("overdischarge", self.min_cell_v(), min)
+        if i > 0 and self.max_cell_v() > ABUSE_HIGH_V:
+            self._note("overcharge", self.max_cell_v(), max)
+        elif i < 0 and self.min_cell_v() < ABUSE_LOW_V:
+            self._note("overdischarge", self.min_cell_v(), min)
 
     # -- dynamics
     def current_for_power(self, power_w: float) -> float:
