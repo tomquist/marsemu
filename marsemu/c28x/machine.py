@@ -40,9 +40,30 @@ class C28xPeripheral:
         self.regs: Dict[int, int] = {}
         self.reset_values: Dict[int, int] = {}
         self._seen: set = set()
+        #: strict mode: its clock is off (PCLKCRx)
+        self.stopped = False
+        self._stop_t = 0
 
     def reset(self) -> None:
         self.regs = dict(self.reset_values)
+        self._stop_t = self.m.clock.cycles
+
+    def stop_clock(self, stopped: bool) -> None:
+        """The block's clock goes off or on: it stands still meanwhile."""
+        if stopped == self.stopped:
+            return
+        self.stopped = stopped
+        if stopped:
+            self._stop_t = self.m.clock.cycles
+            self.hold()
+        else:
+            self.go_on(self.m.clock.cycles - self._stop_t)
+
+    def hold(self) -> None:
+        """The clock went off: take back the timed events."""
+
+    def go_on(self, off: int) -> None:
+        """The clock is back after ``off`` cycles: everything happens that much later."""
 
     def r(self, off: int) -> int:
         return self.regs.get(off, 0)

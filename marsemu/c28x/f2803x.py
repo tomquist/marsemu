@@ -129,10 +129,10 @@ def build(m: C28xMachine, models: Optional[Dict[str, type]] = None) -> None:
     m.flash_base = FLASH_BASE
     m.flash_size = FLASH_END - FLASH_BASE
     cpu.mem[FLASH_BASE:FLASH_END] = array("H", b"\xff\xff" * (FLASH_END - FLASH_BASE))
-    # TI's Device_cal() in OTP trims the oscillators and the ADC (and keeps
-    # EALLOW: the TRM's example of a call writes PCLKCR0 after it); the trims
-    # change nothing here, so the routine just returns
-    cpu.mem[DEVICE_CAL:DEVICE_CAL + 3] = array("H", (0x7622, 0x7700, 0x0006))   # EALLOW; NOP; LRETR
+    # TI's Device_cal() in OTP trims the oscillators and the ADC; the trims
+    # change nothing here, so the routine just returns.  It leaves EALLOW as
+    # it is: the TRM's example sets it before the call and needs it after it
+    cpu.mem[DEVICE_CAL:DEVICE_CAL + 3] = array("H", (0x7700, 0x7700, 0x0006))   # NOP; NOP; LRETR
     # TI's OTP getters (DSP2803x_TempSensorConv.c / _OscComp.c): MOV @AL,#value; LRETR
     for addr, value in OTP_GETTERS.items():
         cpu.mem[addr:addr + 3] = array("H", (0x28A9, value & 0xFFFF, 0x0006))

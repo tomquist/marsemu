@@ -373,40 +373,47 @@ As on the N32G45x (see [there](#strict-mode)) it is on by default, `--lenient` t
 TMS320F2803x reference manual (SPRUI10) and datasheet (SPRS584) and are the same with and without the
 native accelerator:
 
-* *eallow*: a write to a protected register, or to the PIE vector table, without `EALLOW` is ignored; the CLA has
-  its own `MEALLOW`. Of the eCAN's CANMC, CANTIOC and CANRIOC only some bits are protected. XINT is left out, as the manuals
-  contradict each other there, and LIN, as they do not name the registers.
-* *memory*: what is not mapped reads as 0 and ignores writes, and code cannot run there (nor from
-  peripherals and the CLA's message RAMs); the ADC results are read-only; peripheral frame 2 (0x7000–0x7FFF)
-  ignores 32-bit accesses. A 16-bit access to a control register of the eCAN is a note: the
-  manual says it can corrupt the register, but shipped MPPT firmware does it at each message it sends. RAM starts with random content
-  (`--strict-seed`) and keeps it over a watchdog reset. HMI 132 shows a difference then: it never sets the start time
-  of the timeout for messages from the FC41D (0x886C), and unless that word happens to be 0 it drops the first
-  MQTT message after power-on and answers from the second on. Whether a device does this is not known: its SRAM
-  could come up otherwise, or a bootloader clear it.
+* *eallow*: a write to a protected register, or to the PIE vector table, without `EALLOW` is ignored; the CLA has its
+  own `MEALLOW`. Of the eCAN's CANMC, CANTIOC and CANRIOC only some bits are protected. XINT is left out, as the manuals
+  contradict each other there, and LIN, as they do not name the registers. They disagree about the HRCAP's HCIFR, HCICLR
+  and HCIFRC too (protected in the reference manual, not in the datasheet): a write without `EALLOW` goes through and is
+  a note.
+* *memory*: what is not mapped reads as 0 and ignores writes, and code cannot run there (nor from peripherals and the
+  CLA's message RAMs); the ADC results are read-only; peripheral frame 2 (0x7000–0x7FFF) ignores 32-bit accesses. A
+  16-bit access to a control register of the eCAN is a note: the manual says it can corrupt the register, but shipped
+  MPPT firmware does it at each message it sends. RAM starts with random content (`--strict-seed`) and keeps it over a
+  watchdog reset. HMI 132 shows a difference then: it never sets the start time of the timeout for messages from the
+  FC41D (32 bits at 0x886C), and with most values there, though not with 0, it drops the first MQTT message after
+  power-on and answers from the second on. Whether a device does this is not known: its SRAM could come up otherwise, or
+  a bootloader clear it.
 * *stack*: a stack pointer that left the RAM. A stack that runs into other variables is not seen.
-* *flash*: a plain store (only TI's flash API programs it, which is not modelled), and fewer wait states than
-  60 MHz needs (2 for the flash, 3 for the OTP).
-* *clock*: a block whose clock is off in PCLKCR0–3 ignores writes and reads as 0. That is a violation for the ADC and the
-  eCAN, where the manual forbids it, else a note. Without TBCLKSYNC the ePWM counters stand still. The PLL locks after
-  PLLLOCKPRD; `PLLCR` needs `DIVSEL` 0 or 1, a multiplier up to 12 and 50 MHz at the PLL's output, `DIVSEL` can only be raised once
-  locked, INTOSC2 needs the external clocks turned off first, and the result has to be the 60 MHz marsemu
-  runs at, 0.25 s after the last change. The crystal is taken as 10 MHz: with the firmware's x12 and /2 that gives the
-  60 MHz its 500 kbit/s CAN bus needs.
-* *watchdog*: `WDDIS` cannot change once `WDOVERRIDE` is cleared; a wrong key is a note. A write to `WDCR` with wrong check
-  bits resets the chip at once, with and without strict mode: the manual names it as the way to do that.
-* *fault*: an illegal instruction takes the ITRAP vector; with the PIE off that is the boot ROM's handler,
-  which waits for the watchdog. Without strict mode the CPU halts there. An illegal instruction of the CLA halts the task until `MCTL` resets it.
-* *pie*: notes only: a flag in PIEIFR cleared by software, an enable bit cleared with interrupts on, and an interrupt taken
-  with no flag left (it gets the group's first vector).
+* *flash*: a plain store (only TI's flash API programs it, which is not modelled), and fewer wait states than 60 MHz
+  needs (2 for the flash, 3 for the OTP).
+* *clock*: a block whose clock is off in PCLKCR0–3 ignores writes and reads as 0. That is a violation for the ADC and
+  the eCAN, where the manual forbids it, else a note. The block stands still meanwhile: the ADC takes no trigger and
+  finishes no conversion, the CLA starts no task, the ePWM and eCAP counters and the CPU timers stop, and bytes and CAN
+  frames that arrive are lost. Without TBCLKSYNC all ePWM counters stand still. The registers of the CPU timers stay
+  accessible without their clock, as the manual says nothing else. The PLL locks after PLLLOCKPRD; `PLLCR` needs
+  `DIVSEL` 0 or 1, a multiplier up to 12 and 50 MHz at the PLL's output, `DIVSEL` can only be raised once locked,
+  another clock source clears `PLLCR`, a switch from INTOSC1 to INTOSC2 needs the external clocks turned off first, and
+  the result has to be the 60 MHz marsemu runs at, 0.25 s after the last change. The crystal is taken as 10 MHz: with
+  the firmware's x12 and /2 that gives the 60 MHz its 500 kbit/s CAN bus needs.
+* *watchdog*: `WDDIS` cannot change once `WDOVERRIDE` is cleared; a wrong key is a note. A write to `WDCR` with wrong
+  check bits resets the chip at once, with and without strict mode: the manual names it as the way to do that.
+* *fault*: an illegal instruction takes the ITRAP vector; with the PIE off that is the boot ROM's handler, which waits
+  for the watchdog. Without strict mode the CPU halts there. All opcodes of TI's instruction set guide (SPRU430) are
+  decoded; those marsemu cannot execute (bit-reversed addressing, `CMPR`, `IN`, `OUT`) stop the run as not implemented
+  and are not reported as illegal. An illegal instruction of the CLA halts the task until `MCTL` resets it.
+* *pie*: notes only: a flag in PIEIFR cleared by software, an enable bit cleared with interrupts on, and an interrupt
+  taken with no flag left (it gets the group's first vector).
 * *cla*: `MMEMCFG` decides whose L1, L2 and L3 are, the other side reads 0 and its writes are ignored; each message RAM
   can only be written by its sender; the CLA only reaches these, the ADC results, the comparators and the ePWMs.
-* *adc*: nothing is converted without `ADCENABLE`; listed are conversions while it is not powered up or within 1 ms after,
-  and the values of `ACQPS` that the manual calls invalid.
+* *adc*: nothing is converted without `ADCENABLE`; listed are conversions while it is not powered up or within 1 ms
+  after, and the values of `ACQPS` that the manual calls invalid.
 
-Not covered: TI's flash API, the low-power modes STANDBY and HALT, a missing clock, the cycles a register write needs to take
-effect, the clock of the HRPWM, and serial settings (SCI, LIN, SPI and I2C take what they get). The strict
-mode costs a few percent of speed.
+Not covered: TI's flash API, the low-power modes STANDBY and HALT, a missing clock, the cycles a register write needs to
+take effect, the clock of the HRPWM, what a serial block or the eCAN was sending when its clock went off, and serial
+settings (SCI, LIN, SPI and I2C take what they get). The strict mode costs a few percent of speed.
 
 ## FC41D
 

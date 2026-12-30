@@ -62,6 +62,11 @@ class SysCtrl(C28xPeripheral):
         div = self.r(0xB) & 7
         return self.sysclk // (2 * div) if div else self.sysclk
 
+    @staticmethod
+    def _source(ctl: int) -> int:
+        """Where CLKCTL takes OSCCLK from: 0 INTOSC1, 1 the crystal, 3 INTOSC2."""
+        return ctl & 3 if ctl & 1 else 0
+
     def _osc(self) -> int:
         """Frequency of OSCCLK."""
         ctl = self.r(0x2)
@@ -119,8 +124,9 @@ class SysCtrl(C28xPeripheral):
         elif off == 0x1:
             if v >> 7 & 3 != div and self.m.clock.cycles < self._lock_t:
                 say("clock", "DIVSEL", "PLLSTS.DIVSEL changed before the PLL was locked (PLLLOCKS)")
-        elif off == 0x2 and (v ^ self.r(0x2)) & 1:
-            if v & 3 == 3 and self.r(0x2) & 0x6000 != 0x6000:
+        elif off == 0x2 and self._source(v) != self._source(self.r(0x2)):
+            # (TRM 1.3.2.3.2 is about the way from INTOSC1; the crystal runs if it was the source before)
+            if v & 3 == 3 and not self.r(0x2) & 1 and self.r(0x2) & 0x6000 != 0x6000:
                 say("clock", "INTOSC2", "switched to INTOSC2 without turning XTALOSC and XCLKIN off first: the missing "
                     "clock detection switches back")
             self.regs[0x11] = 0          # another OSCCLK bypasses the PLL
@@ -374,7 +380,8 @@ class CpuTimers(C28xPeripheral):
 
     def __init__(self, m, name, base, size):
         super().__init__(m, name, base, size)
-        self.t = [dict(prd=0xFFFFFFFF, tpr=0, tcr=0x0001, start=0, run=True, base=0xFFFFFFFF, ev=None)
+        self.t = [dict(prd=0xFFFFFFFF, tpr=0, tcr=0x0001, start=0, run=True, base=0xFFFFFFFF, ev=None,
+                       off=False, off_t=0)
                   for _ in range(3)]
 
     def reset(self):
@@ -383,8 +390,21 @@ class CpuTimers(C28xPeripheral):
             if t["ev"]:
                 t["ev"].cancel()
             t.update(prd=0xFFFFFFFF, tpr=0, tcr=0x0001, start=self.m.clock.cycles, run=True, base=0xFFFFFFFF,
-                     ev=None)
+                     ev=None, off_t=self.m.clock.cycles)
             self._schedule(i)
+
+    def stop_timer(self, i: int, off: bool) -> None:
+        """Strict mode: timer ``i``'s clock goes off or on (PCLKCR3); it stands still meanwhile."""
+        t = self.t[i]
+        if off == t["off"]:
+            return
+        now = self.m.clock.cycles
+        if off:
+            t["off_t"] = now
+        else:
+            t["start"] += now - t["off_t"]
+        t["off"] = off
+        self._schedule(i)
 
     def _div(self, t):
         """SYSCLKOUT cycles per count: TDDRH:TDDR + 1"""
@@ -395,7 +415,7 @@ class CpuTimers(C28xPeripheral):
         t = self.t[i]
         if not t["run"]:
             return t["base"]
-        ticks = (self.m.clock.cycles - t["start"]) // self._div(t)
+        ticks = ((t["off_t"] if t["off"] else self.m.clock.cycles) - t["start"]) // self._div(t)
         per = t["prd"] + 1
         if ticks <= t["base"]:
             return t["base"] - ticks
@@ -406,7 +426,7 @@ class CpuTimers(C28xPeripheral):
         if t["ev"]:
             t["ev"].cancel()
             t["ev"] = None
-        if not t["run"]:
+        if not t["run"] or t["off"]:
             return
         # next zero: the counter reaches 0 base ticks after start, then every prd+1
         div = self._div(t)
@@ -460,7 +480,7 @@ class CpuTimers(C28xPeripheral):
     def _restart(self, i, count):
         t = self.t[i]
         t["base"] = count
-        t["start"] = self.m.clock.cycles
+        t["start"] = t["off_t"] = self.m.clock.cycles
         self._schedule(i)
 
     def write(self, off, v):

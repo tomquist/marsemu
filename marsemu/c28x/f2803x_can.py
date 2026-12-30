@@ -235,7 +235,7 @@ class ECan(C28xPeripheral):
     # -- reception
     def inject(self, ident: int, data: bytes, ext: bool = True) -> bool:
         """A frame from the bus.  False if no mailbox took it."""
-        if self.regs.get(CANMC, 0) & MC_CCR:
+        if self.stopped or self.regs.get(CANMC, 0) & MC_CCR:
             return False
         me, md = self.r32(CANME), self.r32(CANMD)
         rx = me & md

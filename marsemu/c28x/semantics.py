@@ -1485,11 +1485,12 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
         val = 1 if key == "SETC" else 0
         names = [n for i, n in enumerate(("sxm", "ovm", "tc", "c", "intm", "dbgm", "page0", "vmap")) if C >> i & 1]
 
+        if "page0" in names and val:
+            raise Unimplemented("PAGE0 stack addressing mode")
+
         def fn(c):
             for n in names:
                 setattr(c, n, val)
-            if "page0" in names and val:
-                raise Unimplemented("PAGE0 stack addressing mode")
         return fn
     if key in ("CLRC_AMODE", "SETC_OBJMODE", "CLRC_OBJMODE", "SETC_M0M1MAP", "CLRC_M0M1MAP", "SETC_XF", "CLRC_XF",
                "CLRC_OVC"):
@@ -1541,7 +1542,7 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
             if c.iack_hook is not None:
                 c.iack_hook(C)
         return fn
-    if key in ("NOP", "ESTOP0", "ESTOP1", "ABORTI", "ZAPA", "LPADDR"):
+    if key in ("NOP", "ESTOP0", "ESTOP1", "ABORTI", "ZAPA"):
         lo = l16() if key == "NOP" and L else None
 
         def fn(c):
@@ -1551,9 +1552,6 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
                 c.acc = c.p = 0
                 c.ovc = 0
                 c.n, c.z = 0, 1
-            elif key == "LPADDR":
-                c.amode = 1
-                raise Unimplemented("LPADDR (C2xLP addressing)")
         return fn
     # ------------------------------------------------------------ control flow
     if key == "B" or key == "BF":
@@ -1647,11 +1645,11 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
             c.xar[7] = nxt
             c.pc = C
         return fn
+    # the C2xLP calls save the low half of the return address only: they work in the last 64K words
     if key in ("XB_AL", "XCALL_AL"):
         def fn(c):
             if key == "XCALL_AL":
                 _push16(c, nxt & M16)
-                _push16(c, nxt >> 16)
             c.pc = 0x3F0000 | (c.acc & M16)
         return fn
     if key in ("XB_PMA_COND", "XCALL_PMA_COND"):
@@ -1662,16 +1660,34 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
             if cond(c):
                 if key == "XCALL_PMA_COND":
                     _push16(c, nxt & M16)
-                    _push16(c, nxt >> 16)
                 c.pc = tgt
+        return fn
+    if key in ("XB_PMA_ARP", "XCALL_PMA_ARP"):
+        tgt, n = 0x3F0000 | C, f["n"]
+
+        def fn(c):
+            if key == "XCALL_PMA_ARP":
+                _push16(c, nxt & M16)
+            c.pc = tgt
+            c.arp = n
+        return fn
+    if key.startswith("XBANZ"):
+        tgt, n, step = 0x3F0000 | C, f.get("n"), _arp_step(key)
+
+        def fn(c):
+            r = c.arp
+            if c.xar[r] & M16:
+                c.pc = tgt
+            step(c, r)
+            if n is not None:
+                c.arp = n
         return fn
     if key == "XRETC":
         cond = cond_fn(f["K"])
 
         def fn(c):
             if cond(c):
-                h = _pop16(c)
-                c.pc = ((h << 16) | _pop16(c)) & M22
+                c.pc = 0x3F0000 | _pop16(c)
         return fn
     if key in ("LOOPZ", "LOOPNZ"):
         lo = l16()
@@ -1707,29 +1723,38 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
             c.rptc = lo.rd(c) if lo is not None else C
             c.rpt_pending = True
         return fn
-    if key in ("NORM_XARN", "NORM_ACC_IND"):
+    if key == "NORM_XARN" or key.startswith("NORM_ACC"):
         n = f.get("n")
         inc = f.get("B", 0)
+        step = None if n is not None else _arp_step(key)
 
         def fn(c):
             a = c.acc
-            if a == 0:
-                c.tc = 0
-            elif (a >> 31) == ((a >> 30) & 1):
+            if a and (a >> 31) == ((a >> 30) & 1):
                 a = (a << 1) & M32
                 c.acc = a
                 c.tc = 0
                 if n is not None:
                     c.xar[n] = (c.xar[n] + (1 if inc else -1)) & M32
+                else:
+                    step(c, c.arp)
             else:
-                c.tc = 1
+                c.tc = 1        # nothing (more) to do, also for 0
             nz32(c, c.acc)
         return fn
-    if key in ("IN", "OUT", "UOUT", "CMPR"):
-        def fn(c):
-            raise Unimplemented(key)
-        return fn
+    # (IN, OUT, UOUT, LPADDR, and CMPR, for which SPRU430 gives two meanings)
     raise Unimplemented(key)
+
+
+def _arp_step(key):
+    """What the C2xLP indirect modes *, *++, *--, *0++ and *0-- (told by the key) do to XAR[r]."""
+    inc, dec, by_ar0 = "INC" in key, "DEC" in key, "_0" in key
+
+    def step(c, r):
+        d = c.xar[0] & M16 if by_ar0 else 1
+        if inc or dec:
+            c.xar[r] = (c.xar[r] + (d if inc else -d)) & M32
+    return step
 
 
 def _movb(key, L, A):

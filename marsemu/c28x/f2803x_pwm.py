@@ -571,14 +571,17 @@ class Ecap(C28xPeripheral):
         self.ptr = 0
         self.flg = 0
 
+    def go_on(self, off):
+        self.start += off
+
     def tsctr(self) -> int:
-        return (self.m.clock.cycles - self.start) & 0xFFFFFFFF
+        return ((self._stop_t if self.stopped else self.m.clock.cycles) - self.start) & 0xFFFFFFFF
 
     def edge(self, rising: bool) -> None:
         """An edge on the capture input (ECAP1 pin).  Captured when it has the
         polarity the current capture stage waits for (CAPxPOL: 0 = rising)."""
         ctl2 = self.r(0x15)
-        if not ctl2 & 0x10 or ctl2 & 0x200:   # counter stopped, or APWM mode
+        if self.stopped or not ctl2 & 0x10 or ctl2 & 0x200:   # no clock, counter stopped, or APWM mode
             return
         ctl1 = self.r(0x14)
         evt = self.ptr + 1

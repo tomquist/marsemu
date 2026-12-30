@@ -231,11 +231,12 @@ class C28x:
         else:
             k, f, size, syn = m
             text = render(k, f, syn, pc, size)
+            flow = None
             try:
                 fn = build(k, f, pc, size)
             except Unimplemented as e:
-                fn = self._unimpl_fn(pc, text, str(e))
-            ins = Insn(pc, size, fn, text, repeatable=k in REPEATABLE, key=k)
+                fn, flow = self._unimpl_fn(pc, text, str(e)), "unimpl"
+            ins = Insn(pc, size, fn, text, flow, repeatable=k in REPEATABLE, key=k)
         hook = self.code_hooks.get(pc)
         if hook is not None:
             inner = ins.fn
@@ -274,7 +275,7 @@ class C28x:
     def _unimpl_fn(self, pc, text, why):
         def fn(c):
             c.pc = pc
-            raise CpuFault(f"unimplemented instruction at 0x{pc:06x}: {text} ({why})")
+            raise CpuFault(f"instruction not implemented by marsemu at 0x{pc:06x}: {text} ({why})")
         return fn
 
     def disasm(self, addr: int):
@@ -523,8 +524,8 @@ class AcceleratedC28x(C28x):
         w2 = self.mem[(pc + 1) & M22]
         m = match(w1, w2)
         flags = 0
-        if ins.flow == "mirror":
-            return (-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 8)
+        if ins.flow in ("mirror", "unimpl"):
+            return (-1, ins.size, 0, 0, 0, 0, 0, 0, 0, 0, 8)
         if ins.flow == "trap" or m is None:
             return (-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4)
         k, f, size, _ = m

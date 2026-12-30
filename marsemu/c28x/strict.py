@@ -33,6 +33,8 @@ log = logging.getLogger("emu.c28x")
 
 #: what is wrong with an access to a word (_c28x.c: AT_*)
 PROT, ABSENT, CLOCK, ONLY16, ONLY32 = 1, 2, 4, 8, 16
+#: the manuals disagree whether it needs EALLOW: a note (no register of the native peripherals)
+MAYBE_PROT = 32
 #: what the native core tells (_c28x.c: ST_*)
 ST_ACCESS, ST_MMEMCFG, ST_PIE, ST_VECTOR, ST_CLA_ILLEGAL, ST_ADC = range(6)
 
@@ -50,6 +52,8 @@ PROTECTED: Dict[str, Tuple[int, ...]] = {
     "HRCAP1": (0,), "HRCAP2": (0,),
     "ECANA": (0x16, 0x17, 0x20, 0x21, 0x24, 0x25, 0x2E, 0x2F),     # CANBTC, CANGIM, CANMIM, CANTSC
 }
+#: HCIFR, HCICLR, HCIFRC: protected in TRM tables 5-3 to 5-5 (and its example sets EALLOW), not in datasheet table 7-37
+MAYBE_PROTECTED: Dict[str, Tuple[int, ...]] = {"HRCAP1": (1, 2, 3), "HRCAP2": (1, 2, 3)}
 
 PCLKCR0, PCLKCR1, PCLKCR2, PCLKCR3 = 0xC, 0xD, 0x9, 0x10
 #: block -> (clock register, bit): TRM tables 1-15 to 1-18
@@ -207,6 +211,8 @@ class Guard:
                 self._names[a] = name
             for off in PROTECTED.get(name, ()):
                 t[base + off] |= PROT
+            for off in MAYBE_PROTECTED.get(name, ()):
+                t[base + off] |= MAYBE_PROT
         for a in range(0x6000, 0x6040):         # the eCAN's control and status registers (TRM 14.4.2)
             t[a] |= ONLY32
         return bytes(t)
@@ -263,14 +269,18 @@ class Guard:
         regs = self.m.sysctrl.regs
         self.attr[:] = self._base
         for name, (reg, bit) in CLOCKS.items():
-            if not regs.get(reg, 0) >> bit & 1:
-                p = self.m.peripherals[name]
+            p, off = self.m.peripherals[name], not regs.get(reg, 0) >> bit & 1
+            if off:
                 for a in range(p.base, p.base + p.size):
                     self.attr[a] |= CLOCK
+            if reg != PCLKCR1 or bit > 6:
+                p.stop_clock(off)
         # TBCLKSYNC holds the time bases of all ePWMs (TRM table 1-15)
         sync = regs.get(PCLKCR0, 0) >> 2 & 1
         for k in range(1, 8):
             self.m.epwm[k].stop_clock(not (sync and regs.get(PCLKCR1, 0) >> (k - 1) & 1))
+        for i in range(3):
+            self.m.get("CPUTIMER").stop_timer(i, not regs.get(PCLKCR3, 0) >> (8 + i) & 1)
 
     def memcfg(self, v: int) -> None:
         """MMEMCFG was written: whose L1, L2 and L3 are (TRM 10.3.2, 10.3.3)."""
@@ -330,6 +340,9 @@ class Guard:
         if v is not None and at & PROT and not (self._meallow() if cpu.in_cla else cpu.eallow):
             self.no_eallow(self.reg(a))
             return False
+        if v is not None and at & MAYBE_PROT and not cpu.eallow:
+            self.say("eallow", self.reg(a), f"{self.reg(a)} written without EALLOW, which it needs by the reference "
+                     "manual but not by the datasheet", note=True)
         return True
 
     def no_eallow(self, reg: str) -> None:

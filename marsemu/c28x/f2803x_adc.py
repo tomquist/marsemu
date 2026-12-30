@@ -69,6 +69,8 @@ class Adc(C28xPeripheral):
         self.rr = 15              # round-robin pointer: last converted SOC
         self.busy_until = 0
         self._ev = None
+        #: batches under way: [when their results are ready, the SOCs, the event]
+        self._eocs: List[list] = []
         #: analog input: fn(channel 0..15) -> raw 12-bit value
         self.source: Callable[[int], int] = lambda ch: 0
         #: listeners for ADCINTn: fn(n) (the CLA's task triggers)
@@ -94,9 +96,23 @@ class Adc(C28xPeripheral):
         self.regs[0x0] = 0x4000 if self.m.guard is None else 0      # without strict mode the ADC is always on
         self._power_t = 0
         self.regs[0x4F] = 0x0003
-        if self._ev:
-            self._ev.cancel()
-            self._ev = None
+        self.busy_until = 0
+        self.hold()
+        self._ev = None
+        self._eocs = []
+
+    def hold(self):
+        for ev in [self._ev] + [e[2] for e in self._eocs]:
+            if ev is not None:
+                ev.cancel()
+
+    def go_on(self, off):
+        self.busy_until += off
+        for e in self._eocs:
+            e[0] += off
+            e[2] = self.m.clock.at(e[0], self._batch_done, "adc-eoc")
+        if self._ev is not None:
+            self._ev = self.m.clock.at(self._ev.when + off, self._convert, "adc")
 
     # --- triggers ---------------------------------------------------------------
     def trigger(self, src: int) -> None:
@@ -111,6 +127,8 @@ class Adc(C28xPeripheral):
             self._flag(hit)
 
     def _flag(self, bits: int) -> None:
+        if self.stopped:
+            return
         self.pending |= bits
         if self._ev is None:
             now = self.m.clock.cycles
@@ -181,7 +199,10 @@ class Adc(C28xPeripheral):
         if not eocs:
             return
         self.busy_until = self.m.clock.cycles + max(1, t)
-        self.m.clock.at(self.busy_until, lambda e=eocs: self._eoc(e), "adc-eoc")
+        self._eocs.append([self.busy_until, eocs, self.m.clock.at(self.busy_until, self._batch_done, "adc-eoc")])
+
+    def _batch_done(self) -> None:
+        self._eoc(self._eocs.pop(0)[1])
 
     def _int_map(self):
         """EOC number -> [(ADCINT n, continuous)] from INTSELxNy."""

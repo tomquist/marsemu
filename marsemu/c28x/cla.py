@@ -169,6 +169,14 @@ class Cla(C28xPeripheral):
             self._end_ev.cancel()
         self._end_ev = None
 
+    def hold(self):
+        if self._end_ev:
+            self._end_ev.cancel()
+
+    def go_on(self, off):
+        if self._end_ev:
+            self._end_ev = self.m.clock.at(self._end_ev.when + off, self._task_end, "cla-end")
+
     # ------------------------------------------------------------- triggers
     def peripheral_irq(self, source: str, n: int) -> None:
         """A peripheral interrupt that may start a task: ``source`` is
@@ -185,6 +193,8 @@ class Cla(C28xPeripheral):
             self.force(1 << (n - 1))
 
     def force(self, bits: int) -> None:
+        if self.stopped:
+            return
         ov = self.mifr & bits
         self.miovf |= ov
         self.mifr |= bits & 0xFF

@@ -66,6 +66,8 @@ typedef struct {
     int neoc;
     uint64_t conversions;
     uint32_t temp_raw;
+    int stopped;                /* no clock (strict mode: PCLKCR0), since stop_t */
+    int64_t stop_t;
     int64_t power_t;            /* when the analog circuits were powered up */
     int maps_valid;
     uint32_t trig_map[32];      /* TRIGSEL -> SOCs */
@@ -87,6 +89,8 @@ typedef struct {
     int64_t end_t;
     uint64_t faults;
     int64_t last_unknown;
+    int stopped;                /* no clock (strict mode: PCLKCR3), since stop_t */
+    int64_t stop_t;
 } NCla;
 
 struct Fp {
@@ -111,9 +115,11 @@ static void fp_recalc(Core *c) {
     Fp *f = c->fp;
     int64_t n = FP_NONE_T;
     for (int k = 1; k <= 7; k++) if (f->ep[k].ev_t < n) n = f->ep[k].ev_t;
-    if (f->adc.conv_t < n) n = f->adc.conv_t;
-    for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < n) n = f->adc.eoc[i].t;
-    if (f->cla.end_t < n) n = f->cla.end_t;
+    if (!f->adc.stopped) {
+        if (f->adc.conv_t < n) n = f->adc.conv_t;
+        for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < n) n = f->adc.eoc[i].t;
+    }
+    if (!f->cla.stopped && f->cla.end_t < n) n = f->cla.end_t;
     f->next = n;
 }
 
@@ -193,10 +199,21 @@ static void cla_dispatch(Core *c);
 
 static void cla_force(Core *c, uint32_t bits) {
     NCla *a = &c->fp->cla;
+    if (a->stopped) return;
     uint32_t ov = a->mifr & bits;
     a->miovf |= ov;
     a->mifr |= bits & 0xFF;
     cla_dispatch(c);
+}
+
+/* its clock goes off or on: it stands still meanwhile */
+static void cla_stop(Core *c, int stopped) {
+    NCla *a = &c->fp->cla;
+    if (a->stopped == stopped) return;
+    a->stopped = stopped;
+    if (stopped) a->stop_t = c->cycles;
+    else if (a->end_t != FP_NONE_T) a->end_t += c->cycles - a->stop_t;
+    fp_recalc(c);
 }
 
 static void cla_iack(Core *c, uint32_t v) {
@@ -355,12 +372,28 @@ static int adc_trigger(Core *c, int src) {
 
 static int adc_flag(Core *c, uint32_t bits) {
     NAdc *d = &c->fp->adc;
+    if (d->stopped) return 0;
     d->pending |= bits;
     if (d->conv_t == FP_NONE_T) {
         if (d->busy_until <= c->cycles) adc_convert(c);
         else { d->conv_t = d->busy_until; fp_recalc(c); }
     }
     return c->err ? -1 : 0;
+}
+
+/* its clock goes off or on: it stands still meanwhile */
+static void adc_stop(Core *c, int stopped) {
+    NAdc *d = &c->fp->adc;
+    if (d->stopped == stopped) return;
+    d->stopped = stopped;
+    if (stopped) d->stop_t = c->cycles;
+    else {
+        int64_t off = c->cycles - d->stop_t;
+        d->busy_until += off;
+        if (d->conv_t != FP_NONE_T) d->conv_t += off;
+        for (int i = 0; i < d->neoc; i++) d->eoc[i].t += off;
+    }
+    fp_recalc(c);
 }
 
 /* ACQPS values the TRM calls invalid (table 8-19): 0-5, 10h-14h, 1Dh-21h, 2Ah-2Eh, 37h-3Bh */
@@ -524,6 +557,9 @@ static void adc_reset(Core *c) {
     d->regs[0x0] = c->attr ? 0 : 0x4000;
     d->regs[0x4F] = 0x0003;
     d->conv_t = FP_NONE_T;
+    d->busy_until = 0;
+    d->neoc = 0;
+    d->stop_t = c->cycles;
 }
 
 static int adc_write(Core *c, uint32_t off, uint32_t v) {
@@ -958,9 +994,11 @@ static int fp_due(Core *c) {
         /* the earliest first; on a tie: ePWMs, ADC EOCs, conversion, CLA end */
         int64_t best = FP_NONE_T; int what = -1;
         for (int k = 1; k <= 7; k++) if (f->ep[k].ev_t < best) { best = f->ep[k].ev_t; what = k; }
-        for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < best) { best = f->adc.eoc[i].t; what = 100 + i; }
-        if (f->adc.conv_t < best) { best = f->adc.conv_t; what = 200; }
-        if (f->cla.end_t < best) { best = f->cla.end_t; what = 300; }
+        if (!f->adc.stopped) {
+            for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < best) { best = f->adc.eoc[i].t; what = 100 + i; }
+            if (f->adc.conv_t < best) { best = f->adc.conv_t; what = 200; }
+        }
+        if (!f->cla.stopped && f->cla.end_t < best) { best = f->cla.end_t; what = 300; }
         if (what < 0 || best > c->cycles) { fp_recalc(c); break; }
         int was = c->spin ? c->spin->event : 0;
         if (c->spin) c->spin->event = 1;      /* what events read and write is not part of a pass */

@@ -5,7 +5,7 @@ enum {
     OP_EP_TRIP, OP_EP_RESET, OP_EP_COUNTER, OP_EP_DIRECTION, OP_EP_PERIOD, OP_EP_FLAGS, OP_ADC_READ,
     OP_ADC_WRITE, OP_ADC_RESET, OP_ADC_TRIGGER, OP_ADC_TEMP, OP_CLA_READ, OP_CLA_WRITE, OP_CLA_FORCE,
     OP_CLA_IACK, OP_CLA_IRQ, OP_CLA_RESET, OP_TRACE, OP_PIE_RESET, OP_PIE_CLEAR,
-    OP_EP_STOP
+    OP_EP_STOP, OP_ADC_STOP, OP_CLA_STOP
 };
 
 static int fp_sync_in(Core *c) {
@@ -120,6 +120,8 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
         ep_restart(c, e, ct, dir);
         break;
     }
+    case OP_ADC_STOP: adc_stop(c, (int)a); break;
+    case OP_CLA_STOP: cla_stop(c, (int)a); break;
     case OP_ADC_READ: r = adc_read(c, (uint32_t)a); break;
     case OP_ADC_WRITE: if (adc_write(c, (uint32_t)a, (uint32_t)b & M16) < 0) goto fail; break;
     case OP_ADC_RESET: adc_reset(c); fp_recalc(c); break;
@@ -133,12 +135,14 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
     case OP_CLA_RESET: {
         NCla *x = &f->cla;
         uint64_t tc[9], ty[9], faults = x->faults;
+        int stopped = x->stopped;
         memcpy(tc, x->task_counts, sizeof tc);
         memcpy(ty, x->task_cycles, sizeof ty);
         memset(x, 0, sizeof *x);
         memcpy(x->task_counts, tc, sizeof tc);
         memcpy(x->task_cycles, ty, sizeof ty);
         x->faults = faults;
+        x->stopped = stopped;
         x->end_t = FP_NONE_T;
         x->last_unknown = -1;
         memset(&c->cla, 0, sizeof c->cla);
