@@ -427,8 +427,8 @@ Both cores, Python and C, count the same cycles; the numbers are in `c28x/timing
   addressing of the next three cycles; a word just written cannot be read for three cycles; a 32-bit instruction at an
   odd address after a jump needs a second fetch.
 * *Flash* (SPRUI10A 1.1.3) has the wait states the firmware sets in FBANKWAIT and FOTPWAIT, 15 and 31 after a reset. With
-  ENPIPE, 64 bits at a time are fetched ahead; data reads from flash have no prefetch and hold it up. Code in RAM does
-  not wait.
+  ENPIPE, 64 bits at a time are fetched ahead; a data read from flash has no prefetch and waits for the fetch under way
+  (1.1.3.2). Code in RAM does not wait.
 * *Peripheral frames* (SPRS584, table 7-7): a read from frames 1, 2 and 3 waits 2 cycles, a second write in a row to
   frame 1 waits 1, and a read after a write to a peripheral waits for the write (SPRUI10A 1.5.4).
 * *CLA* (SPRUI10A 10.5): one cycle per instruction, the first one 6 cycles after the trigger; the next pending task
@@ -440,11 +440,17 @@ Both cores, Python and C, count the same cycles; the numbers are in `c28x/timing
 
 What the manuals leave open, and what marsemu does:
 
-* how far the flash prefetch runs ahead: four blocks of 64 bits, two in its buffers and two in the instruction queue;
-* who goes first when a data read and a prefetch want the flash at once: the fetch under way ends, then the data read;
+* how far the flash prefetch runs ahead: four blocks of 64 bits, two in its buffers (SPRUI10A 1.1.3.2) and two in the
+  CPU's queue of four 32-bit registers (SPRU430F 4.1.2);
+* whether the prefetch or a waiting data read gets the flash next: the data read, then the prefetch goes on;
 * in which phase `MOVL loc,XARn` and its kind read the register: no wait;
+* when within their two cycles `PUSH loc` and `POP loc` write: as in an instruction of one cycle, a cycle later;
+* `PUSH ACC` is 2 cycles on its own page and 1 as `MOVL *SP++,ACC`, which is the same opcode: 1;
 * how long an interrupt takes to be recognised, before the 9 cycles: nothing is added. Interrupts are taken between
   instructions, and an event of a peripheral that falls into an instruction is seen after it.
+
+An instruction's accesses happen when it is decoded (D2, after its waits). On the chip a read follows one or two cycles
+later and a write four, for the CPU and the CLA alike; only the order of accesses a few cycles apart can differ.
 
 Not modelled: wait states of the CLA, CPU and CLA waiting for each other at a shared memory, and the slow clock between
 reset and the setup of the PLL (marsemu runs at 60 MHz from the start).

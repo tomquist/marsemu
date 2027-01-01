@@ -504,6 +504,9 @@ class CpuTimers(C28xPeripheral):
         if i > 2:
             return super().write(off, v)
         t = self.t[i]
+        if t["ev"] and t["ev"].when <= self.m.clock.cycles:
+            t["ev"].cancel()        # it ran out inside this instruction, before the write: not to be lost
+            self._expire(i)
         if r == 2:
             t["prd"] = (t["prd"] & 0xFFFF0000) | v
         elif r == 3:

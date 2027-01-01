@@ -521,6 +521,10 @@ class Epwm(C28xPeripheral):
             up = up._master()
 
     def write(self, off, v):
+        # a turning point inside this instruction, before the write (it waited): it must not be lost
+        while self._ev is not None and self._ev_t <= self.m.clock.cycles and not self.stopped:
+            self._ev.cancel()
+            self._boundary(self._ev_kind, self._ev_t)
         self._catch_up()
         if off in (0x05, 0x07, 0x09, 0x0A):
             self._anchor_now()      # shadow loads wait for a turning point still to come

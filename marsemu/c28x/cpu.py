@@ -426,7 +426,10 @@ class C28x:
         self.ifr &= ~(1 << (k - 1)) & M16
         if self.ack_hook is not None:
             self.ack_hook(k)
-        self.enter(k, self.pc)
+        ret = self.pc
+        self.enter(k, ret)
+        if self.pc != ret:
+            self.pipe.next = -1
         self.clock.cycles += self._entry_cycles()
 
     def _entry_cycles(self) -> int:
@@ -492,7 +495,11 @@ class C28x:
         ins.fn(self)
         if t.wr:
             self.pipe.wrote(t.wr, t.cycles)
-        self.clock.cycles += t.cycles if self.pc == nxt else t.taken
+        if self.pc == nxt:
+            self.clock.cycles += t.cycles
+        else:
+            self.clock.cycles += t.taken
+            self.pipe.next = -1         # (another interrupt may lead to nxt: the queue is empty all the same)
 
 
 # ------------------------------------------------------------------ accelerator

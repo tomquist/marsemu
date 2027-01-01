@@ -384,3 +384,51 @@ def test_a_pwm_keeps_its_period_whatever_the_cpu_does(peripherals):
     m.run(cycles=1003 * 400)
     assert one.socas - n0 == 400 and two.periods >= 400
     assert (one.anchor_t - first) % 1003 == 0 and one.counter() == two.counter()
+
+
+@pytest.mark.parametrize("peripherals", [False, True])
+@pytest.mark.parametrize("off", [0x00, 0x05])
+def test_a_turning_point_inside_the_instruction_that_writes_tbctl_is_not_lost(off, peripherals):
+    """OR @TBCTL,#0 waits two cycles for its read: when TBCTR gets to zero just
+    then, its SOCA is still given although the write sets the counter's time anew."""
+    for nops in (1, 2, 3, 6):
+        m = machine([0x1A00 | off, 0] + [NOP] * nops + [0x6F00 | -(nops + 2) & 0xFF], native=peripherals,
+                    peripherals=peripherals)
+        m.cpu.dp = 0x6800 >> 6
+        one = m.epwm[1]
+        for r, v in ((0x05, 1002), (0x19, 0x0A00), (0x1A, 0x0100), (0x00, 0x0018)):       # PRDLD = 1: TBPRD at once
+            one.write(r, v)
+        m.run(cycles=1003 * 50)
+        assert one.socas == 50, nops
+
+
+@pytest.mark.parametrize("core", CORES)
+def test_a_cpu_timer_that_runs_out_inside_the_instruction_that_writes_it_still_interrupts(core):
+    m = machine([NOP], native=core == "native")
+    t = m.get("CPUTIMER")
+    t.write(8 + 2, 99)          # TIMER1: PRD
+    t.write(8 + 3, 0)
+    t.write(8 + 4, 0x4020)      # TCR: TIE, TRB
+    m.clock.cycles += 102       # the writing instruction waited past the end of the period
+    t.write(8 + 4, 0x4000)
+    assert m.cpu.ifr == 1 << 12 and t.read(8 + 4) & 0x8000
+
+
+@pytest.mark.parametrize("core", CORES)
+def test_a_handler_behind_the_iret_before_it_is_fetched_anew(core):
+    """Two interrupts wait; the second's handler is the code behind the first
+    one's IRET: a discontinuity all the same, with the wait states of the flash."""
+    m = machine([0x7602, NOP, NOP, NOP], FLASH, core == "native")           # IRET ; NOPs
+    c = m.cpu
+    c.mem[RAM] = 0x6F00                                                     # SB $,UNC
+    c.pc, c.sp = RAM, 0x8C00
+    c.set_flash(2, 2, 3, 1)
+    for g, at in ((0, FLASH), (8, FLASH + 1)):
+        c.mem[0xD40 + 2 * g], c.mem[0xD41 + 2 * g] = at & 0xFFFF, at >> 16
+    m.pie.write(0, 1)
+    m.pie.write(2, 1)
+    m.pie.write(4, 1)
+    c.ier, c.intm = 3, 0
+    m.pie.raise_irq(1, 1)
+    m.pie.raise_irq(2, 1)
+    assert steps(m, 2) == [9 + 2 + 8, 9 + 2 + 1]

@@ -987,6 +987,9 @@ static int ep_write_inner(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
 }
 
 static int ep_write(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
+    /* a turning point inside this instruction, before the write (it waited): it must not be lost */
+    while (e->ev_t <= c->cycles && !e->stopped)
+        if (ep_boundary(c, e, e->ev_kind, e->ev_t) < 0) return -1;
     ep_catch_up(c, e);
     /* shadow loads wait for a turning point still to come */
     if (off == 0x05 || off == 0x07 || off == 0x09 || off == 0x0A) ep_anchor_now(c, e);

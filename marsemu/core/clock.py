@@ -1,7 +1,8 @@
 """Virtual time.
 
-The emulated CPU executes one instruction per cycle.  Virtual time is the
-number of executed cycles divided by the core clock, so it is deterministic
+The emulated CPU executes one instruction per cycle (a C2000: in the cycles
+its manual gives, see docs/internals.md).  Virtual time is the number of
+executed cycles divided by the core clock, so it is deterministic
 and independent of how fast the host is.  Peripherals schedule callbacks on
 this timeline (timer overflows, UART byte times, SysTick, ...).
 """
