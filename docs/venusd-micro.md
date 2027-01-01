@@ -127,6 +127,29 @@ require; their physical arrangement is not proven.  The backup output hangs
 off the inverter-side node through PD3: with the backup function on, the
 firmware closes PD3 while grid-connected too (**behaviour**).
 
+## Hardware protection
+
+Comparators outside the MCU keep a trip in a latch (**code** and
+**behaviour**, Micro 116 and 119; `marsemu/plant/protection.py`):
+
+* A rising edge on PC2, PE7, PE10 or PA4 says what tripped.  The handler notes the
+  kind and switches that interrupt off; it does **not** stop the PWM.
+* PB1 is low while the latch is set.  The 1 kHz task finds that up to 1 ms
+  later, stops the converters and reports the kind and 0x10 (hardware
+  protection) in the second error word: 0x01 bus over-voltage, 0x02 grid
+  over-current, 0x08 battery over-current.
+* PB3 high resets the latch.  The firmware holds it high while it starts, and in
+  standby, 60 s after the fault, from the time it finds PB1 low until PB1 is high
+  again.  Then it starts the converters as after power-on.  A trip that comes in
+  standby is reset within about a second and not reported.
+* The set-up of these pins is the same in Micro 115 (D) and 116, 117 and 1210 (E 3.0).
+
+As the firmware leaves the first millisecond to the hardware, the model
+switches bridge and LLC off with the latch: that they are switched off by it, and
+both at once, is **inferred**, not seen in the image.  `override()` on the
+board (`--fault`, [interfaces](interfaces.md#faults)) raises a trip.  PA1
+(IBAT_2) ends up as an analog input, so it cannot interrupt and is not offered.
+
 ## Timers and comparators
 
 | peripheral | set-up (trace) | use |
@@ -136,7 +159,8 @@ firmware closes PD3 while grid-connected too (**behaviour**).
 | TIM1 | PSC 16, ARR 399, CH1(N) PC13 | fan PWM (`fan_set`) |
 | TIM3 | PSC 16, ARR 3703, CH1/CH4 | buzzer |
 | TIM4 | PSC 8499, ARR 65533 | time base with an unused capture |
-| COMP1, COMP3, COMP4 + DAC1 (582), DAC3 (3514) | enabled | hardware protection thresholds (not modelled) |
+| COMP1, COMP4 + DAC1 (582), DAC3 (3514) | HRTIM external events | cycle-by-cycle current limit (not modelled) |
+| COMP3 | to TIM20 | zero crossings, see above |
 
 ## Serial EEPROM
 
@@ -193,7 +217,7 @@ code of 117, the constants are the same in 119 and 1210):
 | NTC tables | `0x20000090` and `0x20000178`; ADC2 has no battery-side NTC (IN1) |
 
 Its telemetry is 56 bytes long.  PD11 is configured as one more
-interrupt input (probably a fault line); nothing drives it here.
+interrupt input, but the interrupt's handler does nothing for it; nothing drives it here.
 
 ## Not from the firmware (estimates)
 
@@ -218,7 +242,9 @@ interrupt input (probably a fault line); nothing drives it here.
 * The battery current channel's sign (+ = charging): the firmware then
   reports battery power negative while discharging (telemetry 0x1C), and
   nothing in it objects, but no second source confirms the direction.
-* Hardware protection comparators, fan, buzzer, LED: not modelled (fault
-  lines held inactive, the latch status at "no fault").
+* The thresholds of the hardware protection: parts of the board set them, so
+  nothing in the image tells them.  The model never trips by itself.
+* COMP1 and COMP4 (HRTIM events, the cycle-by-cycle current limit), fan,
+  buzzer, LED: not modelled.
 * The CT002 meter: the micro has no part in it (no meter protocol or strings in
   the image); the control board polls it.

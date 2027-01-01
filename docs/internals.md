@@ -169,6 +169,13 @@ How exact the DMA, the ADC and the serial blocks are:
   without scan mode the first channel of the sequence converts (shipped firmware relies on it).
   The STM32 ADCs raise no interrupts and have no watchdog; the G4's
   are triggered by a timer's TRGO or the HRTIM.
+* **Comparators, DAC and HRTIM faults** (STM32G4, after RM0440): COMP1 to 7 compare a pin that a
+  board model drives with a DAC channel, and pass edges on to EXTI and to the HRTIM's fault inputs. An HRTIM fault switches the outputs off that enable it and
+  leaves them off until the firmware enables them again, which works only once the fault is over.
+  Locked comparators and fault inputs keep their configuration until a reset.
+  Not modelled: VREFINT and pins as the comparators' inverting input (strict mode notes it), hysteresis, blanking, the fault inputs' filters and pins, the DAC's hardware
+  triggers and waves, external events (a cycle-by-cycle current limit), delays.
+* **Analog pins** read 0 in the input register on the STM32s, whatever drives them (RM0440 9.3.12).
 
 Anything not modelled is a plain register file. Busy-wait loops on such
 registers are broken automatically (after 200 identical reads without a write
@@ -589,6 +596,29 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
 * The window watchdog of the STM32 is a register file.
 * GDB single-steps in thread context; exceptions taken while stopped are
   delivered on the next continue.
+
+## What marsemu does for the firmware
+
+A device comes to marsemu as it leaves the factory, and nobody holds a phone next to it. What marsemu does
+in place of the factory, the app or the user is logged once, at info level (`-v`), as `marsemu.setup`,
+`marsemu.wifi` or by the profile that seeds the flash (the commands for whole devices print `configuring …` instead):
+
+| What | In place of | Avoid it with |
+|---|---|---|
+| Wi-Fi network in the module, or sent over Bluetooth | the app | `--no-wifi` (`marsemu run`) |
+| operating mode, meter, phase detection (`configuring …`) | the app | `--no-setup` |
+| `cd=01` every 30 s on a device that is offline (Venus E Mini) | the app's page | |
+| B2500: device type, settings record | the factory | your own flash (`--state-dir`) |
+| Venus A: master marker (EEPROM 0x1F6) in the first pack, stack flag (0x202) in every pack of a stack | the factory, the coding of the stack | |
+| Venus D: slave flag (0x202) in the packs behind the first, or in all with `coded_stack=True` and a press of the BMS key | the coding of the stack, the user | |
+| Jupiter C Plus: address of the master pack in the BMS EEPROM | the coding | |
+| MPPT models: reference voltage, on a Jupiter also PE voltage and temperature, are constants | the board | `--mppt` with its firmware |
+| Jupiter inverter model: power factor 1.00 and version 106, always | the board (it has no firmware here) | |
+
+A command that the firmware loses is sent again, as a user would do, but that is the firmware's failure and
+no help: each repeat is a **warning**, and so is a device that never answers. (Venus control 147 and 148 lose the first
+command after their subscription, C Plus 143 one that follows its meter poll.) A B2500's phase detection that
+fails is started again once, with a warning.
 
 ## Repository layout
 

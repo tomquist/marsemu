@@ -60,6 +60,7 @@ def test_board_sensors_use_the_firmware_scaling():
     assert abs(grid_v - plant.v_grid) < 0.3
     vbat = (v5[12] / 2048 - 1) * 3.0 / 0.031636
     assert abs(vbat - 52.8) < 0.05
+    m.bus.get("GPIOB").write32(0x00, 0)        # inputs, as the firmware makes them: analog pins read 0
     assert m.bus.get("GPIOB").read32(0x10) >> 1 & 1, "protection latch reads 'no fault'"
 
 

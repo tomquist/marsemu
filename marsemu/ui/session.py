@@ -321,6 +321,18 @@ class DeviceSession:
         with self.lock:
             self._cmds.append(cmd)
 
+    def _apply_plant_fault(self, c: dict) -> None:
+        """A fault of the device's own (see B2500Plant.override and TripFaults.override): "value", or just "on"."""
+        from ..plant.protection import fault_target
+        target = fault_target(self.dev)
+        if target is None:
+            raise ValueError(f"unknown fault {c['name']!r}")
+        name, value = target.check_override(c["name"], c.get("value", True) if c.get("on", True) else None)
+        target.override(name, value)
+        self._log("EVT" if value is None else "ALARM", "",
+                  f"{name} works again" if value is None else f"fault {name} = {value} injected")
+        self._mark = name + (" cleared" if value is None else " fault")
+
     def _apply(self, c: dict) -> None:
         op = c.get("op")
         if self._apply_device(c):
@@ -333,9 +345,10 @@ class DeviceSession:
             self.pack.ambient_c = self.ambient_c
             self._set_ambient(self.ambient_c)
         elif op == "fault":
+            if c["name"] not in self.faults:
+                self._apply_plant_fault(c)
+                return
             name, on = c["name"], bool(c["on"])
-            if name not in self.faults:
-                raise ValueError(f"unknown fault {name!r}")
             self.faults[name] = on
             mod = self.emu.fc41d
             if name == "wifi":
@@ -594,14 +607,6 @@ class B2500Session(DeviceSession):
         if op == "pv":
             self.sun = [max(0.0, float(x)) for x in c["w"]][:2]
             self.dev.set_pv(self.sun)
-            return True
-        if op == "fault" and c["name"] not in self.faults:
-            # the plant's own (see B2500Plant.override): "value", or just "on"
-            name, value = self.plant.check_override(c["name"], c.get("value", True) if c.get("on", True) else None)
-            self.plant.override(name, value)
-            self._log("EVT" if value is None else "ALARM", "",
-                      f"{name} works again" if value is None else f"fault {name} = {value} injected")
-            self._mark = name + (" cleared" if value is None else " fault")
             return True
         if op == "scenario" and c.get("name") == "cloud":
             sun = list(self.sun)
@@ -1109,7 +1114,7 @@ class VenusCESession(CanBoardSession):
         st = self.stage.status()
         bms = self._bms_snapshot()
         bms.update(mos=self.dev.mos(), process="own process", real=True)
-        return {"stage": st, "bms": bms, "can": self._can_snapshot(),
+        return {"stage": st, "bms": bms, "can": self._can_snapshot(), "overrides": dict(self.stage.overrides),
                 "inverter": {"reference": None, "ac": st["ac_w"], "dc": -st["bat_w"], "connected": bool(st["relay"])}}
 
 

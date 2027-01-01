@@ -64,6 +64,7 @@ Commands to the inverter and MPPT (frame index in id bits 24-28):
 """
 from __future__ import annotations
 
+import logging
 import os
 import struct
 from typing import Optional, Sequence
@@ -74,6 +75,8 @@ from .cosim import CoSim, EmulatorCanNode
 from .node import BatteryNode
 from .venus3 import MicroSpec, PowerStage, VenusMicro
 from .venusd import DBmsFrontEnd, MpptNode
+
+log = logging.getLogger("marsemu.setup")
 
 INV_ADDR = 0x11
 MPPT_ADDR = 0x21
@@ -110,6 +113,7 @@ class JupiterInverter(VenusMicro):
         self.version = version
         self.started = False
         self._head02 = None
+        log.info("the inverter board is a model: its power factor (1.00) and version (%d) are constants", version)
         self.energy_day_wh = 0.0
         self.energy_month_wh = 0.0
         # the Pylontech-style BMS frames give the limits
@@ -198,9 +202,12 @@ class JupiterMppt(MpptNode):
 
     name = "mppt"
 
+    MADE_UP = "s and temperature are constants"
     #: words 26/27 (``base_v``, ``pe_v`` in ``cd=14``); typical values of real units
     REF_WORD = 220
     PE_WORD = 165
+    #: word 2, the temperature, 0.1 degC: made up, the model has none
+    TEMP_WORD = 300
 
     def deliver(self, f: Frame) -> None:
         ident = f.ident
@@ -222,7 +229,7 @@ class JupiterMppt(MpptNode):
     def words(self):
         """The 28-word status block (see the module docstring)."""
         w = list(struct.unpack("<28H", self.block()))
-        w[0:4] = [1, 0, 300, 0]
+        w[0:4] = [1, 0, self.TEMP_WORD, 0]
         w[27] = self.PE_WORD
         return w
 
@@ -344,6 +351,8 @@ class Jupiter:
         else:
             self.mppt = self.bus.attach(JupiterMppt(self.sim, self.node, pv, version=206))
         self.bms = self.bms_emu = self.front = None
+        if bms is not None:
+            log.info("the BMS EEPROM comes with the address of the master pack, as after coding it")
         #: the C Plus BMS firmware runs (in its own process with ``parallel``, else here)
         self.bms_firmware = bms is not None
         if bms is None:

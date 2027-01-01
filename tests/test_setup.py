@@ -224,3 +224,30 @@ def test_the_module_answers_a_publish_slowly_and_everything_else_after_it():
     assert abs(out[0][0] - 36) < 1 and text[0] == b"OK\r\n"
     assert b"+QVERSION" in text[1] and text[2] == b"OK\r\n" and b'"recv"' in text[3] and b'"closed"' in text[4]
     assert out[3][0] - out[2][0] >= 6
+
+
+def test_a_lost_command_is_reported_even_without_a_listener(caplog):
+    """marsemu repeats what a user would have to repeat, but the firmware did lose it."""
+    _device(5.0)
+    assert [r.levelname for r in caplog.records] == ["WARNING"] and "'cd=2,md=0'; sending it again" in caplog.text
+    caplog.clear()
+    _device(1e9)
+    assert len(caplog.records) == 4 and "it may not be set up" in caplog.records[-1].message
+    caplog.clear()
+    _device(0.0)
+    assert not caplog.records
+
+
+def test_repeated_b2500_commands_are_reported_with_what_the_status_shows():
+    _, said = _b2500(lambda s: "cs=0,md=1,ct_t=3,c1=4" if s.count("cd=18,md=1") >= 2 else "cs=1,md=0")
+    assert sum("sending the commands again" in x for x in said) == 1 and any("md=0, cs=1" in x for x in said)
+
+
+def test_made_up_factory_data_is_logged_once(caplog):
+    import logging
+    from marsemu.plant.cosim import CoSim
+    from marsemu.plant.battery import LfpPack
+    from marsemu.plant.venusa import AMppt
+    caplog.set_level(logging.INFO, "marsemu.setup")
+    AMppt(CoSim(), LfpPack())
+    assert len(caplog.records) == 1 and "reference voltage is a constant" in caplog.text
