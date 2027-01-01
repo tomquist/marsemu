@@ -26,6 +26,9 @@ from ..core.strict import CLOCK_MAPS
 log = logging.getLogger("emu.periph")
 
 _DB = json.load(open(os.path.join(os.path.dirname(__file__), "..", "data", "n32g45x.json")))["peripherals"]
+#: HCLK cycles that a transfer over the bridge to a slower APB takes besides the APB's own: not documented, and with
+#: less a shipped I2C driver would time out on each byte (docs/internals.md, "Instruction times")
+APB_BRIDGE = 2
 
 
 def regnames(name: str) -> Dict[int, str]:
@@ -161,7 +164,7 @@ class Rcc(Base):
     def _set_apb(self) -> None:
         """Accesses to peripherals wait for the clock of their APB."""
         if self.m.guard:
-            self.m.guard.apb(*(1 if p < 4 else 2 << p - 4 for p in self._ppre()))
+            self.m.guard.apb(*(1 if p < 4 else 2 << p - 4 for p in self._ppre()), bridge=APB_BRIDGE)
 
     def _ppre(self) -> Tuple[int, int]:
         cfg = self.regs.get(self.CFG, 0)
@@ -3551,7 +3554,7 @@ class I2c(Base):
         self._polled[call] = now, regs, step, ram
         if not step:
             return
-        if loop is None or step != loop[0]:     # (the first turns may have waited for the flash)
+        if loop is None or step < loop[0]:      # (an interrupt may have been in the first turns)
             if step != last[2]:
                 return
             if len(self._loops) > 100:

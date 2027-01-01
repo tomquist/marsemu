@@ -72,8 +72,9 @@ everything else run on the same clock.
   not go into a cache. Literals are data: on the N32 they wait for the flash each time.
 * **RAM** has no wait states. Code in the SRAM at 0x20000000 is fetched over the system bus, which takes two cycles per word
   (M4 TRM, 2.3.1); at 0x10000000 it is not.
-* **Peripherals on an APB**: a load waits for the next edge of that bus's clock and two of its cycles, what a transfer takes
-  at least by the AMBA specification; what ST's and Nations' bridges add is not documented. A store goes into the Cortex-M4's
+* **Peripherals on an APB**: a load waits for the next edge of that bus's clock, two of its cycles and, if the AHB is faster,
+  one of the AHB's: what ST's AN2548 (5.1.2) gives as the least for the DMA. On the N32 it is two of the AHB's, which
+  no manual says (see below). A store goes into the Cortex-M4's
   write buffer of one entry (3.5), and the next access waits for it, as does a DSB or DMB.
 * **Exceptions**: entry 12 cycles, return 10, from one to the next 6 (M4 TRM, 3.9.2); with lazy stacking off 29 and 27 when
   the FPU is in use. With it on, the first FPU instruction of the handler waits for the registers: 17 cycles, the difference of the
@@ -81,6 +82,11 @@ everything else run on the same clock.
 
 What the manuals leave open, and what is taken for it:
 
+* The N32's bridge to its APBs: nothing is documented. With ST's least value the B2500 HMJ-2 116 could never read its
+  battery front end: it waits 3001 turns of a loop for a byte that takes 450 µs (20 kHz, 9 bits), and a turn of 20 cycles
+  at 144 MHz makes 417 µs. Since real devices do read it, a turn takes at least 21.6 cycles. One more cycle per transfer makes it
+  24, as it must be a multiple of the bus clock's 4. Only the sum follows from the firmware; that the cycle is spent in
+  the bridge, and not by a longer refill of the pipeline (P below), is an assumption.
 * A branch refills the pipeline in "1 to 3" cycles "depending on the alignment and width of the target" (P): 1 for
   branches to a label, 2 for `BX`, `BLX` and `MOV PC`, one more if the target is a 32-bit instruction that does not start at a
   word; 3 for a load of the PC and for TBB and TBH, as in 3.3.3. A taken branch to the very next instruction counts as not taken.

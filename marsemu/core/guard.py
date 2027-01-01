@@ -67,6 +67,7 @@ class _State(ctypes.Structure):
                 ("wait", ctypes.c_uint32), ("unit", ctypes.c_uint32), ("prefetch", ctypes.c_uint32),
                 ("ahead", ctypes.c_uint32), ("data_buffer", ctypes.c_uint32), ("data_unit", ctypes.c_uint32),
                 ("pre_unit", ctypes.c_uint32), ("pre_ready", ctypes.c_uint64), ("apb", ctypes.c_uint32 * 2),
+                ("bridge", ctypes.c_uint32),
                 ("fp_free", ctypes.c_uint64), ("fp_insn", ctypes.c_uint64), ("fp_result", ctypes.c_uint32),
                 ("lazy", ctypes.c_uint32), ("icache", _Cache), ("dcache", _Cache)]
 
@@ -87,7 +88,7 @@ class Guard:
     def __init__(self, uc, regions, privilege: Callable[[], None] = lambda: None):
         """``privilege()`` is called before the instruction that gives up the privilege (check CONTROL)."""
         self.uc = uc
-        self.state = s = _State(limit=NO_LIMIT, skip=1, armed=WATCH, unit=4, ahead=1, apb=(1, 1), last=NOTHING,
+        self.state = s = _State(limit=NO_LIMIT, skip=1, armed=WATCH, unit=4, ahead=1, apb=(1, 1), bridge=1, last=NOTHING,
                                 fp_result=0xFF)
         #: what _guard.c knows of each instruction in the flash
         self._insns = ctypes.create_string_buffer((regions[0][1] // 2 + 2) * INSN_SIZE)
@@ -181,9 +182,11 @@ class Guard:
         """Empties the caches."""
         ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32)(FLUSH)(ctypes.addressof(self.state), icache | dcache << 1)
 
-    def apb(self, div1: int, div2: int) -> None:
-        """HCLK over the clocks of APB1 and APB2."""
+    def apb(self, div1: int, div2: int, bridge: int = 1) -> None:
+        """HCLK over the clocks of APB1 and APB2, and the HCLK cycles that the bridge to a slower one adds (ST's
+        AN2548, 5.1.2: one)."""
         self.state.apb = (max(1, div1), max(1, div2))
+        self.state.bridge = bridge
 
     def total(self) -> int:
         """The CPU's cycles since ever, also while it runs."""

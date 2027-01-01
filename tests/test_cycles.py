@@ -358,3 +358,34 @@ def test_without_the_c_extension_instructions_take_the_average(monkeypatch):
     m.run(cycles=5000)
     assert m.reg("r4") == pytest.approx(1000, abs=2)
     assert m.cpu_load()["cycles_per_instruction"] == pytest.approx(2.5, rel=0.01)
+
+
+def test_the_cpu_speed_option():
+    import argparse
+    from marsemu.debugopts import add_debug_options, emulator_options
+    from marsemu.emulator import Emulator
+    p = argparse.ArgumentParser()
+    add_debug_options(p)
+    assert emulator_options(p.parse_args(["--cpu-speed", "80"]))["cpu_speed"] == 80
+    assert "cpu_speed" not in emulator_options(p.parse_args([]))
+    image = struct.pack("<2I", 0x20001000, 0x08000401).ljust(0x400, b"\xff") + b"\xfe\xe7"
+    assert Emulator(image, profile="aux", cpu_speed=80).machine.cpu_speed == 80
+    with pytest.raises(ValueError):
+        Emulator(image, profile="aux", cpu_speed=0)
+
+
+def test_a_time_out_of_a_shipped_driver_outlasts_a_byte():
+    """The loop of an I2C driver, which counts down in RAM and is long enough on the device: 3000 turns for 9 bits at
+    20 kHz, with the CPU at 144 and the APB at 36 MHz."""
+    # b in ; loop: ldr.w r3,[r8,#4] ; subs r1,r3,#1 ; str.w r1,[r8,#4] ; bhs in ; nop*3 ; in: ldrh r1,[r0] ; lsls ; bpl loop
+    code = "e009 f8d8 3004 1e59 f8c8 1004 d203 bf00 bf00 bf00 bf00 8801 0649 d5f2"
+    m = machine(code, regs={"r0": 0x40005814, "r8": RAM})
+    m.w32(RAM + 4, 100)
+    m.bus.get("RCC").write32(4, 0x2805250A)
+    m.bus.get("FLASH").write32(0, 0xB4)
+    seen = []
+    m.guard.watch(AT + 2, lambda: seen.append(m.guard.total()) and None)
+    m.slice_cycles = 50
+    m.run(cycles=3000)
+    turn = seen[20] - seen[19]
+    assert 3000 * turn / 144e6 > 9 / 20e3 and turn == seen[30] - seen[29]

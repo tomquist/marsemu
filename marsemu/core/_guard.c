@@ -135,6 +135,7 @@ struct guard {
     uint32_t pre_unit;          /* the prefetched unit */
     uint64_t pre_ready;         /* when it is there */
     uint32_t apb[2];            /* HCLK / PCLK1 and PCLK2 */
+    uint32_t bridge;            /* AHB cycles that the bridge to a slower APB adds */
     uint64_t fp_free;           /* when the division or square root is done */
     uint64_t fp_insn;           /* number of the last FP arithmetic instruction, */
     uint32_t fp_result;         /* and the S register with its result */
@@ -569,10 +570,10 @@ static void data(struct guard *g, uint32_t addr, uint32_t n, int store, uint32_t
     addr &= 0x1fffffff;
     if (addr >= 0x18000)                        /* on the AHB */
         return;
-    /* A transfer on an APB: from the next edge of its clock on, two of its cycles.  The instruction's own
-     * cycles have one per word for the bus already. */
+    /* A transfer on an APB: from the next edge of its clock on two of its cycles, and what the bridge adds if the
+     * AHB is faster.  The instruction's own cycles have one per word for the bus already. */
     div = g->apb[addr >= 0x10000];
-    busy = (div - (t + 1) % div) % div + 2 * div * n;
+    busy = (div - (t + 1) % div) % div + 2 * div * n + (div > 1 ? g->bridge : 0);
     if (!store || g->m0) {
         g->now += busy - n;
     } else {                                    /* the last word waits in the write buffer */
