@@ -48,8 +48,9 @@ class Profile:
     #: device type string used by the cloud (for documentation / defaults)
     device_type: str = ""
     notes: str = ""
-    #: clock cycles per emulated instruction (timing of the virtual clock)
-    cpi: int = 2
+    #: cycles per instruction on average, measured on known images: used only where the C extension core._guard,
+    #: which knows the time of each instruction, is missing
+    cpi: float = 2
 
 
 PROFILES: Dict[str, Profile] = {}
@@ -324,9 +325,9 @@ def venus_bootloader(emu) -> None:
 
 register(Profile(
     "venus", "Venus C/E (HMG-x) control board, STM32G474", soc="stm32g4", hz=170_000_000, sram_kb=128,
-    device_type="HMG-50", setup=[venus_bootloader, lambda emu: control_eeprom(emu)]))
+    cpi=2.6, device_type="HMG-50", setup=[venus_bootloader, lambda emu: control_eeprom(emu)]))
 register(Profile(
-    "venus3", "Venus E 3.0 / A / D control board (VNSE3/VNSA/VNSD)", device_type="VNSE3-0", cpi=1,
+    "venus3", "Venus E 3.0 / A / D control board (VNSE3/VNSA/VNSD)", device_type="VNSE3-0", cpi=1.5,
     setup=[lambda emu: control_eeprom(emu)]))
 def mini_spi_flash(emu) -> None:
     """The Venus E Mini's control board keeps its settings (and logs) in a
@@ -343,12 +344,12 @@ def mini_spi_flash(emu) -> None:
 
 
 register(Profile(
-    "venus-mini", "Venus E Mini (VNSEMINI) control board (PMU), N32G45x, app at 0x08008000",
+    "venus-mini", "Venus E Mini (VNSEMINI) control board (PMU), N32G45x, app at 0x08008000", cpi=2.5,
     # PA1 powers the module: Control 309 holds it low for 5 s at every boot
     # (0x0802ec30, 0x0802ec74), and again to recover the module
     device_type="VNSEMINI-0", fc41d_uart="USART2", fc41d_power=("A", 1), setup=[mini_spi_flash]))
 register(Profile(
-    "jupiter", "Jupiter C/E (HMM/HMN-x) and C Plus (JPLS-8H) control board", device_type="HMN-1"))
+    "jupiter", "Jupiter C/E (HMM/HMN-x) and C Plus (JPLS-8H) control board", device_type="HMN-1", cpi=1.5))
 def preloaded_module_certs(emu) -> None:
     """The CT00x firmwares expect the FC41D to hold factory-loaded TLS
     certificates and only check that it does: they compare the module's whole
@@ -385,7 +386,7 @@ def ct_meter_chip(emu) -> None:
 
 
 register(Profile(
-    "ct00x", "CT002/CT003 smart meter (HME-x), STM32F0-class Cortex-M0", soc="stm32f0", hz=48_000_000,
+    "ct00x", "CT002/CT003 smart meter (HME-x), STM32F0-class Cortex-M0", soc="stm32f0", hz=48_000_000, cpi=2.2,
     flash_kb=128, sram_kb=16, device_type="HME-4", fc41d_uart="USART1", setup=[ct_spi_flash, preloaded_module_certs, ct_meter_chip],
     notes="USART2 is a debug console that also echoes AT commands"))
 #: size of the Venus control boards' settings memory (settings up to 0x36BD,
@@ -414,7 +415,7 @@ def control_eeprom(emu) -> None:
 
 
 register(Profile(
-    "aux", "Secondary MCU without FC41D (BMS, inverter, ...)", fc41d_uart=None))
+    "aux", "Secondary MCU without FC41D (BMS, inverter, ...)", fc41d_uart=None, cpi=2.5))
 register(Profile(
     "hmi", "Saturn M microinverter (HMI-x), TMS320F28035 (C28x + CLA), app at 0x3E8000", soc="f2803x",
     hz=60_000_000, flash_kb=128, sram_kb=20, fc41d_uart="SCIA", device_type="HMI-1",

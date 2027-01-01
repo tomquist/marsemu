@@ -160,14 +160,16 @@ TWO_READS = struct.pack("<16H", 0x4808, 0x4909, 0x4A09, 0x6001, 0x6943, 0x07DD, 
                         0x3A01, 0xD1F7, 0x2401, 0xE7FE, 0x2402, 0xE7FE)
 
 
-def time_out_of_100(code, before=b""):
-    """A machine with ``code``, whose time-out of 100 turns is long enough on the chip for a start at 100 kHz, but
-    not if a turn takes one cycle per instruction."""
-    return machine(code=before + code.ljust(0x24, b"\0") + struct.pack("<4I", 0x40005400, EN | ACK | START, 100, RAM))
+def with_time_out(code, before=b""):
+    """A machine with ``code``, whose time-out of 300 turns is long enough for a start at 100 kHz, but not if a
+    turn takes one cycle per instruction."""
+    return machine(code=before + code.ljust(0x24, b"\0") + struct.pack("<4I", 0x40005400, EN | ACK | START, 300, RAM))
 
 
-def test_a_polling_loop_that_reads_the_status_twice_is_recognised():
-    m = time_out_of_100(TWO_READS)
+@pytest.mark.parametrize("speed", [100, 130])
+def test_a_polling_loop_that_reads_the_status_twice_is_recognised(speed):
+    m = with_time_out(TWO_READS)
+    m.cpu_speed = speed
     m.run(cycles=20_000)
     assert m.reg("r4") == 2
 
@@ -203,9 +205,9 @@ def test_a_wait_that_starts_late_in_the_cpus_slice_ends_with_the_bus():
 
 
 def test_a_polling_loop_in_a_handler_is_recognised():
-    m = time_out_of_100(SPIN)
+    m = with_time_out(SPIN)
     m.load_flash(struct.pack("<16I", 0x20010000, 0x08000201, *[0x08000101] * 14).ljust(0x100, b"\xff")
-                 + IN_REGISTER.ljust(0x24, b"\0") + struct.pack("<4I", 0x40005400, EN | ACK | START, 100, RAM)
+                 + IN_REGISTER.ljust(0x24, b"\0") + struct.pack("<4I", 0x40005400, EN | ACK | START, 300, RAM)
                  .ljust(0x100 - 0x24, b"\xff") + b"\x00\xdf" + SPIN)          # svc 0
     m.reset()
     m.run(cycles=20_000)
@@ -215,14 +217,19 @@ def test_a_polling_loop_in_a_handler_is_recognised():
 @pytest.mark.parametrize("exits", [False, True])
 @pytest.mark.parametrize("when", [20, 700])
 def test_a_masked_interrupt_does_not_disturb_a_polling_loop(when, exits):
-    m = time_out_of_100(IN_REGISTER, b"\x72\xb6\x00\xbf")                   # cpsid i ; nop
+    m = with_time_out(IN_REGISTER, b"\x72\xb6\x00\xbf")                   # cpsid i ; nop
     if exits:                                               # the way whole images are run
         m.install_unmask_exits(m.read(0x08000100, 0x24) + b"\x62\xb6", 0x08000100)
     m.nvic.enabled[16 + 40] = True
     m.clock.at(when, lambda: m.nvic.set_pending(16 + 40))
     m.run(cycles=20_000)
     assert m.reg("r4") == 2 and m.nvic.pending[16 + 40]
-    assert 20 < m.reg("r2") < 60                            # each skipped turn was taken off once
+    left = m.reg("r2")
+    m = with_time_out(IN_REGISTER, b"\x72\xb6\x00\xbf")
+    m.skip_loop = lambda *a: None                           # every turn runs, and sees the time
+    m.slice_cycles = 20
+    m.run(cycles=20_000)
+    assert abs(m.reg("r2") - left) <= 1                     # each skipped turn was taken off once
 
 
 def test_a_known_polling_loop_whose_flag_is_there_does_not_sleep():

@@ -32,7 +32,7 @@ def test_only_overlapping_accesses_and_reads_on_request():
     one, reads = [], []
     m.add_mem_hook(RAM + 1, one.append, size=1)
     m.add_mem_hook(RAM + 3, reads.append, size=1, on="r")
-    m.run(cycles=2 * 7)
+    m.run(cycles=10)
     assert [a.size for a in one] == [4, 1]
     assert [(a.kind, a.pc, a.addr, a.old, a.new) for a in reads] == [("r", 0x0800040A, RAM, 0x01000044, 0x01000044)]
 

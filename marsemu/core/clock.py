@@ -1,7 +1,8 @@
 """Virtual time.
 
-The emulated CPU executes one instruction per cycle.  Virtual time is the
-number of executed cycles divided by the core clock, so it is deterministic
+Virtual time is the number of the core clock's cycles so far, asleep or not,
+divided by its frequency.  How many an instruction takes is counted
+(:mod:`marsemu.core.guard`) and not measured, so the time is deterministic
 and independent of how fast the host is.  Peripherals schedule callbacks on
 this timeline (timer overflows, UART byte times, SysTick, ...).
 """

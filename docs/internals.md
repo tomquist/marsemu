@@ -17,9 +17,8 @@ uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matte
   handler before the next instruction, or FreeRTOS corrupts its lists. Such
   writes stop emulation right after the store, and `msr basepri/primask`/`cpsie i`
   are Unicorn exits (free until hit).
-* **Virtual time is exact.** Time is executed instructions × CPI (2 by default,
-  1 on the Venus E 3.0/A/D control, as on its cached flash). `core/ucount.py`
-  finds Unicorn's instruction counter with a self-calibrating probe. WFI and the
+* **Virtual time is counted.** Every instruction takes the cycles that the manuals give for it
+  ([Instruction times](#instruction-times)), so the time is the same in every run and on every host. WFI and the
   FreeRTOS or uC/OS-III idle loop (`analysis/idle.py`) fast-forward to the next event, which
   makes mostly idle firmware 3–6× faster. So do delay loops that only reload
   the watchdog while they wait for a tick counter in RAM (the B2500's
@@ -46,10 +45,9 @@ uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matte
   for divisions by zero and unaligned words and halfwords. `STKALIGN` and `FPCCR.ASPEN` count.
   What only strict mode refuses is [below](#strict-mode).
 * **Instruction checks.** Unicorn runs an unaligned LDRD or a division by zero without a word.
-  `core/_guard.c`, a C callback that also counts the instructions in place of Unicorn's own
-  counter, looks at every instruction before it runs. One hook in place of two keeps the run time about
-  where it was (strict mode takes a few percent more). It is optional like the C2000 accelerator: without it the two CCR
-  traps and these checks of strict mode are missing (strict mode warns). Only code in the flash and the SRAM
+  `core/_guard.c`, the C callback that also counts the cycles, looks at every instruction before it runs. It is
+  optional like the C2000 accelerator: without it the instruction times, the two CCR
+  traps and these checks of strict mode are missing (marsemu warns). Only code in the flash and the SRAM
   at its main address, and what is at address 0, is checked, not in external RAM or CCM RAM. Unicorn cannot stop inside an IT block: a fault there
   is prepared by the hook, which keeps the registers, sends the block's loads and stores to an address without memory
   and takes the effect from its `MSR`s, and is taken with the registers put back, as if the block had stopped at the
@@ -57,6 +55,74 @@ uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matte
 * **Not modelled**: the MPU (no known image turns it on; strict mode lists it), imprecise bus faults (a store
   is always reported at its own instruction), `CCR.BFHFNMIGN`, DebugMonitor, writes to the active and pending bits of
   SHCSR, `SCR.SLEEPONEXIT`, `FPDSCR`, and access to the FPU for privileged code only (CPACR 0b01 counts as on).
+
+### Instruction times
+
+`core/_guard.c` gives each instruction the cycles of the tables in ARM's Cortex-M4 TRM (100166_0001_04, 3.3, 3.9
+and 7.2) or Cortex-M0 TRM (DDI 0432C, 3.3), and adds what the memory behind it takes. Timers, buses and
+everything else run on the same clock.
+
+* **Operands**: register lists, taken and untaken branches, divisions, loads and stores that follow a load
+  (one cycle less) or an instruction that computed their address (one more), unaligned loads, FPU results used at once,
+  integer instructions during a VDIV or VSQRT, an instruction of an IT block whose condition does not hold (1).
+* **Flash** (wait states, prefetch and caches as the firmware sets them in `FLASH_AC` or `FLASH_ACR`): the N32G45x reads
+  16 bytes at once and has an instruction cache of 8 KB in four ways (its manual, 3.2); the STM32G4 reads 8 bytes, has an
+  instruction cache of 32 and a data cache of 8 lines of 32 bytes and keeps the last line read for data (RM0440, 3.3.4);
+  the STM32F070 reads 4 bytes and has a prefetch buffer of three words (RM0360, 3.2.1). What the prefetch brings does
+  not go into a cache. Literals are data: on the N32 they wait for the flash each time.
+* **RAM** has no wait states. Code in the SRAM at 0x20000000 is fetched over the system bus, which takes two cycles per word
+  (M4 TRM, 2.3.1); at 0x10000000 it is not.
+* **Peripherals on an APB**: a load waits for the next edge of that bus's clock and two of its cycles, what a transfer takes
+  at least by the AMBA specification; what ST's and Nations' bridges add is not documented. A store goes into the Cortex-M4's
+  write buffer of one entry (3.5), and the next access waits for it, as does a DSB or DMB.
+* **Exceptions**: entry 12 cycles, return 10, from one to the next 6 (M4 TRM, 3.9.2); with lazy stacking off 29 and 27 when
+  the FPU is in use. With it on, the first FPU instruction of the handler waits for the registers: 17 cycles, the difference of the
+  two entries. Cortex-M0: entry 16.
+
+What the manuals leave open, and what is taken for it:
+
+* A branch refills the pipeline in "1 to 3" cycles "depending on the alignment and width of the target" (P): 1 for
+  branches to a label, 2 for `BX`, `BLX` and `MOV PC`, one more if the target is a 32-bit instruction that does not start at a
+  word; 3 for a load of the PC and for TBB and TBH, as in 3.3.3. A taken branch to the very next instruction counts as not taken.
+* A division takes "2 to 12" cycles: 2 and a third of a cycle per bit of the quotient, rounded up. An IT takes none
+  behind a 16-bit instruction. `MSR` and `MRS` ("1 or 2"): 2; `CPS`: 1; `ISB`: 4.
+* The Cortex-M0's multiplier takes 1 or 32 cycles, as the chip's maker chose. ST's manuals don't say: 1. The return from an exception
+  (12) and the way to the next (6) are not in its TRM: assumed from the loads they consist of.
+* The N32's manual gives no line size and no replacement for its cache: 16 bytes, the least recently used goes. Nor does it tell of a
+  buffer for data. A device may be faster, most where a firmware loads many literals: with a buffer of one line the
+  average of the B2500 HMA-1 232 falls from 2.6 to 2.2 cycles per instruction, with data in the cache like code to 1.9; for the
+  HMJ-2, Venus 3 control and BMS images it is 2 to 8 % less.
+  Cache ways locked with `FLASH_CAHR` are not modelled (no known image does that).
+* Not modelled: external RAM and its controller's timing (its registers are in no manual; an instruction there takes two cycles,
+  data none extra), the DMA's share of the buses, contention of a literal load with the fetch ("might add a cycle"),
+  AHB peripherals' wait states.
+
+Measured on shipped images, from 3 to 9 s after the start, without any device model attached: average cycles per instruction while the CPU is awake.
+
+| Board | Image | Cycles per instruction | CPU awake |
+|---|---|---|---|
+| B2500 | HMA-1 232 | 2.4 | 100 % |
+| B2500 | HMJ-2 116 | 1.5 | 100 % |
+| Venus E 3.0 control | 151 | 1.5 | 12 % |
+| Venus C/E control | 158 | 2.6 | 2 % |
+| Venus E Mini control | 309 | 2.5 | 8 % |
+| Jupiter C Plus control | 144 | 1.5 | 10 % |
+| CT002, CT003 | 124, 122 | 2.3, 2.2 | 100 % |
+| Venus E 3.0 BMS | 115 | 2.5 | 5 % |
+| Venus C/E BMS | 216 | 2.6 | 6 % |
+| Venus E 3.0 inverter board | 1210 | 2.9 | 3 % |
+| Venus E Mini DC/DC, inverter board | 269, 276 | 2.0, 1.9 | 100 % |
+
+Two loops of known length run as they should: `subs; bne` in 3 cycles per turn on the Cortex-M4 and 4 on the Cortex-M0. Nothing
+has been compared with a real device.
+
+`--cpu-speed 80` (`Emulator(..., cpu_speed=80)`) lets the CPU work at 80 % of this speed while timers and
+buses keep theirs: it shows whether a firmware has time to spare, and how much depends on the numbers above.
+
+`emu.machine.cpu_load()` tells how busy the CPU was ([library](library.md)). The counter DWT_CYCCNT shows the same time to the firmware.
+
+Without the C extension (no compiler at install time) every instruction takes the same time, an average of the board's known
+images, and marsemu warns; `core/ucount.py` then counts them with Unicorn's own counter, which a self-calibrating probe finds.
 
 ## Peripherals
 
@@ -115,9 +181,7 @@ How exact the DMA, the ADC and the serial blocks are:
   a byte is acknowledged as `ACKEN` and `ACKPOS` say when it ends, and DMA moves a byte per
   event. A loop that only polls a status register sleeps until the bus is done; a time-out
   that it counts down in a register or in RAM near an address it holds gets what the skipped
-  turns would have taken off. As marsemu's CPU takes one cycle per instruction and the chip's
-  takes more, a skipped turn counts for twice its cycles plus an APB access (estimated), so a
-  time-out just around the length of a byte proves nothing; one that cannot be recognised
+  turns would have taken off. One that cannot be recognised
   doesn't run out. In default mode reads without any `ACKEN`, and data sent before the
   address flag was cleared, still work. Not modelled: slave mode, 10-bit addresses, PEC, SMBus,
   arbitration, bus errors, what a slave that was not given a NACK does to the bus, a stop that
@@ -292,8 +356,7 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   their values, as does `LCKCFG` after the first write to `BKDT`; no switch to centre-aligned
   counting in a running timer. Input capture, a slave mode or a break input is a note: nothing drives them.
 
-An empty list is no proof that a firmware works on a device. Not covered: the time
-instructions take, the MPU, DMA to a peripheral without a clock, the clocks and set-up of the external memory
+An empty list is no proof that a firmware works on a device. Not covered: the MPU, DMA to a peripheral without a clock, the clocks and set-up of the external memory
 and the QSPI window, pin multiplexing, the low-power modes, the
 front end's open-wire detection and ship mode, what holds its CTL, CHGD, DSGD and ALARM pins on the
 B2500's board, a slave that holds SDA low after

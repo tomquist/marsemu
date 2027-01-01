@@ -129,6 +129,7 @@ class Rcc(Base):
             if ev:
                 ev.cancel()
         self._starting, self._late = {}, None
+        self._set_apb()
         for w in self.watchers:
             w(None, 0, 0)
         if self.m.strict:
@@ -157,8 +158,19 @@ class Rcc(Base):
             v = v & 0x1F00 | old & 0xFF & ~(v >> 16)
         self._store(off, old, v)
 
+    def _set_apb(self) -> None:
+        """Accesses to peripherals wait for the clock of their APB."""
+        if self.m.guard:
+            self.m.guard.apb(*(1 if p < 4 else 2 << p - 4 for p in self._ppre()))
+
+    def _ppre(self) -> Tuple[int, int]:
+        cfg = self.regs.get(self.CFG, 0)
+        return cfg >> 8 & 7, cfg >> 11 & 7
+
     def _store(self, off: int, old: int, v: int) -> None:
         self.regs[off] = v
+        if off == self.CFG:
+            self._set_apb()
         for w in self.watchers:
             w(off, old, v)
         for name, (reg, _, ready, _) in self.SOURCES.items():
@@ -443,6 +455,7 @@ class FlashChecks(Base):
     def _put(self, off: int, data: bytes) -> None:
         """Change the flash's content at ``off``."""
         ctypes.memmove(ctypes.addressof(self.m.flash) + off, data, len(data))
+        self.m.flash_changed(off, len(data))
 
     #: status register and its programming and write protection error flags (vendor's n32g45x.h)
     SR, PGERR, WRPERR, EOP = 0x0C, 0x04, 0x10, 0x20
@@ -527,6 +540,18 @@ class FlashCtl(FlashChecks):
         self.regs.update({0x00: 0x30, 0x10: 0x80, 0x1C: 0x03FFFFFC, 0x20: 0xFFFFFFFF})
         self.key_stage = 0
         self.erases = 0
+        self._set_speed(self.regs[0x00])
+
+    def _set_speed(self, ac: int) -> None:
+        """FLASH_AC: wait states, prefetch buffer of 16 bytes and instruction cache of 8 KB in four ways (manual,
+        3.2.1 and 3.2.2).  Lines of 16 bytes and the least recently used one replaced: assumed.  Data come
+        straight from the flash, as no buffer for them is described.  Not modelled: locked ways (FLASH_CAHR)."""
+        g = self.m.guard
+        self.regs[0x00] = ac & ~0x40                            # ICAHRST reads as 0
+        if g:
+            g.flash(wait=ac & 7, prefetch=bool(ac & 0x10), unit=16, icache=(ac >> 7 & 1, 512, 4, 16))
+            if ac & 0x40:
+                g.flush(True, False)
 
     def read32(self, off):
         if off == self.SR and self.op:
@@ -543,6 +568,10 @@ class FlashCtl(FlashChecks):
             return
         if off == 0x0C:  # STS: write-1-to-clear
             self.regs[0x0C] = self.regs.get(0x0C, 0) & ~v
+            return
+        if off == 0x00:
+            self.regs[0x00] = v
+            self._set_speed(v)
             return
         if off == 0x10:  # CTRL
             if self.locked and self.m.strict and not v & 0x40:
@@ -576,11 +605,7 @@ class FlashCtl(FlashChecks):
         self._start("erase", off, self.m.flash[off:off + size], b"\xff" * size)
         self.wear[off] = self.wear.get(off, 0) + 1
         ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, size)
-        try:
-            self.m.uc.ctl_remove_cache(addr, addr + size)
-            self.m.uc.ctl_remove_cache(off, off + size)
-        except Exception:  # pragma: no cover
-            pass
+        self.m.flash_changed(off, size)
         self.erases += 1
         log.debug("flash erase 0x%08x +0x%x (pc=0x%08x)", addr, size, self.m.pc)
 
@@ -985,7 +1010,7 @@ class Usart(Base):
         m = self.m
         if self._tx_ev is None or not m.running or m.nvic.active:
             return
-        now, regs = m.now(), m.rr_many(ALL_REGS)
+        now, regs = m.counter.total(), m.rr_many(ALL_REGS)      # the CPU's time: steady at any cpu_speed
         t0, regs0, sts0, step0, n = self._polled
         step = None
         if sts == sts0 and now - t0 < 200 and regs0:
@@ -997,7 +1022,8 @@ class Usart(Base):
         n = n + 1 if step and step == step0 else 0
         if n >= 2:
             period, counter = step
-            turns = (self._tx_ev.when - now) // period
+            period = m.clock_period(period)
+            turns = int((self._tx_ev.when - m.now()) // period)
             if counter is not None:
                 turns = min(turns, regs[counter] - 2)       # the time-out itself is the loop's business
             m.skip_loop(period, turns, counter)
@@ -3502,14 +3528,13 @@ class I2c(Base):
         :meth:`Usart._wait_polled`): three turns a few instructions apart that find
         the same status, in a handler too.  Its time-out counts down in registers or
         in RAM near an address that a register holds, the way the vendors' code does
-        it; one that cannot be seen does not run out.  On the chip a turn takes longer than the
-        one cycle per instruction here: twice that and an APB access (an estimate)."""
+        it; one that cannot be seen does not run out."""
         m = self.m
         if not m.running:
             return
         # what a loop may look at, whichever register it reads now
         s = self.regs.get(self.STS1, 0), self.regs.get(self.STS2, 0), self.regs.get(self.CTRL1, 0)
-        now, regs = m.now(), m.rr_many(ALL_REGS)
+        now, regs = m.counter.total(), m.rr_many(ALL_REGS)      # the CPU's time: steady at any cpu_speed
         call = (off, s, *regs[13:])                     # with SP, LR and PC
         loop, last = self._loops.get(call), self._polled.get(call)
         if loop is None:
@@ -3526,7 +3551,7 @@ class I2c(Base):
         self._polled[call] = now, regs, step, ram
         if not step:
             return
-        if loop is None:
+        if loop is None or step != loop[0]:     # (the first turns may have waited for the flash)
             if step != last[2]:
                 return
             if len(self._loops) > 100:
@@ -3540,8 +3565,8 @@ class I2c(Base):
         if step != known or any(last[1][i] - regs[i] != 1 for i in counters) \
                 or any(last[3].get(a, 0) - ram[a] != 1 for a in words):
             return
-        period = 2 * step + 3 * m.clock.hz // self.pclk()
-        turns = -(-(self._ev.when - now) // period)
+        period = m.clock_period(step)
+        turns = -int(-(self._ev.when - m.now()) // period)
         if turns > 2:
             left = min([regs[i] for i in counters] + [ram[a] for a in words], default=1 << 32)
             m.skip_loop(period, min(turns, left - 2), counters, words)

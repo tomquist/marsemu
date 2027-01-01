@@ -329,10 +329,10 @@ class GdbServer:
         pc = m.pc
         if pc in m.unmask_table:  # stepping onto an "exit" instruction: emulate it
             m._emulate_unmask(pc)
-            m.clock.advance(m.cpi)
             return "S05"
         self._stepping_over = pc
         m.stepping = True
+        m.begin_slice()
         try:
             for _ in range(2):
                 try:
@@ -347,5 +347,5 @@ class GdbServer:
         finally:
             self._stepping_over = None
             m.stepping = False
-        m.clock.advance(m.cpi)
+        m.end_slice()
         return "S05"

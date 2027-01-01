@@ -26,6 +26,8 @@ class Nvic(Peripheral):
     size = 0x100000  # 0xE0000000 .. 0xE00FFFFF
 
     def __init__(self, machine, base=0xE0000000):
+        #: exception -> how long its handler ran and waited (see :meth:`Machine.cpu_load`)
+        self.usage: dict[int, Usage] = {}
         super().__init__(machine, "PPB", base)
         self.irq_names: dict[int, str] = {}
         #: SYST_CALIB, if the chip's is known
@@ -68,6 +70,8 @@ class Nvic(Peripheral):
         self.demcr = 0
         self.itm_buf = bytearray()
         self.irq_count = [0] * NUM_EXC
+        self._began: list[int] = []             # when the active ones were entered
+        self._mark = 0                          # up to when Usage.own is counted
         self.arm_guard()
 
     #: bits of a priority that the core has
@@ -76,8 +80,19 @@ class Nvic(Peripheral):
     #: a Cortex-M0: no unaligned access, no FPU, no VTOR, four priorities (ARMv6-M manual)
     m0 = False
 
+    # -- cycles that are not an instruction's: Cortex-M4 TRM, 3.9.2; without wait states
+    ENTRY, RETURN, TAIL_CHAIN = 12, 10, 6
+    #: with FP registers in the frame that are stored or loaded
+    ENTRY_FP, RETURN_FP = 29, 27
+    #: CPSIE and MSR, which the run loop does: 1 or 2 (table 3-1)
+    CPS, MSR = 1, 2
+
     def be_cortex_m0(self) -> None:
         self.m0, self.cpuid, self.PRIO_BITS = True, 0x410CC200, 0xC0
+        # the entry is ARM's figure for the core; its TRM has none for the others, see docs/internals.md
+        self.ENTRY, self.RETURN, self.TAIL_CHAIN, self.CPS, self.MSR = 16, 12, 6, 1, 4
+        if self.m.guard:
+            self.m.guard.cortex_m0(True)
         self.arm_guard()
 
     # ------------------------------------------- checks of the instructions
@@ -98,7 +113,6 @@ class Nvic(Peripheral):
         g.arm(G.LAZY, bool(self.fpccr & 1) and g.armed(G.LAZY))
         g.arm(G.FP_OFF, fpu_off)
         g.arm(G.FP, fpu_off or g.armed(G.LAZY))
-        g.arm(G.IT, strict or trap or g.armed(G.DIVIDE))
 
     def guard_privilege(self) -> None:
         """The firmware uses unprivileged code: from now on its accesses to system registers are bus errors."""
@@ -113,7 +127,10 @@ class Nvic(Peripheral):
         """Exception entry reserved the room for the FP registers at ``addr``.  They are stored there at
         once; with lazy stacking (strict mode only) FPCCR.LSPACT stays set until the first FP instruction."""
         g = self.m.guard
-        if not self.fpccr & 1 << 30 or not self.m.strict or g is None:
+        if not self.fpccr & 1 << 30 or g is None:
+            return
+        g.state.lazy = 1                        # when they are stored it takes its time
+        if not self.m.strict:
             return
         prio = self.m._exec_priority()
         above = [self.enabled[e] and prio > self.group_prio(self.prio[e]) for e in (BUSFAULT, MEMMANAGE)]
@@ -121,6 +138,14 @@ class Nvic(Peripheral):
                       user << 1 | 1)
         self.regs[0xE000EF38 - self.base] = addr & ~7
         g.arm(G.LAZY | G.FP)
+
+    def fp_loaded(self) -> bool:
+        """Whether a return loads the FP registers from the frame, which takes time: not if they were never stored."""
+        g = self.m.guard
+        if g is None or not g.state.lazy:
+            return True
+        g.state.lazy = 0
+        return False
 
     def fp_unstacked(self) -> bool:
         """Whether the FP registers are to be left alone at a return with an extended frame: no
@@ -137,6 +162,34 @@ class Nvic(Peripheral):
         if exc < 16:
             return EXC_NAMES.get(exc, f"EXC{exc}")
         return self.irq_names.get(exc - 16, f"IRQ{exc - 16}")
+
+    # ------------------------------------------------------------ how long handlers run
+    def _count_own(self) -> int:
+        now = self.m.now()
+        if self.active and self.active[-1] in self.usage:
+            self.usage[self.active[-1]].own += now - self._mark
+        self._mark = now
+        return now
+
+    def entered(self, exc: int) -> None:
+        now = self._count_own()
+        u = self.usage.get(exc) or self.usage.setdefault(exc, Usage())
+        u.count += 1
+        u.wait = max(u.wait, now - self.pending.since.pop(exc, now))
+        self.pending[exc] = False
+        self.active.append(exc)
+        self._began.append(now)
+        self.irq_count[exc] += 1
+
+    def left(self, exc: int) -> None:
+        now = self._count_own()
+        i = self.active.index(exc)
+        del self.active[i]
+        u = self.usage.get(exc)
+        if i < len(self._began):
+            began = self._began.pop(i)
+            if u is not None:
+                u.run = max(u.run, now - began)
 
     # ------------------------------------------------------------ priorities
     def group_prio(self, p: int) -> int:
@@ -326,11 +379,17 @@ class Nvic(Peripheral):
             self._st_restart()
         elif 0xE000E100 <= a < 0xE000E180:
             self._setbits(self.enabled, (a - 0xE000E100) // 4, v, True)
+            for e in self.pending.s:
+                if self.enabled[e]:
+                    self.pending.since.setdefault(e, self.m.now())
             self.m.wake()
             if self.m.running and self.pending.s:
                 self.m.preempt_check(None)
         elif 0xE000E180 <= a < 0xE000E200:
             self._setbits(self.enabled, (a - 0xE000E180) // 4, v, False)
+            for e in self.pending.s:
+                if not self.enabled[e]:
+                    self.pending.since.pop(e, None)
         elif 0xE000E200 <= a < 0xE000E280:
             self._setbits(self.pending, (a - 0xE000E200) // 4, v, True)
             self.m.wake()
@@ -523,23 +582,37 @@ class _Privileged(Peripheral):
         return self.nvic.peek(off)
 
 
+class Usage:
+    """Cycles of an exception's handler: in itself, and its longest run and wait."""
+
+    __slots__ = ("count", "own", "run", "wait")
+
+    def __init__(self):
+        self.count = self.own = self.run = self.wait = 0
+
+
 class _Pending:
     """Pending flags with list-like indexing, backed by a set for speed."""
 
-    __slots__ = ("s", "nv")
+    __slots__ = ("s", "nv", "since")
 
     def __init__(self, nv):
         self.s: set = set()
         self.nv = nv
+        #: since when they are pending and enabled
+        self.since: dict = {}
 
     def __getitem__(self, e: int) -> bool:
         return e in self.s
 
     def __setitem__(self, e: int, v: bool) -> None:
-        if v:
-            self.s.add(e)
-        else:
+        if not v:
             self.s.discard(e)
+            self.since.pop(e, None)
+        elif e not in self.s:
+            self.s.add(e)
+            if self.nv.enabled[e]:
+                self.since[e] = self.nv.m.now()
 
     def __iter__(self):
         return (e in self.s for e in range(NUM_EXC))

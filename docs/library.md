@@ -104,6 +104,25 @@ It sees what instructions do, not DMA: buffers the UARTs and the ADC fill (most 
 the B2500's inputs) change without a call, as do exception frames and writes
 from Python. DMA accesses to peripherals do not show in `--trace-mmio` either.
 
+### CPU load
+
+`emu.machine.cpu_load()` returns how busy the CPU was since the start or the last `reset_cpu_load()`:
+
+```python
+emu.run(seconds=5)
+emu.machine.reset_cpu_load()
+emu.run(seconds=10)
+load = emu.machine.cpu_load()
+print(f"{load['load']:.0%}", load["cycles_per_instruction"])
+for name, irq in load["interrupts"].items():
+    print(name, irq["count"], irq["load"], irq["longest_run_us"], irq["longest_wait_us"])
+```
+
+`load` is the share of time in which it was not asleep (WFI, WFE, or the idle loops marsemu knows); firmware whose main
+loop never sleeps shows 1.0. For each interrupt there are the share of time in its handler alone, its longest run including
+handlers that interrupted it, and the longest time from when it was pending and enabled to its entry. The times are those of
+the [instruction times](internals.md#instruction-times), which are not checked on a device. Not for the C2000 devices.
+
 Useful objects: `emu.machine` (CPU, memory, `clock`, `nvic`, `bus` with every
 peripheral by name), `emu.fc41d` (module state, `transcript`, `certs`, `mqtt`
 sessions), `emu.consoles` (text printed on each UART).
