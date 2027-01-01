@@ -298,7 +298,10 @@ The C Plus control broadcasts `0x1801FFAA` and the BMS answers with its own
 the Pylontech-style set, which the C Plus also accepts. In `cd=14`,
 `mppt:b_vol,b_cur` (0.1 V, 0.1 A: what the MPPT delivers into the battery) and
 `bms:b_vol,b_cur` (0.01 V, 0.1 A signed: the net battery current) are copied
-unchanged from the MPPT's status block and the BMS's frames. The C Plus BMS
+unchanged from the MPPT's status block and the BMS's frames. For about half a
+second after it reads the reply to an HTTP request, the C Plus control (V143)
+takes an MQTT message for a part of that reply and does not answer it: ask
+again. The C Plus BMS
 converts its front end's current reading with fixed constants (180 mV/32768
 per count over a 0.25 mΩ shunt, the same as the Venus D BMS); there is no
 per-unit calibration.

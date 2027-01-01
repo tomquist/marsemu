@@ -619,6 +619,16 @@ def test_jupiter_with_pv_covers_the_load():
         v.close()
 
 
+def ask_jupiter(v, topic, pubs):
+    """Ask the control for its report (cd=14), again if it does not answer: for about half a
+    second after it reads an HTTP reply, the firmware takes a message for a part of that reply."""
+    for _ in range(3):
+        v.control.mqtt_inject(topic, "cd=14")
+        v.run(3)
+        if any(p.startswith("inv:") for p in pubs):
+            return
+
+
 @pytest.mark.firmware
 def test_jupiter_c_plus_reports_mppt_and_bms_battery_current():
     """Jupiter C Plus (JPLS-8H V143) with the BMS model: the control copies the
@@ -637,8 +647,7 @@ def test_jupiter_c_plus_reports_mppt_and_bms_battery_current():
         v.run(130, until=lambda: bool(subs))
         assert subs
         v.run(20)
-        v.control.mqtt_inject(subs[0], "cd=14")
-        v.run(3)
+        ask_jupiter(v, subs[0], pubs)
         report = next(p for p in reversed(pubs) if p.startswith("inv:"))
         mppt = dict(kv.split("=", 1) for kv in report.split("mppt:")[1].split("bms:")[0].strip(",").split(","))
         bms = dict(kv.split("=", 1) for kv in report.split("bms:")[1].split(","))
@@ -671,8 +680,7 @@ def test_jupiter_c_plus_with_its_bms_firmware(bms_version):
         v.run(130, until=lambda: bool(subs))
         assert subs
         v.run(20)
-        v.control.mqtt_inject(subs[0], "cd=14")
-        v.run(3)
+        ask_jupiter(v, subs[0], pubs)
         assert 0x1801AA01 in frames and 0x1821AA01 in frames
         report = next(p for p in reversed(pubs) if p.startswith("inv:"))
         mppt = dict(kv.split("=", 1) for kv in report.split("mppt:")[1].split("bms:")[0].strip(",").split(","))
