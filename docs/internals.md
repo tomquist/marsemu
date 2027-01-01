@@ -70,7 +70,7 @@ on the N32G45x, after its manual, also down and centre-aligned counting, the
 repetition counter, DMA requests and events by software, all at the APB clock, doubled
 when the APB is divided; on the STM32 always counting up; the UARTs' baud rates follow the same
 APB clocks), timer-triggered ADC sequences (HRTIM too on the STM32G4), I2C state
-machines with pluggable slaves (on the STM32s a transfer takes no time), CAN/FDCAN,
+machines with pluggable slaves, CAN/FDCAN,
 CORDIC, flash with persistence, IWDG resets, an RTC on virtual time with alarms and wake-up timer (24-hour
 format only; sub-second alarms not modelled; on the STM32 the RTC keeps
 time whatever the prescaler). The N32G45x's RTC
@@ -81,8 +81,9 @@ The watchdog's first period counts from 0xFFF unless the firmware feeds it befor
 the start, and a new reload value counts from the next feed. It runs from the
 low-speed oscillator, 40 kHz here, which may be anything from 30 to 60 kHz on an
 N32G45x: `--lsi-hz 60000` (`Emulator(..., lsi_hz=60000)`) shows whether a firmware feeds
-it often enough on a fast one, 30000 whether its RTC copes with a slow one. The
-window watchdog is modelled on the N32G45x only.
+it often enough on a fast one, 30000 whether its RTC copes with a slow one. The STM32s' has a window
+too: fed above `IWDG_WINR` it resets, and a write to that register feeds it. The window watchdog
+counts PCLK1 / 4096 and the prescaler on all three chips.
 The backup domain (LSE and RTC settings, the backup registers) survives such a
 reset and is cleared by BDSFTRST, except for the calendar, which runs on: the
 Venus controls set the RTC up only when their backup register is empty. Register
@@ -123,6 +124,13 @@ How exact the DMA, the ADC and the serial blocks are:
   arbitration, bus errors, what a slave that was not given a NACK does to the bus, a stop that
   cuts off a byte still waiting in `DAT`, and whether `BUSY` really falls when the block is
   switched off (the manual is not clear).
+* **I2C of the STM32s** (RM0440 39.4.9, RM0360): the same for the newer block. A bit lasts what `TIMINGR` gives at the
+  kernel clock the RCC selects, plus two periods of it and the digital filter for each edge of SCL
+  (the manual says two to three); the rise and fall times and the analog filter's delay, which belong to the board, are
+  left out, so the bus is a little faster than on a device. `TXIS`, `RXNE`, `TC`, `TCR` and `STOPF` come
+  when the byte or the stop is over, and SCL is held low until the firmware reacts. An address or byte that is not acknowledged sets
+  `NACKF`, and the stop follows by itself. Not modelled: target mode, DMA (a note), 10-bit addresses (a note), SMBus,
+  PEC, time-outs, arbitration, bus errors.
 * **SPI**: a master with 8-bit frames, on the N32G45x also 16-bit ones (bit order: only the
   order of the two bytes). A receive DMA channel gets what the
   transmit side clocks in, at the end of each pass, at the rate `CTRL1.BR`
@@ -135,7 +143,7 @@ How exact the DMA, the ADC and the serial blocks are:
   when its frame ends. TXE is set while the data register (the 8-byte FIFO of the newer
   STM32 USARTs in FIFO mode) has room, TC once the line is quiet; on the N32G45x a write
   clears TC only after a read of the status that showed it. Word length, parity and stop
-  bits count for the length of a frame (parity itself is not computed). With DMA the other
+  bits count for the length of a frame. With DMA the other
   end gets the block when its last byte has left; a stopped channel still sends the
   byte it is at. A loop outside interrupt handlers that does nothing but wait for the
   byte the CPU wrote to leave runs only a few times: the CPU sleeps until then or until
@@ -145,12 +153,19 @@ How exact the DMA, the ADC and the serial blocks are:
   sets ORE, and so are, without an error, bytes that arrive while the receiver is off. With `--lenient` both wait
   instead (as with flow control); `uart.strict_rx = True` then loses the unread ones only. `uart.rx_overruns` counts the
   bytes that found the previous one unread. On the N32G45x ORE and IDLE are cleared by a read of
-  the status, then of the data. With the FIFO mode of the newer STM32 USARTs on, bytes always wait and aren't counted, as the 8-byte FIFO is
-  not modelled.
+  the status, then of the data. In the FIFO mode of the newer STM32 USARTs nine bytes
+  wait, eight in the FIFO and one in `RDR`, before one is lost; `RXFT` follows the threshold in `CR3`.
+* **Errors of a UART**: towards a module or pack whose baud rate is known, strict mode works out bit by bit what each
+  end receives when rate or format differ: the level in the middle of each of its bits, by the majority of three samples.
+  A missing stop bit sets FE, a wrong parity PE, three samples that differ NE, each with its byte as it was sampled (on the newer
+  USARTs once the byte is in `RDR`). So a small difference may pass without an error though strict mode lists it: the manual's
+  limits are for the worst case. What the other end does with a character without a stop bit is not known; here it
+  drops it. `uart.inject_break()` is a break from the other end, a zero with FE. A break the firmware asks for takes its time
+  and goes nowhere (a note). Not modelled: the N32G45x's LIN mode, `DDRE` (DMA stops on an error), mute mode,
+  auto baud rate, and the idle frame a transmitter sends first.
 * **DAC** (N32G45x): the output (DATOx) follows the holding registers, or with a trigger enabled
   the software trigger; hardware triggers (taken as immediate), noise and triangle wave are not modelled.
-* **ADC**: on the STM32s a sequence converts at once, and a continuous one is refreshed every
-  millisecond. On the N32G45x a conversion takes the time that the sampling times, the
+* **ADC** (N32G45x): a conversion takes the time that the sampling times, the
   resolution and the ADC clock give; its samples are taken at the start of the sequence (in
   continuous mode, from the second delivery on, when the results come; a batch repeats one
   set of samples) and all results (with one ENDCA) come at its end. A continuous sequence shorter than 1 ms (strict
@@ -164,16 +179,37 @@ How exact the DMA, the ADC and the serial blocks are:
   discontinuous, automatic injected and dual mode (in `unmodelled()`) are not
   modelled. As the manual does not say: a start during a conversion is lost (assumed), and
   without scan mode the first channel of the sequence converts (shipped firmware relies on it).
-  The STM32 ADCs raise no interrupts and have no watchdog; the G4's
-  are triggered by a timer's TRGO or the HRTIM.
+* **ADC of the STM32s** (RM0440 21.4, RM0360 12): a conversion takes its sampling time and the successive approximation of
+  the resolution, times the oversampling ratio, and starts two to three ADC clocks after its trigger. Each channel is sampled when its
+  conversion begins if an interrupt waits for conversions or nobody fetches the results by DMA; with DMA a
+  sequence is sampled at its start and delivered at its end. A continuous sequence is delivered several at a time as on
+  the N32G45x (not past the half or the end of a DMA buffer whose channel interrupts). A sequence whose DMA channel interrupts nobody is delivered together with that
+  of another ADC that ends up to 5 µs later, which saves the emulator a stop in every switching period. `EOC`, `EOS`, `OVR`,
+  the injected group's flags and the three analog watchdogs interrupt. A trigger during a conversion is ignored, as RM0440 21.4.18 says; the strict
+  mode notes it. An injected start breaks off a regular conversion, which starts again afterwards. Discontinuous, automatic injected
+  and delayed (`AUTDLY`) mode work. `EOSMP` comes with the result, not before it. Not modelled: dual mode, gain compensation,
+  bulb and triggered sampling, oversampling with one trigger per conversion (notes), the queue of injected sequences (`JSQR`
+  counts at once), and triggers other than a timer's TRGO or the HRTIM's first four; on the F0 no trigger but software.
+* **HRTIM** (STM32G4, RM0440 chapter 28): the master and timers A to F count their periods, up or up and down; compare
+  events, roll-overs and the repetition counter raise their interrupts and ADC triggers at their time. A new period
+  or compare value counts from the next period (without the preload it would count at once), and the plant models take the
+  compare values as they are written, so up to a period earlier than the outputs would. Not modelled: the outputs' waveforms,
+  captures, burst mode, the post-scaler of the ADC triggers and triggers 5 to 10.
 * **Comparators, DAC and HRTIM faults** (STM32G4, after RM0440): COMP1 to 7 compare a pin that a
-  board model drives with a DAC channel, and pass edges on to EXTI and to the HRTIM's fault inputs.
+  board model drives with a DAC channel, with their hysteresis (the datasheet's typical 9 mV per step, at a
+  VREF+ of 3.0 V), and pass edges on to EXTI and to the HRTIM's fault inputs and external events.
+  An external event resets the outputs that name it, level or edge, for the rest of the switching period: on the inverter
+  boards of the Venus D, E 3.0 and C/E that is the cycle-by-cycle limit of the bridge current. The plant models know the mean current of a
+  period, not its ripple, so the mean is held at the threshold, and the real limit acts earlier. The firmware sets the thresholds; what the
+  two pins measure is concluded from them (`plant/protection.py`).
   An HRTIM fault switches the outputs off that enable it and
   leaves them off until the firmware enables them again, which works only once the fault is over.
   Locked comparators and fault inputs keep their configuration until a reset.
   Not modelled: VREFINT and pins as the comparators' inverting input (strict mode notes it),
-  hysteresis, blanking, the fault inputs' filters and pins, the DAC's hardware
-  triggers and waves, external events (a cycle-by-cycle current limit), delays.
+  blanking, the fault inputs' filters and pins, the DAC's hardware
+  triggers and waves, the external events' filters, blanking windows and other effects (setting outputs, captures: notes), delays. No
+  shipped image uses them, except the blanking of fault input 5 on the Venus E Mini's inverter, which does nothing as its
+  window belongs to a timer that stands still.
 * **Analog pins** read 0 in the input register on the STM32s, whatever drives them (RM0440 9.3.12).
 
 Anything not modelled is a plain register file. Busy-wait loops on such
@@ -246,10 +282,10 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   its interrupts need EXTI lines 17 and 20. Listed is a calendar that is read and 0.25 s later
   still has no clock, or seconds that are more than 3 % off.
 * *watchdog*: prescaler and reload value need the key 0x5555 and the last write to be done.
-* *power*: WFI or WFE with SLEEPDEEP set (it only sleeps here).
+* *power*: STANDBY, that is WFI or WFE with SLEEPDEEP and `PWR_CTRL.PDS` set (it only sleeps here).
 * *serial ports*: sending needs the transmitter on, and until the last byte has left; a
   baud rate that is 3.33 % (3.75 % with a whole divider) or more off the module's 115200 or the
-  extension packs' 9600, 9 data bits or parity towards them, and a divider below 1 give garbage;
+  extension packs' 9600, 9 data bits or parity towards them, and a divider below 1: what arrives is what the bits give;
   a baud rate changed while the port is on is a note; bytes nobody reads
   in time are lost (`strict_rx`; only a note while a flash operation holds the CPU, as
   shipped firmware loses some then), and so are those that arrive while the receiver is off.
@@ -294,10 +330,10 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
 
 An empty list is no proof that a firmware works on a device. Not covered: the time
 instructions take, the MPU, DMA to a peripheral without a clock, the clocks and set-up of the external memory
-and the QSPI window, pin multiplexing, the low-power modes, the
+and the QSPI window, pin multiplexing, the
 front end's open-wire detection and ship mode, what holds its CTL, CHGD, DSGD and ALARM pins on the
 B2500's board, a slave that holds SDA low after
-a transfer the MCU broke off, the format of what a UART receives (parity, framing and noise errors), a UART's
+a transfer the MCU broke off, a UART's
 transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
 everything the plant models simplify. On
 a whole device the battery, inverter and DC/DC boards are as strict as the control board, and the list names the board
@@ -588,13 +624,17 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
   warning each in the log: a store or an erase while the flash is locked, a store without
   the program bit or of the wrong size, or over a cell that was not erased (a wild pointer,
   usually). The rules are from the manuals of the chips.
-* N32G45x: the low-power modes (STOP, STANDBY) are plain sleep; the LSE is ready at
+* N32G45x: STOP0 and STOP2 end with an interrupt of the EXTI (pins, RTC) or the independent watchdog, and every other one is
+  held off. STOP2 loses the SRAM but for its last 16 KB and the registers of most blocks. Afterwards the RCC shows the
+  HSI as system clock, but the emulator's time keeps the rate it had, and a wake-up takes no time. The BMS images power down
+  this way and reset themselves when they wake. What the blocks without a clock would have done meanwhile still
+  happens in their registers. STANDBY is plain sleep, and so are STOP and STANDBY of the STM32s, which no shipped image enters.
+* N32G45x: the LSE is ready at
   once (2 s on a device); the LSI cannot be measured with TIM5; a pin's own output or
   pull makes no EXTI edge; SAC, RNGC and the comparators' filter have no model; code
   rewritten through one address of the SRAM (0x10000000 is a second one) may run on
   unchanged at the other. How long IWDG_STS shows an update, and which RTC registers
   the keys protect, is not in the manual.
-* The window watchdog of the STM32 is a register file.
 * GDB single-steps in thread context; exceptions taken while stopped are
   delivered on the next continue.
 

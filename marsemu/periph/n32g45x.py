@@ -852,11 +852,49 @@ class UartDevice:
         raise NotImplementedError
 
 
+PE, FE, NE = 1, 2, 4
+
+
+def receive(line: List[int], step: float, bits: int, parity: Optional[int] = None, one_sample: bool = False) -> List[int]:
+    """What a UART makes of ``line``, the levels of a serial line for half a bit each, idle behind them; a bit
+    of the receiver lasts ``step`` of the sender's.  Characters of ``bits`` bits, with a parity (even 0, odd 1) as the
+    last one; PE, FE and NE are bits 9 to 11.  As the manuals have it (N32G45x, 23.4.3; RM0440, 40.5.6): a start bit
+    from a falling edge, each bit the majority of samples 8 to 10 of 16, and noise if those differ."""
+    def level(t):
+        i = int(t * 2)
+        return line[i] if i < len(line) else 1
+
+    def sample(t0, n):
+        got = [level(t0 + (n + (k - 0.5) / 16) * step) for k in ((9,) if one_sample else (8, 9, 10))]
+        return int(sum(got) * 2 > len(got)), len(set(got)) > 1
+    out, i = [], 0
+    while True:
+        while i < len(line) and (line[i] or i and not line[i - 1]):
+            i += 1
+        if i >= len(line):
+            return out
+        t0 = i / 2
+        start, noise = sample(t0, 0)
+        if start:                               # a spike
+            i += 1
+            continue
+        v = 0
+        for n in range(bits):
+            b, bad = sample(t0, n + 1)
+            v, noise = v | b << n, noise or bad
+        stop, bad = sample(t0, bits + 1)
+        err = (0 if stop else FE) | (NE if noise or bad else 0)
+        if parity is not None and bin(v).count("1") & 1 != parity:
+            err |= PE
+        out.append(v | err << 9)
+        i = int((t0 + (bits + 1.5) * step) * 2) + 1      # the next start: an edge after the stop bit's samples
+
+
 class Usart(Base):
     """USART with an STM32F1-style register file (N32G45x).  Subclasses
     change the offsets/bits for the newer STM32 USART (ISR/ICR/RDR/TDR)."""
 
-    O_STS, O_RDR, O_TDR, O_BRR, O_CR1, O_CR3 = 0x00, 0x04, 0x04, 0x08, 0x0C, 0x14
+    O_STS, O_RDR, O_TDR, O_BRR, O_CR1, O_CR2, O_CR3 = 0x00, 0x04, 0x04, 0x08, 0x0C, 0x10, 0x14
     CR1_UE, CR1_RE = 1 << 13, 1 << 2
     STS_RESET = 0xC0
     DMA_REG = 0x04          # the data register: the one DMA transfers are modelled for
@@ -865,7 +903,10 @@ class Usart(Base):
 
     def __init__(self, machine, name, base):
         self.device: Optional[UartDevice] = None
+        #: what comes over the line: bytes, with PE, FE and NE in bits 9 to 11
         self.rx: deque = deque()
+        #: characters received behind the one in the data register (a receive FIFO)
+        self._fifo: deque = deque()
         self.rx_event = None
         self.idle_event = None
         self.tx_listeners: List[Callable[[bytes], None]] = []
@@ -912,6 +953,7 @@ class Usart(Base):
         self._tx_hold.clear()
         self._polled = (0, None, 0, None, 0)
         self.rx.clear()
+        self._fifo.clear()
         self.dma_rx = None
 
     @property
@@ -952,6 +994,7 @@ class Usart(Base):
         c1 = self.regs.get(self.O_CR1, 0)
         on = bool((sts & 0x80 and c1 & 0x80) or (sts & 0x40 and c1 & 0x40) or
                   (sts & 0x20 and c1 & 0x20) or (sts & 0x10 and c1 & 0x10) or (sts & 0x08 and c1 & 0x20) or
+                  (sts & PE and c1 & 0x100) or
                   (sts & 0x0E and self.regs.get(self.O_CR3, 0) & 0x41 == 0x41))      # ERRIEN with DMARXEN
         return {self.name: on}
 
@@ -968,6 +1011,8 @@ class Usart(Base):
             # read of the status register that showed them (F1-style parts)
             self._clr(self.RXNE | self._seen & 0x1F)
             self._seen &= ~0x1F
+            if self._fifo:
+                self._to_data(self._fifo.popleft())
             self._schedule_rx()
             return v
         if off == self.O_STS:
@@ -1014,6 +1059,8 @@ class Usart(Base):
             self._seen &= self.regs[self.O_STS]
             return
         old = self.regs.get(off, 0)
+        if off == self.O_CR1 and self.O_TDR == self.O_RDR and v & ~old & 1:             # SDBRK
+            self._send_break(lambda: self.regs.__setitem__(off, self.regs.get(off, 0) & ~1))
         if off == self.O_BRR and v != old and self.m.strict and self.regs.get(self.O_CR1, 0) & self.CR1_UE:
             self.m.violation("uart", self.name + " brcf", f"{self.name}: baud rate changed while it is enabled; the "
                              "manual contradicts itself on whether that takes effect", note=True)
@@ -1054,25 +1101,75 @@ class Usart(Base):
         self._cut = False
         return data
 
-    def _line(self, data: bytes) -> bytes:
-        """``data`` as it arrives over a line whose ends may have different baud rates."""
-        if not self.m.strict:
-            return data
+    def _format(self):
+        """Data bits of a character with its parity bit, and the parity (see :func:`receive`)."""
+        c1 = self.regs.get(self.O_CR1, 0)
+        return int(self.frame_bits() - self.STOP_BITS[self.regs.get(self.O_CR2, 0) >> 12 & 3]) - 1, \
+            c1 >> 9 & 1 if c1 & 0x400 else None
+
+    def tolerance(self) -> float:
+        """How far the other end's baud rate may be off, by the manual, if noise counts as an error."""
+        return 0.0333 if self.regs.get(self.O_BRR, 0) & 15 else 0.0375
+
+    def _one_sample(self) -> bool:
+        return False
+
+    def _same_line(self) -> bool:
+        """Whether both ends of the line have the same baud rate and format, as far as known."""
         brr = self.regs.get(self.O_BRR, 0)
         baud = self.baud() if brr >= 16 else 0      # the smallest divider is 1
         if baud:
             if not self.line_baud:
-                return data
-            # what a receiver tolerates that takes noise for an error, with 8 data bits
-            if abs(baud / self.line_baud - 1) < (0.0333 if brr & 15 else 0.0375):
-                if not self.regs.get(self.O_CR1, 0) & 0x1400:
-                    return data
+                return True
+            if abs(baud / self.line_baud - 1) < self.tolerance():
+                if self._format() == (8, None):
+                    return True
                 self.m.violation("uart", self.name + " format", f"{self.name} uses 9 data bits or a parity bit, what is "
                                  "connected to it 8 data bits without parity")
-                return bytes(b ^ 0xA5 for b in data)
+                return False
         self.m.violation("uart", self.name + " baud", f"{self.name} runs at {baud} baud, what is connected to it at "
                          f"{self.line_baud}" if baud else f"{self.name} is used without a baud rate")
-        return bytes(b ^ 0xA5 for b in data)        # some garbage
+        return False
+
+    def _bit_ratio(self) -> float:
+        """How long a bit here is, in bits of the other end."""
+        return (self.line_baud or 115200) / self.baud()
+
+    def _hear(self, data: bytes) -> List[int]:
+        """Strict mode: ``data`` of the other end (8 data bits, 1 stop bit) as it is received here."""
+        if self._same_line():
+            return list(data)
+        if self.regs.get(self.O_BRR, 0) < 16:
+            return []                               # no clock for the receiver
+        line: List[int] = []
+        for b in data:
+            line += [0, 0] + [b >> n // 2 & 1 for n in range(16)] + [1, 1]
+        return receive(line, self._bit_ratio(), *self._format(), self._one_sample())
+
+    def _line(self, data: bytes) -> bytes:
+        """Strict mode: ``data`` sent here as the other end receives it.  What that one does with a
+        character without a stop bit is not known: here it drops it."""
+        if self._same_line():
+            return data
+        if self.regs.get(self.O_BRR, 0) < 16:
+            return b""
+        bits, parity = self._format()
+        mask = (1 << bits - (parity is not None)) - 1
+        stop = [1] * int(2 * self.STOP_BITS[self.regs.get(self.O_CR2, 0) >> 12 & 3])
+        line = []
+        for b in data:
+            b &= mask
+            if parity is not None:
+                b |= (bin(b).count("1") + parity & 1) << bits - 1
+            line += [0, 0] + [b >> n // 2 & 1 for n in range(2 * bits)] + stop
+        return bytes(c & 0xFF for c in receive(line, 1 / self._bit_ratio(), 8) if not c >> 9 & FE)
+
+    def _send_break(self, done) -> None:
+        """A break is requested: ``done`` when it is over.  Who is on the other end does not see it."""
+        self.m.clock.after(self.byte_cycles(), done, self.name + "-break")
+        if self.m.strict:
+            self.m.violation("unmodelled", self.name + " break", f"{self.name}: a break is not passed on to the other end",
+                             note=True)
 
     def _tx_off(self) -> bool:
         """Strict mode: the firmware sends while its transmitter is off."""
@@ -1149,8 +1246,14 @@ class Usart(Base):
             return                          # nobody hears them
         if not self.rx:
             self._held = False
-        self.rx.extend(self._line(data))
+        self.rx.extend(self._hear(data) if self.m.strict else data)
         self._schedule_rx()
+
+    def inject_break(self) -> None:
+        """The other end holds the line low for more than a frame: a zero with a framing error."""
+        if not self.m.strict or self._listening():
+            self.rx.append(FE << 9)
+            self._schedule_rx()
 
     def _listening(self) -> bool:
         gate = self.m.bus.gate
@@ -1160,9 +1263,9 @@ class Usart(Base):
         c1 = self.regs.get(self.O_CR1, 0)
         return bool(c1 & self.CR1_UE) and bool(c1 & self.CR1_RE)
 
-    def rx_fifo(self) -> bool:
-        """Whether a receive FIFO takes bytes beyond the first (only on newer STM32 USARTs)."""
-        return False
+    def rx_depth(self) -> int:
+        """Characters that wait to be read before one is lost: more than one only with the FIFO of newer USARTs."""
+        return 1
 
     def _schedule_rx(self) -> None:
         if self.rx and self.rx_event is None and self.rx_enabled():
@@ -1177,10 +1280,11 @@ class Usart(Base):
         dma = self.dma_rx if (self.regs.get(self.O_CR3, 0) & self.CR3_DMAR) else None
         if dma is not None and dma.active() and (dma.ndtx or self.O_RDR != self.O_TDR):
             b = self.rx.popleft()
-            dma.push(b)
+            self._set(b >> 9)                   # before the DMA: who it tells may look
+            dma.push(b & 0xFF)
             self.rx_total += 1
         else:
-            unread = self.regs.get(self.O_STS, 0) & self.RXNE and not self.rx_fifo()
+            unread = self.regs.get(self.O_STS, 0) & self.RXNE and len(self._fifo) + 1 >= self.rx_depth()
             if unread and not self._held:
                 self.rx_overruns += 1
                 if self.m.strict:
@@ -1188,7 +1292,7 @@ class Usart(Base):
                     excuse = ", during a flash operation" if self.m.flash_held(self.byte_cycles()) else self._loss_excuse()
                     self.m.violation("uart", f"{self.name} overrun{excuse}", f"{self.name} lost received bytes that "
                                      "were not read in time" + excuse, note=bool(excuse))
-            if self.regs.get(self.O_STS, 0) & self.RXNE and not (unread and self.strict_rx):
+            if unread and not self.strict_rx:
                 # previous byte not consumed: hold the line (flow control)
                 self._held = True
                 self.rx_event = self.m.clock.after(self.byte_cycles(), self._rx_byte, self.name + "-rx")
@@ -1196,11 +1300,13 @@ class Usart(Base):
             self._held = False
             b = self.rx.popleft()
             if unread:
-                self._set(self.ORE)
+                self._overrun(b)
             else:
                 self.rx_total += 1
-                self.regs[self.O_RDR] = b
-                self._set(self.RXNE)
+                if self.regs.get(self.O_STS, 0) & self.RXNE:
+                    self._fifo.append(b)
+                else:
+                    self._to_data(b)
         if self.rx:
             self.rx_event = self.m.clock.after(self.byte_cycles(), self._rx_byte, self.name + "-rx")
         else:
@@ -1208,6 +1314,15 @@ class Usart(Base):
                 self.idle_event.cancel()
             self.idle_event = self.m.clock.after(self.byte_cycles(), self._idle, self.name + "-idle")
         self.update_irq()
+
+    def _to_data(self, b: int) -> None:
+        """A received character moves to the data register, and its errors to the status."""
+        self.regs[self.O_RDR] = b & 0x1FF
+        self._set(self.RXNE | b >> 9)
+
+    def _overrun(self, b: int) -> None:
+        """``b`` is received while there is no room: lost."""
+        self._set(self.ORE)
 
     def _loss_excuse(self) -> str:
         """Strict mode: why the loss of a byte is only a note, if it is."""
@@ -3133,7 +3248,74 @@ class I2cEeprom(I2cDevice):
             self.dirty = False
 
 
-class I2c(Base):
+class BusPoll:
+    """Loops that poll an I2C block while something is on its bus (:attr:`_ev`)."""
+
+    def _forget_loops(self) -> None:
+        self._polled: dict = {}     # polling loops: as in _loops -> what the last turn looked like
+        self._tries = 0
+        self._loops: dict = {}      # recognised ones: (register, status, SP, LR, PC) -> (cycles, counters)
+
+    def _wait_polled(self, off: int) -> None:
+        """A loop that does nothing but wait for the bus need not run (see
+        :meth:`Usart._wait_polled`): three turns a few instructions apart that find
+        the same status, in a handler too.  Its time-out counts down in registers or
+        in RAM near an address that a register holds, the way the vendors' code does
+        it; one that cannot be seen does not run out.  On the chip a turn takes longer than the
+        one cycle per instruction here: twice that and an APB access (an estimate)."""
+        m = self.m
+        if not m.running:
+            return
+        # what a loop may look at, whichever register it reads now
+        s = tuple([self.regs.get(o, 0) for o in self.POLLED])
+        now, regs = m.now(), m.rr_many(ALL_REGS)
+        call = (off, s, *regs[13:])                     # with SP, LR and PC
+        loop, last = self._loops.get(call), self._polled.get(call)
+        if loop is None:
+            if self._tries > 40:
+                return
+            self._tries += 1
+        step = now - last[0] if last is not None else 0
+        if step > 200:
+            step = 0
+        if loop is not None:                            # seen before: it waits with this status
+            ram = {a: m.r32(a) for a in loop[2]}
+        else:
+            ram = self._ram_near(regs) if step else {}
+        self._polled[call] = now, regs, step, ram
+        if not step:
+            return
+        if loop is None:
+            if step != last[2]:
+                return
+            if len(self._loops) > 100:
+                self._loops.clear()
+            self._loops[call] = loop = (
+                step, tuple(i for i in range(13) if last[1][i] - regs[i] == 1),
+                tuple(a for a, w in ram.items() if last[3].get(a, w) - w == 1))
+        # The place alone doesn't tell: a shared function may wait for a flag that is there
+        # already, or for a caller that counts elsewhere.  So the turn before has to fit.
+        known, counters, words = loop
+        if step != known or any(last[1][i] - regs[i] != 1 for i in counters) \
+                or any(last[3].get(a, 0) - ram[a] != 1 for a in words):
+            return
+        period = 2 * step + 3 * m.clock.hz // self.pclk()
+        turns = -(-(self._ev.when - now) // period)
+        if turns > 2:
+            left = min([regs[i] for i in counters] + [ram[a] for a in words], default=1 << 32)
+            m.skip_loop(period, min(turns, left - 2), counters, words)
+
+    def _ram_near(self, regs) -> Dict[int, int]:
+        """The words of RAM that a loop may keep its counter in: behind the registers' addresses."""
+        ram = {}
+        for i, r in enumerate(regs[:14]):
+            n = 32 if i == 13 else 8
+            if not r & 3 and self.m.is_ram(r, 4 * n):
+                ram.update(zip(range(r, r + 4 * n, 4), struct.unpack(f"<{n}I", self.m.read(r, 4 * n))))
+        return ram
+
+
+class I2c(BusPoll, Base):
     """I2C master, 7-bit addresses.  Each start, stop and byte takes its time on
     the bus and raises its flags at the end; an access from outside the running CPU
     (a debugger, a test) finds them at once, and one received byte at a time."""
@@ -3144,7 +3326,7 @@ class I2c(Base):
     EN, START, STOP, ACKEN, ACKPOS, SWRESET = 1, 1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 15
     DMAEN, DMALAST = 1 << 11, 1 << 12
     STARTBF, ADDRF, BSF, RXDATNE, TXDATE, ACKFAIL = 0x01, 0x02, 0x04, 0x40, 0x80, 0x400
-    DMA_REG = DAT
+    DMA_REG, POLLED = DAT, (STS1, STS2, CTRL1)
 
     def __init__(self, machine, name, base):
         self.devices: Dict[int, I2cDevice] = {}
@@ -3179,9 +3361,7 @@ class I2c(Base):
         self._ack_next = False      # ACKEN when the byte on the bus began, for ACKPOS
         self._acks = False          # ACKEN was set since the block is on
         self._seen = 0              # STS1 when it was last read
-        self._polled: dict = {}     # polling loops: as in _loops -> what the last turn looked like
-        self._tries = 0
-        self._loops: dict = {}      # recognised ones: (register, status, SP, LR, PC) -> (cycles, counters)
+        self._forget_loops()
 
     def pclk(self) -> int:
         """The block's APB clock, from the RCC prescalers."""
@@ -3495,65 +3675,6 @@ class I2c(Base):
         if ch.paddr == self.base + self.DAT:
             self.dma_rx = ch
             self._go()
-
-    # -- polling -----------------------------------------------------------
-    def _wait_polled(self, off: int) -> None:
-        """A loop that does nothing but wait for the bus need not run (see
-        :meth:`Usart._wait_polled`): three turns a few instructions apart that find
-        the same status, in a handler too.  Its time-out counts down in registers or
-        in RAM near an address that a register holds, the way the vendors' code does
-        it; one that cannot be seen does not run out.  On the chip a turn takes longer than the
-        one cycle per instruction here: twice that and an APB access (an estimate)."""
-        m = self.m
-        if not m.running:
-            return
-        # what a loop may look at, whichever register it reads now
-        s = self.regs.get(self.STS1, 0), self.regs.get(self.STS2, 0), self.regs.get(self.CTRL1, 0)
-        now, regs = m.now(), m.rr_many(ALL_REGS)
-        call = (off, s, *regs[13:])                     # with SP, LR and PC
-        loop, last = self._loops.get(call), self._polled.get(call)
-        if loop is None:
-            if self._tries > 40:
-                return
-            self._tries += 1
-        step = now - last[0] if last is not None else 0
-        if step > 200:
-            step = 0
-        if loop is not None:                            # seen before: it waits with this status
-            ram = {a: m.r32(a) for a in loop[2]}
-        else:
-            ram = self._ram_near(regs) if step else {}
-        self._polled[call] = now, regs, step, ram
-        if not step:
-            return
-        if loop is None:
-            if step != last[2]:
-                return
-            if len(self._loops) > 100:
-                self._loops.clear()
-            self._loops[call] = loop = (
-                step, tuple(i for i in range(13) if last[1][i] - regs[i] == 1),
-                tuple(a for a, w in ram.items() if last[3].get(a, w) - w == 1))
-        # The place alone doesn't tell: a shared function may wait for a flag that is there
-        # already, or for a caller that counts elsewhere.  So the turn before has to fit.
-        known, counters, words = loop
-        if step != known or any(last[1][i] - regs[i] != 1 for i in counters) \
-                or any(last[3].get(a, 0) - ram[a] != 1 for a in words):
-            return
-        period = 2 * step + 3 * m.clock.hz // self.pclk()
-        turns = -(-(self._ev.when - now) // period)
-        if turns > 2:
-            left = min([regs[i] for i in counters] + [ram[a] for a in words], default=1 << 32)
-            m.skip_loop(period, min(turns, left - 2), counters, words)
-
-    def _ram_near(self, regs) -> Dict[int, int]:
-        """The words of RAM that a loop may keep its counter in: behind the registers' addresses."""
-        ram = {}
-        for i, r in enumerate(regs[:14]):
-            n = 32 if i == 13 else 8
-            if not r & 3 and self.m.is_ram(r, 4 * n):
-                ram.update(zip(range(r, r + 4 * n, 4), struct.unpack(f"<{n}I", self.m.read(r, 4 * n))))
-        return ram
 
 
 # --------------------------------------------------------------------------- SPI
@@ -4549,16 +4670,16 @@ class Bkp(Base):
 
 
 class Wwdg(Base):
-    """Window watchdog.  The STM32 builds have only its registers (``MODELLED``)."""
+    """Window watchdog (17.3; RM0440, chapter 36; RM0360, chapter 20)."""
 
-    MODELLED = True
+    #: where the prescaler is in CFG, and how wide
+    TIMERB, TIMERB_MASK = 7, 3
 
     def __init__(self, machine, name, base, **kw):
         self.enabled = True  # can be disabled from the CLI
         self.ev = None
         super().__init__(machine, name, base, **kw)
-        if self.MODELLED:
-            self.register_levels()
+        self.register_levels()
 
     def reset(self):
         super().reset()
@@ -4571,15 +4692,18 @@ class Wwdg(Base):
 
     @property
     def started(self) -> bool:
-        return self.MODELLED and bool(self.regs.get(0x00, 0) & 0x80)
+        return bool(self.regs.get(0x00, 0) & 0x80)
 
     def level(self):
         return {"WWDG": bool(self.regs.get(0x08, 0) & 1 and self.regs.get(0x04, 0) & 0x200)}
 
     def _tick(self) -> int:
-        """Core cycles per count: PCLK1 / 4096 / (1, 2, 4 or 8)."""
+        """Core cycles per count: PCLK1 / 4096 / a power of 2."""
+        return (4096 << (self.regs.get(0x04, 0) >> self.TIMERB & self.TIMERB_MASK)) * self._apb_div()
+
+    def _apb_div(self) -> int:
         ppre = self.m.bus.get("RCC").regs.get(0x04, 0) >> 8 & 7
-        return (4096 << (self.regs.get(0x04, 0) >> 7 & 3)) * (1 if ppre < 4 else 2 << ppre - 4)
+        return 1 if ppre < 4 else 2 << ppre - 4
 
     def _count(self) -> int:
         """It counts down, and on from 0x7F, also while the watchdog is off."""
@@ -4612,14 +4736,12 @@ class Wwdg(Base):
             self.m.request_reset("WWDG")
 
     def read32(self, off):
-        if off == 0x00 and self.MODELLED:
+        if off == 0x00:
             return self.regs[0x00] & 0x80 | self._count()
         return self.regs.get(off, 0)
 
     def write32(self, off, v):
-        if not self.MODELLED:
-            self.regs[off] = v
-        elif off == 0x00:
+        if off == 0x00:
             early = self.started and self._count() > self.regs.get(0x04, 0) & 0x7F
             self.regs[0x00] = self.regs.get(0x00, 0) & 0x80 | v & 0x80      # ACTB stays until a reset
             self._set(v & 0x7F)
@@ -4627,7 +4749,7 @@ class Wwdg(Base):
                 self._expire()
         elif off == 0x04:
             count = self._count()
-            self.regs[0x04] = v & 0x3FF | self.regs.get(0x04, 0) & 0x200    # and so does EWINT
+            self.regs[0x04] = v & (0x27F | self.TIMERB_MASK << self.TIMERB) | self.regs.get(0x04, 0) & 0x200    # and so does EWINT
             self._set(count)
             self.update_irq()
         elif off == 0x08:

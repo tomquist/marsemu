@@ -21,6 +21,8 @@ the HRTIM/ADC/DMA set-up is identical in V154):
 * LLC: timer D (~104 kHz, soft start ramps its period 5700 -> 6550) resets
   timers C (HV side), E and F (battery side); timer D's compare interrupt
   rewrites their compares (0xFFFF = off).
+* Bridge current limit: comparators 1 and 4 reset the outputs of timers A and B
+  for the rest of a period (:class:`~marsemu.plant.protection.BridgeLimit`).
 * Grid zero crossings: a comparator into TIM20 channel 1 (1 MHz, both
   edges) measures the grid frequency the PLL is checked against.
 * Relays: PD3 grid relay (closed at a zero crossing once the grid is good),
@@ -62,7 +64,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from .node import BatteryNode
-from .protection import TripFaults, TripLatch
+from .protection import BridgeLimit, TripFaults, TripLatch
 
 log = logging.getLogger(__name__)
 
@@ -137,6 +139,7 @@ class PowerStage(TripFaults):
         self.latch = TripLatch(m.bus, FAULT_INPUTS, FAULT_LATCH_OK, FAULT_RESET)
         # COMP3 is the zero-crossing detector, see _on_trigger
         m.bus.get("COMP").elsewhere.add(3)
+        self.limit = BridgeLimit(m, 0xF)
         # PD2: board variant strap, read once at boot
         self.gpio["D"].set_input(2, 1 if self.spec.variant else 0)
         self._gain_i = I_GRID_PER_COUNT if self.spec.variant else I_GRID_PER_COUNT_V0
@@ -237,7 +240,14 @@ class PowerStage(TripFaults):
         self.v_inv = v_inv
         relay = self._gpio_d.pin_out(3)
         if relay and bridge:
+            i0 = i
             i += (v_inv - v_grid - s.r_ohm * i) * ts / s.l_h
+            limit = self.limit.apply(i, self._gain_i)
+            if limit is not None:
+                # both legs are off for the rest of the period: the diodes put the bus against the current
+                v_cut = (limit - i0) * s.l_h / ts + v_grid + s.r_ohm * i0
+                v_inv = self.v_inv = max(v_cut, -vbus) if i > 0 else min(v_cut, vbus)
+                i = i0 + (v_inv - v_grid - s.r_ohm * i0) * ts / s.l_h
         else:
             i = 0.0
         self.i = i
@@ -287,7 +297,7 @@ class PowerStage(TripFaults):
         return {"ac_w": round(self.p_ac_avg, 1), "bat_w": round(self.p_bat_avg, 1), "vbus": round(self.vbus, 1),
                 "relay": self.relay_closed(), "bridge": self.bridge_on(), "llc": self.llc_on(),
                 "bypass": self.bypass_closed(), "i_peak_a": round(abs(self.i), 2),
-                "protection": self.latch.status()}
+                "limited": self.limit.cuts, "protection": self.latch.status()}
 
 
 class VenusCE:

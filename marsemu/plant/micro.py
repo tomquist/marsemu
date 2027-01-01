@@ -39,7 +39,7 @@ NTC MPPT / DC-DC       ADC2 IN12     the firmware's table 1
 ADC1, 3, 4 and 5 convert on HRTIM ADC trigger 1 (master compare 1, once per
 master period: 28 kHz) into DMA1 channels 1, 3, 4, 5; ADC1's transfer
 complete interrupt runs the control loop.  ADC2 converts continuously
-(64x oversampling) into DMA1 channel 2.
+into DMA1 channel 2.
 
 =====================  ===========================================================
 output                 here
@@ -59,6 +59,8 @@ fault latch reset      PB3 (high until PB1 reads 1)
 battery aux supply     PD2
 status LED             PA10
 EEPROM write protect   PC12 (low while writing)
+bridge current limit   PA1 and PB0: comparators 1 and 4 cut a period short, see
+                       :class:`~marsemu.plant.protection.BridgeLimit`
 hardware protection    PB1: the protection latch's status, 1 = no fault (the
                        standby state checks it before every start); PC2/PE7 (grid
                        over-current), PE10 (bus over-voltage), PA4 (battery
@@ -95,7 +97,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
 from .cosim import EmulatorCanNode
-from .protection import TripFaults, TripLatch
+from .protection import BridgeLimit, TripFaults, TripLatch
 from .remote import RemoteMcu
 
 log = logging.getLogger(__name__)
@@ -335,6 +337,7 @@ class MicroPlant(TripFaults):
         self.latch = TripLatch(bus, FAULT_INPUTS, FAULT_LATCH_OK, FAULT_RESET, self._latch_changed)
         #: COMP3 is the zero-crossing detector, see _on_trigger
         bus.get("COMP").elsewhere.add(3)
+        self.limit = BridgeLimit(m, 0x003)
         self.llc = Llc(self.hrtim, self.spec)
         self.hrtim.units["B"].divider = llc_irq_divider
         # state
@@ -479,7 +482,15 @@ class MicroPlant(TripFaults):
         if self.bridge_on() and vbus > 1.0:
             dp, dn = self.duty()
             v_br = (dp - dn) * vbus
+            i0 = i
             i += (v_br - v_node - s.r_ohm * i) * ts / s.l_h
+            limit = self.limit.apply(i, self.io.grid_a_per_count)
+            if limit is not None:
+                # leg A is off for the rest of the period: the current goes on through the other
+                # leg and a diode, without the bus (not below that: then the grid drives it)
+                v_cut = (limit - i0) * s.l_h / ts + v_node + s.r_ohm * i0
+                v_br = max(v_cut, min(v_br, 0.0)) if i > 0 else min(v_cut, max(v_br, 0.0))
+                i = i0 + (v_br - v_node - s.r_ohm * i0) * ts / s.l_h
         else:
             # switches off: the body diodes rectify the node into the bus once its
             # voltage exceeds the bus; otherwise they block and the inductor's
@@ -549,7 +560,7 @@ class MicroPlant(TripFaults):
                 "grid_relays": [self._pin(RELAY_GRID2), self._pin(RELAY_GRID)], "eps_relay": self._pin(RELAY_EPS),
                 "bridge": self.bridge_on(), "duty": [round(dp, 3), round(dn, 3)],
                 "llc_khz": round(self.llc.f / 1000, 1), "llc_drive": [round(x, 2) for x in self.llc.drive],
-                "i_peak_a": round(abs(self.i), 2), "protection": self.latch.status()}
+                "i_peak_a": round(abs(self.i), 2), "limited": self.limit.cuts, "protection": self.latch.status()}
 
 
 # ------------------------------------------------------------------ on a CAN bus

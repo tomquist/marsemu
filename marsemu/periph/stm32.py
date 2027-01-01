@@ -589,7 +589,7 @@ class GpioV2(n32.Gpio):
 class UsartV2(n32.Usart):
     pure_reads = (0x1C,)
 
-    O_CR1, O_CR3, O_BRR, O_STS, O_RDR, O_TDR = 0x00, 0x08, 0x0C, 0x1C, 0x24, 0x28
+    O_CR1, O_CR2, O_CR3, O_BRR, O_STS, O_RDR, O_TDR = 0x00, 0x04, 0x08, 0x0C, 0x1C, 0x24, 0x28
     CR1_UE, CR1_RE = 1 << 0, 1 << 2
     STS_RESET = 0xC0 | (1 << 21) | (1 << 22)  # TXE TC TEACK REACK
     O_ICR, O_RQR = 0x20, 0x18
@@ -633,7 +633,9 @@ class UsartV2(n32.Usart):
             return 16_000_000 if isinstance(rcc, RccG4) else 8_000_000
         return (self.pclk(), self.m.clock.hz, 0, 32_768)[sel]
 
-    RXFT, TXFT = 1 << 26, 1 << 27
+    FIFOEN, RXFF, RXFT, TXFT = 1 << 29, 1 << 24, 1 << 26, 1 << 27
+    #: characters in the receive FIFO and RDR that set RXFT, by CR3.RXFTCFG
+    RX_LEVELS = (1, 2, 4, 6, 7, 8)
     #: bits that only change while the UART is off (RM0440, 37.8; RM0360, 23.7): CR1's word length, parity,
     #: oversampling, FIFO and driver enable times, CR2's stop bits and pin swap, the baud rate, the input divider
     FIXED = {0x00: 0x33FF9600, 0x04: 0xB000, 0x0C: 0xFFFFFFFF, 0x2C: 0xF}
@@ -672,20 +674,40 @@ class UsartV2(n32.Usart):
         self.m.violation("uart", f"{self.name} overrun{self.EARLY}", f"{self.name} lost received bytes that were not read in "
                          f"time: the firmware polls for them, or did not begin to receive within {self.START_S:g} s")
 
-    def rx_fifo(self) -> bool:
-        return bool(self.regs.get(self.O_CR1, 0) & (1 << 29))
+    def _fifo_on(self) -> bool:
+        return bool(self.regs.get(self.O_CR1, 0) & self.FIFOEN)
+
+    def rx_depth(self) -> int:
+        return 9 if self._fifo_on() else 1      # the 8 of the FIFO and RDR: RXFF (RM0440, 40.8.9)
 
     def tx_depth(self) -> int:
-        return 8 if self.regs.get(self.O_CR1, 0) & (1 << 29) else 1     # FIFO mode
+        return 8 if self._fifo_on() else 1
+
+    def _one_sample(self) -> bool:
+        return bool(self.regs.get(self.O_CR3, 0) & 1 << 11)
+
+    def tolerance(self) -> float:
+        """RM0440, tables 374 and 375 (RM0360 has the same), for 8 data bits."""
+        over8, one = self.regs.get(self.O_CR1, 0) >> 15 & 1, self._one_sample()
+        if self.regs.get(self.O_BRR, 0) & 15:
+            return ((0.0333, 0.0388), (0.02, 0.03))[over8][one]
+        return ((0.0375, 0.04375), (0.025, 0.0375))[over8][one]
+
+    def _overrun(self, b: int) -> None:
+        if self.regs.get(self.O_CR3, 0) & 1 << 12:      # OVRDIS: the new one takes RDR
+            self._to_data(b)
+        else:
+            self._set(self.ORE)
 
     def _fifo_flags(self, v):
-        # FIFO mode: our receive "FIFO" holds one byte, so the RX threshold
-        # flag follows RXFNE and the TX threshold flag follows TXFNF
-        if self.regs.get(self.O_CR1, 0) & (1 << 29):
-            v &= ~(self.RXFT | self.TXFT)
-            if v & self.RXNE:
+        if self._fifo_on():
+            v &= ~(self.RXFF | self.RXFT | self.TXFT)
+            n = len(self._fifo) + 1 if v & self.RXNE else 0
+            if n >= self.RX_LEVELS[min(self.regs.get(self.O_CR3, 0) >> 25 & 7, 5)]:
                 v |= self.RXFT
-            if v & self.TXE:
+            if n >= 9:
+                v |= self.RXFF
+            if v & self.TXE:        # the TX threshold flag follows TXFNF
                 v |= self.TXFT
         return v
 
@@ -705,7 +727,12 @@ class UsartV2(n32.Usart):
             return
         if off == self.O_RQR:
             if v & (1 << 3):  # RXFRQ
+                self._fifo.clear()
                 self._clr(self.RXNE)
+                self.update_irq()
+            if v & 2 and not self.regs.get(self.O_STS, 0) & 1 << 18:        # SBKRQ: SBKF until it is sent
+                self._set(1 << 18)
+                self._send_break(lambda: self._clr(1 << 18))
             return
         if off == self.O_STS:
             return
@@ -729,8 +756,9 @@ class UsartV2(n32.Usart):
         c3 = self.regs.get(self.O_CR3, 0)
         on = bool((sts & 0x80 and c1 & 0x80) or (sts & 0x40 and c1 & 0x40) or
                   (sts & 0x20 and c1 & 0x20) or (sts & 0x10 and c1 & 0x10) or (sts & 0x08 and c1 & 0x20) or
+                  (sts & n32.PE and c1 & 0x100) or (sts & self.RXFF and c1 & 1 << 31) or
                   (sts & self.RXFT and c3 & (1 << 28)) or (sts & self.TXFT and c3 & (1 << 23)) or
-                  (sts & 0x08 and c3 & 1))
+                  (sts & 0x0E and c3 & 1))
         if self.name in self.irqs:
             irq = self.name
         else:
@@ -886,7 +914,15 @@ class DmaV1(n32.Dma):
 
 
 # --------------------------------------------------------------------------- I2C (v2)
-class I2cV2(Base):
+class I2cV2(n32.BusPoll, Base):
+    """I2C controller (RM0440, 39.4.9; RM0360, 22.4.9), 7-bit addresses.  Each start, stop and byte takes
+    its time on the bus and raises its flags at the end; an access from outside the running CPU (a debugger,
+    a test) finds them at once.  Not modelled: target mode, DMA, SMBus and PEC, time-outs, 10-bit addresses."""
+
+    TXIS, RXNE, NACKF, STOPF, TC, TCR, BUSY = 2, 4, 0x10, 0x20, 0x40, 0x80, 1 << 15
+    START, STOP = 1 << 13, 1 << 14
+    POLLED = (0x18, 0x04)
+
     def __init__(self, machine, name, base):
         self.devices: Dict[int, I2cDevice] = {}
         self.cur: Optional[I2cDevice] = None
@@ -894,12 +930,27 @@ class I2cV2(Base):
         self.left = 0
         self.unknown_seen: set = set()
         self.default_ack = True
+        self._ev = None
         super().__init__(machine, name, base)
         self.register_levels()
 
     def reset(self):
         super().reset()
-        self.regs[0x18] = 0x1  # TXE
+        self._idle()
+
+    def _idle(self) -> None:
+        """Off (CR1.PE = 0): it lets go of the bus and drops its flags."""
+        if self._ev is not None:
+            self._ev.cancel()
+        if self.cur is not None:
+            self.cur.stop()
+        self.cur, self.left = None, 0
+        self._ev = None                         # the end of what is on the bus
+        self._firing = False
+        self._shift: Optional[int] = None       # a received byte that waits for RXDR: SCL is held low
+        self.regs[0x18] = 0x1                   # TXE
+        self.regs[0x04] = self.regs.get(0x04, 0) & ~(self.START | self.STOP)
+        self._forget_loops()
 
     def level(self):
         isr = self.regs.get(0x18, 0)
@@ -915,31 +966,48 @@ class I2cV2(Base):
         self.regs[0x18] = (self.regs.get(0x18, 0) | set_) & ~clr
 
     def write32(self, off, v):
-        if off == 0x04:  # CR2
-            self.regs[0x04] = v & ~((1 << 13) | (1 << 14))
-            if v & (1 << 13):
-                self._start(v)
-            if v & (1 << 14):
-                self._stop()
-            self.update_irq()
-            return
-        if off == 0x1C:  # ICR
+        if off == 0x04:
+            self._write_cr2(v)
+        elif off == 0x18:                       # ISR: only TXE can be set, which empties TXDR
+            self._isr(set_=v & 1)
+        elif off == 0x1C:                       # ICR
             self._isr(clr=v & 0x3F38)
-            self.update_irq()
-            return
-        if off == 0x28:  # TXDR
-            if self.cur is not None and not self.reading:
-                self.cur.write(v & 0xFF)
-            self._byte_done()
-            return
-        if off == 0x00 and not v & 1:
-            self.regs[0x18] = 1
-            self.cur = None
-        if off == 0x10 and self.m.strict and self.regs.get(0x00, 0) & 1 and v != self.regs.get(off, 0):
+        elif off == 0x28:
+            self.regs[off] = v & 0xFF
+            if self.cur is not None and not self.reading and self.regs[0x18] & self.TXIS:
+                self._isr(clr=self.TXIS)
+                self._bus(9 * self._scl(), lambda: self._sent(v & 0xFF))
+        elif off == 0x10 and self.m.strict and self.regs.get(0x00, 0) & 1 and v != self.regs.get(off, 0):
             self._refuse("timing", "TIMINGR written while it is on")
             return
-        self.regs[off] = v
+        elif off not in (0x20, 0x24):           # PECR, RXDR
+            self.regs[off] = v
+            if off == 0x00:
+                if not v & 1:
+                    self._idle()
+                elif v & 0xC000 and self.m.strict:
+                    self.m.violation("unmodelled", self.name + " dma", f"{self.name}: marsemu does not model its DMA", note=True)
         self.update_irq()
+
+    def _write_cr2(self, v: int) -> None:
+        old = self.regs.get(0x04, 0)
+        self.regs[0x04] = v | old & (self.START | self.STOP)        # cleared by the hardware only
+        if v & self.START and not old & self.START:
+            if self._start(v):
+                self._isr(clr=self.TC)
+                # the start condition lasts SCLH, the address and its acknowledge nine periods
+                self._bus(self._phases()[1] + 9 * self._scl(), lambda: self._addressed(v))
+            else:
+                self.regs[0x04] &= ~self.START
+        elif v & self.STOP and not old & self.STOP:
+            if self.cur is None:
+                self.regs[0x04] &= ~self.STOP
+            elif self._ev is None or self._shift is not None:       # else when the byte is over
+                self._stop()
+        elif self.regs[0x18] & self.TCR and v >> 16 & 0xFF:         # RELOAD: the next NBYTES
+            self.left = v >> 16 & 0xFF
+            self._isr(clr=self.TCR)
+            self._next()
 
     def _refuse(self, key: str, text: str, note: bool = False) -> None:
         self.m.violation("i2c", f"{self.name} {key}", f"{self.name}: {text}", note=note)
@@ -947,8 +1015,8 @@ class I2cV2(Base):
     #: each I2C's clock selection in the G4's RCC_CCIPR and CCIPR2: register, position
     CLOCK_SEL = {"I2C1": (0x88, 12), "I2C2": (0x88, 14), "I2C3": (0x88, 16), "I2C4": (0x9C, 0)}
 
-    def bus_hz(self) -> float:
-        """Highest frequency of SCL by TIMINGR: without the rise times and what synchronises the pins."""
+    def kernel_hz(self) -> float:
+        """I2CCLK."""
         rcc = self.m.bus.peripherals.get("RCC")
         clk = float(self.m.clock.hz)
         if isinstance(rcc, RccG4):
@@ -959,29 +1027,65 @@ class I2cV2(Base):
             clk = clk if rcc.regs.get(0x30, 0) & 1 << 4 else 8e6                # CFGR3.I2C1SW: SYSCLK, or HSI
         elif isinstance(rcc, RccF0):
             clk /= rcc.apb_div(self.name)
+        return clk
+
+    def pclk(self) -> int:
+        return self.m.clock.hz // self.m.bus.get("RCC").apb_div(self.name)
+
+    def bus_hz(self) -> float:
+        """Highest frequency of SCL by TIMINGR: without the rise times and what synchronises the pins."""
         t = self.regs.get(0x10, 0)
-        return clk / ((t >> 28) + 1) / ((t & 0xFF) + 1 + (t >> 8 & 0xFF) + 1)
+        return self.kernel_hz() / ((t >> 28) + 1) / ((t & 0xFF) + 1 + (t >> 8 & 0xFF) + 1)
+
+    def _phases(self):
+        """Core cycles that SCL is low and high: TIMINGR, and the two periods of I2CCLK (and the digital filter)
+        it takes to see each edge.  The slopes and the analog filter, which are the board's and not fixed, are left out."""
+        t, k = self.regs.get(0x10, 0), self.m.clock.hz / self.kernel_hz()
+        sync = 2 + (self.regs.get(0x00, 0) >> 8 & 0xF)
+        return tuple((n * ((t >> 28) + 1) + sync) * k for n in ((t & 0xFF) + 1, (t >> 8 & 0xFF) + 1))
+
+    def _scl(self) -> float:
+        return sum(self._phases())
+
+    def _bus(self, cycles: float, then) -> None:
+        """Something is on the bus: ``then`` when it is over."""
+        if not self.m.running and not self._firing:
+            then()
+            return
+
+        def end():
+            self._ev, self._firing = None, True
+            then()
+            self._firing = False
+            self.update_irq()
+        self._ev = self.m.clock.after(int(cycles), end, self.name)
 
     def read32(self, off):
         if off == 0x24:
             v = self.regs.get(0x24, 0)
-            self._isr(clr=4)
-            self._byte_done()
+            self._isr(clr=self.RXNE)
+            if self._shift is not None:
+                b, self._shift = self._shift, None
+                self._received(b)
+                self.update_irq()
             return v
+        if off == 0x18 and self._ev is not None:
+            self._wait_polled(off)
         return self.regs.get(off, 0)
 
-    def _start(self, cr2):
+    def _start(self, cr2) -> bool:
+        """START was set: whether anything goes out on the bus."""
         addr7 = (cr2 >> 1) & 0x7F
-        rd = bool(cr2 & (1 << 10))
-        self.left = (cr2 >> 16) & 0xFF
         if self.m.strict:
             if not self.regs.get(0x00, 0) & 1:
                 self._refuse("off", "a transfer is started while it is off (CR1.PE)")
-                return
+                return False
             if self.bus_hz() > 1.1e6:       # Fast-mode Plus, and some room for what bus_hz leaves out
                 self._refuse("rate", f"its bus runs at up to {self.bus_hz() / 1000:.0f} kHz: more than the 1 MHz of Fast-mode Plus")
-        dev = self.devices.get(addr7)
-        if dev is None and self.default_ack:
+            if cr2 & 0x1800:
+                self.m.violation("unmodelled", self.name + " add10", f"{self.name}: marsemu does not model 10-bit addresses",
+                                 note=True)
+        if self.devices.get(addr7) is None and self.default_ack:
             if addr7 not in self.unknown_seen:
                 self.unknown_seen.add(addr7)
                 log.info("%s: transaction with unmodelled device 0x%02x", self.name, addr7)
@@ -989,48 +1093,72 @@ class I2cV2(Base):
                 self._refuse(f"0x{addr7:02x}", f"addresses 0x{addr7:02x}, where marsemu knows no device: not acknowledged",
                              True)
             else:
-                dev = self.devices.setdefault(addr7, RegI2cDevice(addr7))
-        self._isr(set_=1 << 15, clr=0xFE)
-        if dev is None or not dev.start(rd):
-            self._isr(set_=0x10 | 0x20)  # NACKF, STOPF
-            self._isr(clr=1 << 15)
+                self.devices[addr7] = RegI2cDevice(addr7)
+        self._isr(set_=self.BUSY)
+        return True
+
+    def _addressed(self, cr2) -> None:
+        """The address is sent, with its acknowledge."""
+        dev = self.devices.get(cr2 >> 1 & 0x7F)
+        self.regs[0x04] &= ~self.START
+        self.reading = bool(cr2 & 1 << 10)
+        if dev is None or not dev.start(self.reading):
+            self._nack()
             return
         self.cur = dev
-        self.reading = rd
+        if self.m.strict:
+            dev.clocked(self.bus_hz())
+        self.left = cr2 >> 16 & 0xFF
         self._next()
 
-    def _next(self):
-        if self.left == 0:
-            self._complete()
-            return
-        if self.reading:
-            self.regs[0x24] = self.cur.read() & 0xFF
-            self._isr(set_=4)
-        else:
-            self._isr(set_=2 | 1)
+    def _nack(self) -> None:
+        """Not acknowledged: the stop comes by itself."""
+        self._isr(set_=self.NACKF)
+        self._stop()
 
-    def _byte_done(self):
-        if self.cur is None:
-            return
-        self.left = max(0, self.left - 1)
-        self._isr(clr=2)
-        self._next()
-        self.update_irq()
-
-    def _complete(self):
+    def _next(self) -> None:
+        """After an acknowledge, with SCL low."""
         cr2 = self.regs.get(0x04, 0)
-        if cr2 & (1 << 24):  # RELOAD
-            self._isr(set_=0x80)
-        elif cr2 & (1 << 25):  # AUTOEND
+        if cr2 & self.STOP:
+            self._stop()
+        elif self.left:
+            if self.reading:
+                b = self.cur.read() & 0xFF
+                self._bus(8 * self._scl(), lambda: self._received(b))   # there before its acknowledge
+            else:
+                self._isr(set_=self.TXIS)
+        elif cr2 & 1 << 24:                     # RELOAD
+            self._isr(set_=self.TCR)
+        elif cr2 & 1 << 25:                     # AUTOEND
             self._stop()
         else:
-            self._isr(set_=0x40)  # TC
+            self._isr(set_=self.TC)
 
-    def _stop(self):
-        if self.cur:
-            self.cur.stop()
-        self.cur = None
-        self._isr(set_=0x20 | 1, clr=(1 << 15) | 2 | 4)
+    def _sent(self, b: int) -> None:
+        self.left = max(0, self.left - 1)
+        if self.cur.write(b) is False:
+            self._nack()
+        else:
+            self._next()
+
+    def _received(self, b: int) -> None:
+        if self.regs[0x18] & self.RXNE:         # RXDR is full: SCL stays low until it is read
+            self._shift = b
+            return
+        self.regs[0x24] = b
+        self._isr(set_=self.RXNE)
+        self.left = max(0, self.left - 1)
+        self._bus(self._scl(), self._next)
+
+    def _stop(self) -> None:
+        def end():
+            if self.cur:
+                self.cur.stop()
+            self.cur, self._shift = None, None
+            self.regs[0x04] = self.regs.get(0x04, 0) & ~self.STOP
+            self._isr(set_=self.STOPF | 1, clr=self.BUSY | self.TC | self.TCR)
+        self._isr(clr=self.TXIS)
+        self._bus(self._scl(), end)
 
 
 # --------------------------------------------------------------------------- ADC
@@ -1061,11 +1189,34 @@ class TimerG4(n32.Timer):
         super()._update()
         if self._trgo():
             for adc in sorted(self.trgo_adcs, key=lambda a: a.name):
-                adc._convert()
+                adc.timer_trigger(self.name)
 
 
 class AdcV2(Base):
-    """G4/F0 ADC: ADEN/ADRDY handshake, ADCAL, software start, DMA."""
+    """ADC of the G4 (RM0440, 21.4) and the F0 (RM0360, 12).
+
+    A conversion takes its sampling time and the successive approximation that follows, times the
+    oversampling ratio.  With DMA a sequence is sampled at its start, and its results are there when its last
+    conversion is over; else, and where an interrupt waits for a conversion, each has its own time and is sampled
+    when it begins.  Not modelled: dual mode, the queue of injected contexts (JSQR counts at once), gain
+    compensation, bulb and triggered sampling, oversampling with one trigger per conversion, triggers of the
+    F0's timers and of compare channels."""
+
+    #: sampling time by SMPx and successive approximation by RES, ADC clocks (RM0440, 21.7.6 and table 170;
+    #: RM0360, 12.10.6 and table 38)
+    SAMPLING, SAMPLING_F0 = (2.5, 6.5, 12.5, 24.5, 47.5, 92.5, 247.5, 640.5), (1.5, 7.5, 13.5, 28.5, 41.5, 55.5, 71.5, 239.5)
+    APPROXIMATION, APPROXIMATION_F0 = (12.5, 10.5, 8.5, 6.5), (12.5, 11.5, 9.5, 7.5)
+    #: ADC clocks from a trigger to the sampling, by CKMODE (datasheet STM32G474, table 66; RM0360, table 36; the F0's
+    #: with its own oscillator varies, and that one is the datasheet's typical 0.219 us)
+    LATENCY, LATENCY_F0 = (2.0, 2.0, 2.25, 2.125), (3.0, 2.75, 2.625, 2.625)
+    #: a continuous sequence shorter than this (in strict mode, and else) is delivered several at a time by the
+    #: DMA, or at its own pace as soon as somebody reads the results: saves events
+    BATCH_US = 100, 1000
+    #: a sequence whose DMA channel interrupts nobody is delivered with that of another ADC which ends up to this
+    #: much later: one stop of the CPU less per switching period
+    JOIN_US = 5
+    EOC, EOS, OVR, JEOC, JEOS = 4, 8, 0x10, 0x20, 0x40
+    ADSTART, JADSTART = 4, 8
 
     def __init__(self, machine, name, base, f0: bool = False):
         self.values: Dict[int, int] = {}
@@ -1073,11 +1224,21 @@ class AdcV2(Base):
         self.dma = None
         self.f0 = f0
         self.provider = None
-        self.ev = None
-        self._armed_timer = None
-        super().__init__(machine, name, base, irqs={})
-        self.size = 0x100 if not f0 else 0x400
+        #: ends of the running conversions of the regular and the injected group
+        self._conv = [None, None]
+        #: the ADCs that run on the same triggers
+        self.peers: list = []
+        self._dma_exc, self._join = None, machine.clock.us_to_cycles(self.JOIN_US)
+        self._armed: set = set()            # timers whose TRGO triggers a group
         self._extsel = self.HRTIM_EXTSEL.get(name, {})
+        # ADC1 and ADC2 share a vector, which the table gives to ADC1
+        super().__init__(machine, name, base, irqs={"ADC1_2": 18} if name == "ADC2" else None)
+        self.size = 0x100 if not f0 else 0x400
+        self.register_levels()
+
+    def level(self):
+        on = bool(self.regs.get(0x00, 0) & self.regs.get(0x04, 0) & 0x7FF)
+        return {n: on for n in self.irqs}
 
     def sample(self, ch):
         if self.provider:
@@ -1087,16 +1248,10 @@ class AdcV2(Base):
         return self.values.get(ch, self.default)
 
     def sequence(self):
-        key = (self.regs.get(0x28, 0), self.regs.get(0x30, 0), self.regs.get(0x34, 0),
-               self.regs.get(0x38, 0), self.regs.get(0x3C, 0))
-        if key != getattr(self, "_seq_key", None):
-            self._seq_key, self._seq = key, self._sequence()
-        return self._seq
-
-    def _sequence(self):
         if self.f0:
             sel = self.regs.get(0x28, 0)
-            return [c for c in range(19) if sel >> c & 1] or [0]
+            seq = [c for c in range(19) if sel >> c & 1] or [0]
+            return seq[::-1] if self.regs.get(0x0C, 0) & 4 else seq         # SCANDIR
         sq1 = self.regs.get(0x30, 0)
         n = (sq1 & 0xF) + 1
         seq = []
@@ -1110,7 +1265,12 @@ class AdcV2(Base):
 
     def read32(self, off):
         if off == 0x40:
-            self.regs[0x00] = self.regs.get(0x00, 0) & ~4
+            v = self.regs.get(off, 0)
+            self.regs[0x00] = self.regs.get(0x00, 0) & ~self.EOC
+            self._taken()
+            return v
+        if 0x80 <= off <= 0x8C:                         # JDRx: clears JEOC
+            self.regs[0x00] = self.regs.get(0x00, 0) & ~self.JEOC
         return self.regs.get(off, 0)
 
     def reset(self):
@@ -1118,6 +1278,12 @@ class AdcV2(Base):
         if not self.f0:
             self.regs[0x08] = 1 << 29                   # DEEPPWD
             self.regs[0x0C] = 1 << 31                   # JQDIS
+            self.regs[0x24] = self.regs[0x28] = 0x00FF0000
+        self.regs[0x20] = 0x0FFF0000                    # watchdog thresholds
+        self._halt()
+        self._plan, self._plan_clock = None, None
+        #: how many results beyond the thresholds came in a row (TR1.AWDFILT)
+        self._outside = 0
         #: strict mode: when the voltage regulator is up (None: it is off), and whether it was calibrated
         self._supplied: Optional[int] = 0 if self.f0 else None
         self._calibrated, self._cal_end = False, 0
@@ -1198,7 +1364,12 @@ class AdcV2(Base):
     def _ready(self) -> None:
         self._ready_ev = None
         if self.regs.get(0x08, 0) & 1:
-            self.regs[0x00] = self.regs.get(0x00, 0) | 1
+            self._flag(1)
+
+    def _flag(self, bits: int) -> None:
+        self.regs[0x00] = self.regs.get(0x00, 0) | bits
+        if bits & self.regs.get(0x04, 0):
+            self.update_irq()
 
     #: registers that only change while ADSTART = 0: the G4's CFGR, CFGR2, SMPR1, SMPR2, SQR1 to SQR4, and the F0's
     #: CFGR1, CFGR2, SMPR, CHSELR
@@ -1207,7 +1378,10 @@ class AdcV2(Base):
     def write32(self, off, v):
         if off == 0x00:  # ISR w1c
             self.regs[0x00] = self.regs.get(0x00, 0) & ~v
+            if v & self.EOC:
+                self._taken()
             return
+        self._plan = None
         if off in (self.FIXED_F0 if self.f0 else self.FIXED) and self.m.strict and \
                 self.regs.get(0x08, 0) & 4 and v != self.regs.get(off, 0):
             self._refuse(f"busy {off}", f"{self.reg_name(off)} changed while conversions run (CR.ADSTART): what that does "
@@ -1221,44 +1395,89 @@ class AdcV2(Base):
             # ADEN and ADSTART are set by software and cleared by hardware: writing 0
             # leaves them as they are (HAL's MODIFY_REG writes 0 to them when it sets
             # another bit, e.g. ADSTART right after ADEN)
-            armed = old & 4
-            v |= old & 1
+            sticky = 1 | self.ADSTART | (0 if self.f0 else self.JADSTART)
+            start = v & ~old & sticky & ~1
+            v |= old & sticky
             if v & 1 and not self.m.strict:
-                self.regs[0x00] = self.regs.get(0x00, 0) | 1  # ADRDY
-            if v & 2:  # ADDIS
-                v &= ~3
-                armed = 0
-            start = v & 4
-            if v & 0x10:  # ADSTP: disarms a hardware-triggered sequence
-                start = armed = 0
-            v &= ~(4 | 0x10)
-            hrtim = getattr(self.m, "hrtim", None)
-            timer = self._trigger_timer()
-            hw = timer is not None or (not self.f0 and (self._cfgr() >> 10) & 3 and hrtim is not None and hrtim.active)
-            if (start or armed) and hw:
-                v |= 4  # ADSTART stays set: armed, converts on each trigger
-            if timer is not self._armed_timer or timer is not None:
-                if self._armed_timer is not None and self._armed_timer is not timer:
-                    self._armed_timer.arm_adc(self, False)
-                if timer is not None:
-                    timer.arm_adc(self, bool(v & 4))
-                self._armed_timer = timer
+                self._flag(1)                           # ADRDY
+            if v & 2:                                   # ADDIS
+                v &= ~(3 | sticky)
+                self._halt()
+            if v & 0x10:                                # ADSTP ends both groups with JAUTO
+                v &= ~self.ADSTART
+                self._halt(0)
+                if not self.f0 and self._cfgr() >> 25 & 1:
+                    self._halt(1)
+            if v & 0x20 and not self.f0:                # JADSTP
+                v &= ~self.JADSTART
+                self._halt(1)
+            v &= ~0x30
             self.regs[0x08] = v
-            if start and not hw:
-                self._convert()
+            self._arm()
+            for j, bit in ((0, self.ADSTART), (1, self.JADSTART)):
+                # without a power stage the HRTIM stands still: one conversion, as without a trigger
+                if start & v & bit and not (self._source(j) and self._runs(j)):
+                    self._convert(j)
             return
         self.regs[off] = v
+        if off == 0x04:
+            self.update_irq()
+        elif self.m.strict and not self.f0 and (off == 0x10 and v & 0x0E010600 or off == 0xC0 and v):
+            self._note("mode", "gain compensation, triggered sampling or triggered oversampling")
+
+    def _note(self, key: str, what: str) -> None:
+        self.m.violation("unmodelled", f"{self.name} {key}", f"{self.name}: marsemu does not model {what}", note=True)
 
     #: regular-group EXTSEL values of the timers' TRGO outputs, the same for all five ADCs
     #: (RM0440 tables 163/164)
     TRGO_EXTSEL = {4: "TIM3", 7: "TIM8", 9: "TIM1", 11: "TIM2", 12: "TIM4", 13: "TIM6", 14: "TIM15", 30: "TIM7"}
 
-    def _trigger_timer(self):
-        """The timer whose TRGO triggers this ADC's regular group, or None."""
-        cfgr = self._cfgr()
-        if self.f0 or not (cfgr >> 10) & 3:
+    #: the injected group's JEXTSEL values (tables 165/167)
+    TRGO_JEXTSEL = {0: "TIM1", 2: "TIM2", 5: "TIM4", 9: "TIM8", 12: "TIM3", 14: "TIM6", 15: "TIM15", 16: "TIM20", 30: "TIM7"}
+    HRTIM_JEXTSEL = {19: 2, 20: 4, 27: 1, 28: 3}
+
+    def _source(self, j: int):
+        """What triggers the regular or the injected group: a timer's name, the number of an
+        HRTIM trigger, "" for one that is not modelled, or None for software."""
+        if j and self.f0:
             return None
-        return self.m.bus.peripherals.get(self.TRGO_EXTSEL.get((cfgr >> 5) & 0x1F, ""))
+        v = self.regs.get(0x4C, 0) if j else self._cfgr()
+        if not v >> (7 if j else 10) & 3:
+            return None
+        if self.f0:
+            return ""
+        sel = v >> (2 if j else 5) & 0x1F
+        timers, hrtim = (self.TRGO_JEXTSEL, self.HRTIM_JEXTSEL) if j else (self.TRGO_EXTSEL, self._extsel)
+        return timers.get(sel) or hrtim.get(sel) or ""
+
+    def _runs(self, j: int) -> bool:
+        """Whether the hardware trigger of a group comes at all."""
+        if isinstance(self._source(j), int):
+            hrtim = getattr(self.m, "hrtim", None)
+            return hrtim is not None and hrtim.active
+        return True
+
+    def _arm(self) -> None:
+        """Tell the timers that trigger a started group."""
+        cr, used = self.regs.get(0x08, 0), set()
+        for j, bit in ((0, self.ADSTART), (1, self.JADSTART)):
+            src = self._source(j) if cr & bit else None
+            if src == "" and self.m.strict:
+                self._note(f"trigger {j}", "its trigger")
+            tim = self.m.bus.peripherals.get(src) if isinstance(src, str) else None
+            if tim is not None:
+                used.add(tim)
+        for tim in self._armed ^ used:
+            tim.arm_adc(self, tim in used)
+        self._armed = used
+
+    def timer_trigger(self, name: str) -> None:
+        """The TRGO of a timer came that :meth:`_arm` has told."""
+        cr = self.regs.get(0x08, 0)
+        if cr & self.ADSTART and self._source(0) == name:
+            self._convert()
+        if cr & self.JADSTART and self._source(1) == name:
+            self._convert(1)
 
     #: regular-group EXTSEL values of the HRTIM ADC triggers (RM0440 tables 163/164)
     HRTIM_EXTSEL = {"ADC1": {21: 1, 22: 3}, "ADC2": {21: 1, 22: 3},
@@ -1267,37 +1486,348 @@ class AdcV2(Base):
     def hrtim_trigger(self, trg: int) -> None:
         """HRTIM ADC trigger ``trg`` fired: convert if armed for it."""
         regs = self.regs
-        if not regs.get(0x08, 0) & 4:
-            return
-        cfgr = regs.get(0x0C, 0)
-        if not (cfgr >> 10) & 3 or self._extsel.get((cfgr >> 5) & 0x1F) != trg:
-            return
-        self._convert()
+        cr = regs.get(0x08, 0)
+        if cr & 4:
+            cfgr = regs.get(0x0C, 0)
+            if cfgr & 0xC00 and self._extsel.get(cfgr >> 5 & 0x1F) == trg:
+                self._convert()
+        if cr & 8 and self._source(1) == trg:
+            self._convert(1)
 
     def _cfgr(self):
         return self.regs.get(0x0C, 0)
 
-    def _convert(self):
-        dma = self._cfgr() & 1
+    # -- conversions
+    def _injected(self) -> List[int]:
+        v = self.regs.get(0x4C, 0)
+        return [v >> 9 + 6 * i & 0x1F for i in range((v & 3) + 1)]
+
+    def _timing(self):
+        """(channels, clock cycles of each conversion, latency of the start) of both groups."""
+        get, f0 = self.regs.get, self.f0
+        if f0:
+            clock = (get(0x10, 0) >> 30, self.m.clock.hz)
+        else:
+            ccr = self._common.regs.get(0x08, 0)
+            rcc = self._rcc.regs if not ccr & 0x30000 else {}
+            clock = (ccr >> 16 & 3, self.m.clock.hz, ccr, rcc.get(0x88), rcc.get(0x0C), rcc.get(0x08))
+        if self._plan is None or clock != self._plan_clock:
+            self._plan_clock = clock
+            hz = self.clock_hz()
+            per = self.m.clock.hz / hz if hz else 1.0       # no clock: strict mode does not let it get here
+            cfg, cfg2 = get(0x0C, 0), get(0x10, 0)
+            sar = (self.APPROXIMATION_F0 if f0 else self.APPROXIMATION)[cfg >> 3 & 3]
+            if f0:
+                smp = self.SAMPLING_F0[get(0x14, 0) & 7]
+                sampling = lambda ch: smp
+            else:
+                table = (3.5, *self.SAMPLING[1:]) if get(0x14, 0) >> 31 else self.SAMPLING      # SMPPLUS
+                sampling = lambda ch: table[get(0x14 if ch < 10 else 0x18, 0) >> 3 * (ch % 10) & 7]
+            latency = (self.LATENCY_F0 if f0 else self.LATENCY)[clock[0]] * per
+            plan = []
+            for j, seq in enumerate((self.sequence(), [] if f0 else self._injected())):
+                over = 2 << (cfg2 >> 2 & 7) if not f0 and cfg2 >> j & 1 else 1
+                plan.append((seq, [(sampling(ch) + sar) * over * per for ch in seq], latency))
+            self._plan = plan
+            self._simple = self._plain(0) and not self._watched()
+        return self._plan
+
+    @property
+    def _common(self):
+        """The common registers of this ADC and its partners."""
+        p = self.__dict__.get("_common_regs")
+        if p is None:
+            bus = self.m.bus
+            p = self._common_regs = bus.get("ADC12_Common" if self.name in ("ADC1", "ADC2") else "ADC345_Common")
+            self._rcc = bus.get("RCC")
+        return p
+
+    def _halt(self, *groups) -> None:
+        """Conversions end without a result."""
+        for j in groups or (0, 1):
+            if self.__dict__.get("_conv") and self._conv[j] is not None:
+                self._conv[j].cancel()
+            self._conv[j] = None
+        if 0 in groups or not groups:
+            #: next conversion of the regular group, a trigger that waits for the injected group,
+            #: a conversion that waits for the software (AUTDLY)
+            self._next, self._waits, self._delayed = 0, False, False
+            self._due = 0                                   # when a slowed-down continuous sequence would have been over
+        if 1 in groups or not groups:
+            self._jnext = 0
+
+    def _convert(self, j: int = 0) -> None:
+        """A start of the regular or the injected group."""
+        if self._conv[j] is not None or not j and (self._waits or self._delayed or (
+                self._cfgr() >> 14 & 1 and self.regs.get(0x00, 0) & self.EOC)):
+            # "any hardware triggers which occur while a conversion is ongoing are ignored" (RM0440, 21.4.18)
+            if self.m.strict:
+                self._refuse(f"busy {j}", "a trigger came before the conversions of the one before were over: it is "
+                             "ignored", note=True)
+            return
+        if self.m.strict and not self.f0 and self._common.regs.get(0x08, 0) & 0x1F:
+            self._note("dual", "dual mode")
+        other = self._conv[1 - j]
+        if not j:
+            if other is not None:                           # after the injected sequence
+                self._waits = True
+                return
+            self._begin(self.m.now(), True)
+            return
+        cycles = self._inject(self.m.now(), True)
+        if other is not None:
+            # the conversion that runs is broken off, and starts again after the injected ones
+            now = self.m.now()
+            lost = (now - self._since) % self._span
+            for c in self._part:
+                if lost < c:
+                    break
+                lost -= c
+            other.cancel()
+            more = int(cycles + lost)
+            self._conv[0] = self.m.clock.at(other.when + more, other.fn, self.name)
+            self._since += more
+            self._due += more if self._due else 0
+
+    def _begin(self, when: float, triggered: bool = False) -> None:
+        """Start the regular group's next conversions at ``when``."""
+        seq, cycles, latency = self._timing()[0]
+        cfgr, regs, i = self._cfgr(), self.regs, self._next
+        n = len(seq)
+        end = min(n, i + (1 if self.f0 else (cfgr >> 17 & 7) + 1)) if cfgr >> 16 & 1 else n     # DISCEN
+        dma = self.dma if cfgr & 1 else None
+        if dma is None or not dma.active() or regs.get(0x04, 0) & 0x38E or cfgr >> 14 & 1:
+            stop = i + 1                                    # one at a time
+        else:
+            stop = end if triggered else min(end, self._stop_at)
+        if triggered:
+            self._stop_at = end
+            when += latency
+        if i == 0 and stop == n:
+            chans, self._part = seq, cycles
+        else:
+            chans, self._part = seq[i:stop], cycles[i:stop]
+        self._span, self._since = sum(self._part), when
         if self.provider:
-            vals = [self.sample(ch) for ch in self.sequence()]
-        else:   # the common case, at tens of kHz under a power stage
+            vals = [self.sample(ch) for ch in chans]
+        else:                                               # the common case, at tens of kHz under a power stage
             get, default = self.values.get, self.default
-            vals = [get(ch, default) for ch in self.sequence()]
-        if vals:
-            self.regs[0x40] = vals[-1]
-            if dma and self.dma is not None:
-                self.dma.push_many(vals)
-        self.regs[0x00] = self.regs.get(0x00, 0) | 4 | 8
-        if self._cfgr() & (1 << 13) and self.ev is None:  # continuous
-            def again():
-                self.ev = None
-                if self.regs.get(0x08, 0) & 1:
-                    self._convert()
-            self.ev = self.m.clock.after_ms(1, again, self.name)
+            vals = [get(ch, default) for ch in chans]
+        end = int(when + self._span)
+        if stop > i + 1 and self._quiet(dma):
+            for p in self.peers:                            # see JOIN_US
+                ev = p._conv[0]
+                if ev is not None and 0 < ev.when - end < self._join:
+                    end = ev.when
+                    break
+        self._conv[0] = self.m.clock.at(end, lambda: self._regular_end(chans, vals, stop, n), self.name)
+
+    def _quiet(self, dma) -> bool:
+        """Whether the CPU gets no interrupt from the DMA's channel."""
+        exc = self._dma_exc
+        if exc is None:
+            exc = self._dma_exc = 16 + dma.dma.irqs.get(dma.dma._irq_for(dma.idx), 0)
+        return not self.m.nvic.enabled[exc]
+
+    def _data(self, j: int, ch: int, v: int) -> tuple:
+        """(what the data register shows of a 12-bit sample, what the watchdogs compare)."""
+        cfgr, regs = self._cfgr(), self.regs
+        res = cfgr >> 3 & 3
+        low = 2 * res
+        v >>= low                                           # fewer bits
+        if not self.f0:
+            cfg2 = regs.get(0x10, 0)
+            if cfg2 >> j & 1:                               # 21.4.29: N samples, shifted and rounded; always to the right
+                shift = min(cfg2 >> 5 & 0xF, 8)
+                total = v * (2 << (cfg2 >> 2 & 7))
+                # the watchdogs compare the upper 12 bits of 16
+                v = (total >> shift) + (total >> shift - 1 & 1 if shift else 0) & 0xFFFF
+                return v, v >> 4
+            for off in (0x60, 0x64, 0x68, 0x6C):
+                o = regs.get(off, 0)
+                if o >> 31 and o >> 26 & 0x1F == ch:        # OFRy: offset and saturation; else the sign is extended
+                    offset = (o & 0xFFF) >> low
+                    v = v + offset if o >> 24 & 1 else v - offset
+                    top = (1 << 12 - low) - 1
+                    if o >> 25 & 1:
+                        v = max(0, min(top, v))
+                    left = 3 if cfgr >> 15 & 1 and not o >> 25 & 1 else 4 if cfgr >> 15 & 1 else 0
+                    return (v << low + left if left else v) & 0xFFFF, v << low
+        if cfgr >> (5 if self.f0 else 15) & 1:              # ALIGN; 6 bits stay in the low byte
+            return v << (2 if res == 3 else 4 + low), v << low
+        return v, v << low
+
+    #: nothing but the sample itself ends up in the data register: CFGR.RES and ALIGN, CFGR2's oversampling
+    def _plain(self, j: int) -> bool:
+        regs = self.regs
+        return not (regs.get(0x0C, 0) & (0x38 if self.f0 else 0x8018) or not self.f0 and (
+            regs.get(0x10, 0) >> j & 1 or (regs.get(0x60, 0) | regs.get(0x64, 0) | regs.get(0x68, 0) | regs.get(0x6C, 0)) >> 31))
+
+    def _watch(self, j: int, ch: int, v: int) -> None:
+        """The analog watchdogs (RM0440, 21.4.28): a result outside of LTx to HTx sets the flag."""
+        cfgr, get = self._cfgr(), self.regs.get
+        bits = 0
+        if cfgr >> (24 if j else 23) & 1 and not (cfgr >> 22 & 1 and cfgr >> 26 & 0x1F != ch):
+            t = get(0x20, 0)
+            if t & 0xFFF <= v <= t >> 16 & 0xFFF:
+                self._outside = 0
+            else:
+                self._outside += 1
+                if self.f0 or self._outside > t >> 12 & 7:
+                    bits |= 0x80
+        if not self.f0:
+            for sel, tr, bit in ((0xA0, 0x24, 0x100), (0xA4, 0x28, 0x200)):
+                if get(sel, 0) >> ch & 1 and not get(tr, 0) & 0xFF <= v >> 4 <= get(tr, 0) >> 16 & 0xFF:
+                    bits |= bit
+        if bits:
+            self._flag(bits)
+
+    def _watched(self) -> bool:
+        get = self.regs.get
+        return bool(get(0x0C, 0) & 0x1800000 or not self.f0 and (get(0xA0, 0) or get(0xA4, 0)))
+
+    def _regular_end(self, chans, vals, stop: int, n: int, times: int = 1) -> None:
+        """Conversions of the regular group are over, the sequence's up to ``stop`` of ``n`` (``times``: so
+        often since the last call)."""
+        when = self._since + self._span
+        self._conv[0], self._due = None, 0
+        regs = self.regs
+        cfgr = regs.get(0x0C, 0)
+        if self._plan is None:
+            self._timing()
+        if not self._simple:
+            watch = self._watched()
+            for i, ch in enumerate(chans):
+                vals[i], raw = self._data(0, ch, vals[i])
+                if watch:
+                    self._watch(0, ch, raw)
+        isr = regs.get(0x00, 0)
+        dma, left = self.dma if cfgr & 1 else None, times * len(vals)
+        if dma is not None and not isr & self.OVR and dma.active() and dma.ndtx:    # an overrun blocks the requests
+            moved = vals
+            if times > 1:
+                if times > 2 * dma.total:                   # the same, short of some full turns of the buffer
+                    times = dma.total + times % dma.total
+                moved = vals * times
+            left = 0 if dma.cfg() & 0x20 else max(0, len(moved) - dma.ndtx)
+            isr &= ~self.EOC                                # its read of the data register clears it
+            regs[0x40] = vals[-1]
+            dma.push_many(moved)
+            if not cfgr & 2 and not dma.ndtx and not dma.cfg() & 0x20:
+                # one shot (DMACFG = 0): with the transfer's end the ADC stops
+                regs[0x08] = regs.get(0x08, 0) & ~self.ADSTART
+                self._halt(0)
+                self._arm()
+                self._flag(2 | (self.EOS if stop == n else 0))
+                return
+        bits = 2 | (self.EOS if stop == n else 0)           # EOSMP comes with the result here
+        if left:
+            lost = bool(isr & self.EOC) or left > 1
+            if lost:
+                bits |= self.OVR
+            if not isr & self.EOC:
+                regs[0x40] = vals[-left] if left <= len(vals) else vals[0]
+            if lost and cfgr >> 12 & 1:                     # OVRMOD: the last one wins
+                regs[0x40] = vals[-1]
+            bits |= self.EOC
+        regs[0x00] = isr | bits
+        if regs[0x00] & regs.get(0x04, 0):
+            self.update_irq()
+        self._next = stop if stop < n else 0
+        if stop < self._stop_at:
+            self._go_on(when, cfgr)
+            return
+        soft = not cfgr >> 10 & 3
+        again = cfgr >> 13 & 1 and not cfgr >> 16 & 1       # CONT, which DISCEN switches off
+        if not again and soft:
+            regs[0x08] = regs.get(0x08, 0) & ~self.ADSTART
+        if not self.f0 and cfgr >> 25 & 1 and stop == n:    # JAUTO
+            self._inject(when, False)
+            self._waits = bool(again)
+            return
+        if again:
+            self._go_on(when, cfgr)
+
+    def _go_on(self, when: float, cfgr: int) -> None:
+        """The next conversion of a started sequence, or of continuous mode."""
+        if not self._next:
+            self._stop_at = len(self._timing()[0][0])
+        unread = self.regs.get(0x00, 0) & self.EOC
+        if cfgr >> 14 & 1 and unread:                       # AUTDLY, WAIT: once the result is read
+            self._delayed = True
+            return
+        self._begin(when)
+        if not cfgr >> 13 & 1 or self._next or self.regs.get(0x04, 0) & 0x38E or self._watched():
+            return
+        # a fast continuous sequence: several turns at once.  With DMA, or where nobody reads the results
+        seq, cycles, _ = self._timing()[0]
+        whole, floor = sum(cycles), self.m.clock.us_to_cycles(self.BATCH_US[not self.m.strict])
+        dma = self._span == whole and len(self._part) == len(seq) and self.dma is not None and cfgr & 1
+        if whole >= floor or not (dma or unread and len(seq) == 1 and not self.regs.get(0x04, 0) & self.OVR):
+            return
+        times = -int(-floor // whole)
+        if dma and not (self.dma.cfg() & 0x20 and self._quiet(self.dma)):
+            # not beyond the end of the transfer or the half of it, which somebody may wait for
+            left, half = self.dma.ndtx, self.dma.total // 2
+            times = max(1, min(times, -((half - left if left > half else -left) // len(seq))))
+        ev = self._conv[0]
+        ev.cancel()
+        self._due = 0 if dma else ev.when
+
+        def end():
+            vals = [self.sample(ch) for ch in seq]
+            self._since += (times - 1) * self._span
+            self._regular_end(seq, vals, len(seq), len(seq), times)
+        self._conv[0] = self.m.clock.at(int(when + times * whole), end, self.name)
+
+    def _taken(self) -> None:
+        """The last result was fetched."""
+        if self._delayed:
+            self._delayed = False
+            self._begin(self.m.now())
+        elif self._due:                                     # a slowed-down conversion comes at its own time
+            due, now = self._due, self.m.now()
+            span = self._span
+            if due <= now:
+                due += ((now - due) // span + 1) * span
+            self._conv[0].cancel()
+            self._due = 0
+            self._begin(due - span)
+
+    def _inject(self, when: float, triggered: bool) -> float:
+        """Start the injected group at ``when``; returns how long it takes."""
+        seq, cycles, latency = self._timing()[1]
+        i = self._jnext
+        end = i + 1 if triggered and self._cfgr() >> 20 & 1 else len(seq)           # JDISCEN
+        if triggered:
+            when += latency
+        self._jconvert(when, seq, cycles, i, end)
+        return sum(cycles[i:end]) + (latency if triggered else 0)
+
+    def _jconvert(self, when, seq, cycles, i, end) -> None:
+        v = self.sample(seq[i])
+        self._conv[1] = self.m.clock.at(int(when + cycles[i]), lambda: self._injected_end(when + cycles[i], seq, cycles, i, end, v),
+                                        self.name)
+
+    def _injected_end(self, when, seq, cycles, i, end, v) -> None:
+        v, raw = self._data(1, seq[i], v)
+        if self._watched():
+            self._watch(1, seq[i], raw)
+        self.regs[0x80 + 4 * i] = v
+        last = i + 1 == len(seq)
+        self._conv[1] = None
+        self._jnext = 0 if last else i + 1
+        if i + 1 < end:
+            self._jconvert(when, seq, cycles, i + 1, end)
+        elif not self.regs.get(0x4C, 0) >> 7 & 3:           # software start
+            self.regs[0x08] = self.regs.get(0x08, 0) & ~self.JADSTART
+        self._flag(self.JEOC | (self.JEOS if last else 0))
+        if self._waits and self._conv[1] is None:
+            self._waits = False
+            self._go_on(when, self._cfgr())
 
     def dma_to_memory(self, ch):
-        self.dma = ch
+        self.dma, self._dma_exc = ch, None
 
 
 # --------------------------------------------------------------------------- RTC (G4)
@@ -1803,13 +2333,60 @@ class Fdcan(Base):
 
 
 class WwdgStm32(n32.Wwdg):
-    MODELLED = False
+    def _apb_div(self):
+        return self.m.bus.get("RCC").apb_div(self.name)
+
+
+class WwdgG4(WwdgStm32):
+    TIMERB, TIMERB_MASK = 11, 7
+
+    def __init__(self, machine, name, base):
+        super().__init__(machine, name, base, irqs={"WWDG": 0})         # the table gives it to another block
+
+
+class IwdgStm32(n32.Iwdg):
+    """Independent watchdog with a window (RM0440, 35.3.2; RM0360, 19.3.2)."""
+
+    WINR = 0x10
+
+    def reset(self):
+        super().reset()
+        self.regs[self.WINR] = 0xFFF
+        self._busy[self.WINR] = 0
+
+    def _kick(self):
+        # the counter above the window: count is one more than it was loaded with
+        if self.started and self.count - 1 - (self.m.now() - self.last_kick) // self._tick() > self.regs[self.WINR]:
+            self.fired += 1
+            if self.enabled:
+                log.warning("IWDG fed too early (pc=0x%08x) -> reset", self.m.pc)
+                self.m.request_reset("IWDG")
+            return
+        super()._kick()
+
+    def _reload(self) -> None:
+        super()._kick()
+
+    def read32(self, off):
+        v = super().read32(off)
+        return v | (self.m.now() < self._busy[self.WINR]) << 2 if off == 0x0C else v
+
+    def write32(self, off, v):
+        if off == self.WINR:
+            v &= 0xFFF
+            if self.m.strict and not self._accepts(off, v):
+                return
+            self._busy[off] = self.m.now() + 5 * self.m.clock.hz // self.m.lsi_hz      # up to five cycles of the LSI
+            self.regs[off] = v
+            self._reload()                      # a new window loads the counter, whatever it was at
+            return
+        super().write32(off, v)
 
 
 # --------------------------------------------------------------------------- SoC builders
 G4_CLASSES = {
     "RCC": RccG4, "PWR": PwrG4, "FLASH": FlashG4, "RTC": RtcG4, "TAMP": TampG4, "CRC": CrcV2,
-    "EXTI": n32.Exti, "IWDG": n32.Iwdg, "WWDG": WwdgStm32, "DMA1": DmaV1, "DMA2": DmaV1,
+    "EXTI": n32.Exti, "IWDG": IwdgStm32, "WWDG": WwdgG4, "DMA1": DmaV1, "DMA2": DmaV1,
     "FDCAN1": Fdcan, "FDCAN2": Fdcan, "FDCAN3": Fdcan, "CORDIC": Cordic, "HRTIM_Common": HrtimCommon,
     "COMP": Comp, "DAC1": DacG4, "DAC2": DacG4, "DAC3": DacG4, "DAC4": DacG4,
 }
@@ -1898,6 +2475,9 @@ def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
     machine.hrtim = Hrtim(machine)
     adcs = [machine.bus.get(n) for n in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5")]
 
+    for a in adcs:
+        a.peers = [b for b in adcs if b is not a]
+
     def trigger_adcs(trg):
         for a in adcs:
             a.hrtim_trigger(trg)
@@ -1932,7 +2512,7 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
         ("TIM2", 0x40000000, n32.Timer, ["TIM2"]), ("TIM3", 0x40000400, n32.Timer, ["TIM3"]),
         ("TIM6", 0x40001000, n32.Timer, ["TIM6"]), ("TIM7", 0x40001400, n32.Timer, ["TIM7"]),
         ("TIM14", 0x40002000, n32.Timer, ["TIM14"]), ("RTC", 0x40002800, RtcStm32, ["RTC"]),
-        ("WWDG", 0x40002C00, WwdgStm32, []), ("IWDG", 0x40003000, n32.Iwdg, []),
+        ("WWDG", 0x40002C00, WwdgStm32, ["WWDG"]), ("IWDG", 0x40003000, IwdgStm32, []),
         ("SPI2", 0x40003800, SpiV2, ["SPI2"]), ("USART2", 0x40004400, UsartV2, ["USART2"]),
         ("USART3", 0x40004800, UsartV2, ["USART3"]), ("USART4", 0x40004C00, UsartV2, []),
         ("I2C1", 0x40005400, I2cV2, ["I2C1"]), ("I2C2", 0x40005800, I2cV2, ["I2C2"]),
