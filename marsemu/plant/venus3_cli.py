@@ -787,7 +787,7 @@ def cmd_venus3(args) -> int:
     if args.cmd == "venusmini" and args.mqtt == "offline":
         # offline nobody asks for its state: poll like the app, for its SOC in the status line
         topics: List[str] = []
-        print("offline: asking the device for its status (cd=01) every 30 s, as the app does", flush=True)
+        setup_log.info("offline: asking the device for its status (cd=01) every 30 s, as the app does")
         e.on("mqtt_subscribe", topics.append)
         v.sim.every(30.0, lambda now: topics and e.mqtt_inject(topics[0], "cd=01"))
     printer = EventPrinter(e, args, echo=False)

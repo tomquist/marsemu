@@ -4,9 +4,14 @@ The Venus D, E 3.0 and C/E boards compare currents and the bus voltage in
 hardware and keep a trip in a latch (:class:`TripLatch`).  The firmware shows
 how it is wired: a rising edge on one input per comparator says what tripped, a
 common status input is low while the latch is set, and an output held high
-resets it.  Neither interrupt routine stops the PWM; the firmware does that up
-to 1 ms later, when it finds the status low.  So the latch has to switch the
-power stage off itself, which is what the models do.
+resets it.  Neither interrupt routine stops the PWM; the firmware does that in
+its control loop's next interrupt (28 or 30 kHz), when it finds the status low.  So
+the latch has to switch the power stage off itself, which is what the models do.
+
+That interrupt has a higher priority than the comparators'.  A trip that comes
+while it runs is found before the firmware has noted what tripped, and is reported
+without it.  The board gives no reason why a trip should miss that time, so the
+models do not avoid it.
 
 The thresholds are set by parts of the board and not known.  Therefore no trip
 comes from the models' currents and voltages here, only from :meth:`TripFaults.override`.

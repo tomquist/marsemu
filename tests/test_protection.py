@@ -84,6 +84,23 @@ def test_a_locked_comparator_keeps_its_configuration_until_a_reset():
     assert comp.read32(CSR3) == 0
 
 
+def test_a_locked_fault_input_keeps_its_configuration_until_a_reset():
+    m = _g4()
+    common = _fault5(m)
+    unit = m.hrtim.units["A"]
+    common.write32(0x54, 0x0487)                # input 5 locked, input 6 not
+    common.write32(0x54, 0x0200)
+    assert common.read32(0x54) == 0x0287
+    unit.write32(0x68, 1 << 31 | 0x10)
+    unit.write32(0x68, 0)
+    assert unit.read32(0x68) == 1 << 31 | 0x10
+    common.reset()
+    unit.reset()
+    assert (common.read32(0x54), unit.read32(0x68)) == (0, 0)
+    common.write32(0x54, 3)
+    assert common.read32(0x54) == 3
+
+
 def test_a_dac_channel_with_its_trigger_on_keeps_its_output():
     m = _g4()
     comp = _comp3(m, 2000)

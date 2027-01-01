@@ -171,10 +171,10 @@ How exact the DMA, the ADC and the serial blocks are:
   The STM32 ADCs raise no interrupts and have no watchdog; the G4's
   are triggered by a timer's TRGO or the HRTIM.
 * **Comparators, DAC and HRTIM faults** (STM32G4, after RM0440): COMP1 to 7 compare a pin that a
-  board model drives with a DAC channel or a share of VREFINT, and pass edges on to EXTI and
-  to the HRTIM's fault inputs. An HRTIM fault switches the outputs off that enable it and
+  board model drives with a DAC channel, and pass edges on to EXTI and to the HRTIM's fault inputs. An HRTIM fault switches the outputs off that enable it and
   leaves them off until the firmware enables them again, which works only once the fault is over.
-  Not modelled: hysteresis, blanking, the fault inputs' filters and pins, the DAC's hardware
+  Locked comparators and fault inputs keep their configuration until a reset.
+  Not modelled: VREFINT and pins as the comparators' inverting input (strict mode notes it), hysteresis, blanking, the fault inputs' filters and pins, the DAC's hardware
   triggers and waves, external events (a cycle-by-cycle current limit), delays.
 * **Analog pins** read 0 in the input register on the STM32s, whatever drives them (RM0440 9.3.12).
 
@@ -510,7 +510,7 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
 
 A device comes to marsemu as it leaves the factory, and nobody holds a phone next to it. What marsemu does
 in place of the factory, the app or the user is logged once, at info level (`-v`), as `marsemu.setup`,
-`marsemu.wifi` or by the profile that seeds the flash:
+`marsemu.wifi` or by the profile that seeds the flash (the commands for whole devices print `configuring …` instead):
 
 | What | In place of | Avoid it with |
 |---|---|---|

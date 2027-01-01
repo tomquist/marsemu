@@ -16,7 +16,8 @@ when started, as without a trigger.
 
 The fault inputs (RM0440, 28.3.17) are modelled for the comparators
 (``FLTxSRC`` = 1): while one is active the outputs of the timers it is enabled
-for (``FLTxR``) leave the run state and cannot be enabled again.  Their pins,
+for (``FLTxR``) leave the run state and cannot be enabled again, and their lock
+bits (``FLTxLCK``, ``FLTLCK``) keep the configuration until a reset.  Their pins,
 filters, blanking and event counters are not.
 """
 from __future__ import annotations
@@ -97,7 +98,7 @@ class HrtimUnit(Base):
         if off == 0x08:  # ICR: write 1 to clear
             self.regs[0x04] = self.regs.get(0x04, 0) & ~v
             return
-        if off == 0x04:
+        if off == 0x04 or off == 0x68 and self.regs.get(off, 0) >> 31:       # FLTxR with FLTLCK set
             return
         self.regs[off] = v
         if off in (0x00, 0x0C, 0x14, 0x6C) and self.hrtim:
@@ -202,6 +203,9 @@ class Hrtim:
                 return
             if off == 0x0C:      # ICR
                 self._flags &= ~v
+            if off in (0x50, 0x54, 0x88, 0x8C):
+                keep = self._fault_locked(off)
+                v = v & ~keep | self.common.regs.get(off, 0) & keep
             common_w(off, v)
             if 0x3C <= off <= 0x48:
                 self.update()
@@ -230,6 +234,24 @@ class Hrtim:
             machine.level_sources.setdefault(16 + n, []).append(self._fault_request)
 
     # -- fault inputs
+    def _fault_locked(self, off: int) -> int:
+        """The bits of a fault input register (FLTINR1-4) that are read-only: FLTxLCK
+        locks FLTxE, P, SRC, F, BLK and itself until a reset."""
+        r = self.common.regs
+        mask = 0
+        for n in range(1, 7):
+            second = n > 4                              # inputs 5 and 6 are in FLTINR2 and 4
+            pos = 8 * (n - (5 if second else 1))
+            if not r.get(0x54 if second else 0x50, 0) >> pos + 7 & 1:
+                continue
+            if off == (0x54 if second else 0x50):
+                mask |= 0xFF << pos
+            elif off == (0x8C if second else 0x88):
+                mask |= 3 << pos                        # BLKE, BLKS
+            if off == 0x54:
+                mask |= 1 << 15 + n                     # SRC[1]
+        return mask
+
     def _fault_bits(self, n: int) -> int:
         """FLTxE, FLTxP, FLTxSRC[1:0] of fault input ``n`` (1-6) as bits 0-3."""
         r = self.common.regs

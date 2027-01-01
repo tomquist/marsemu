@@ -113,6 +113,7 @@ class JupiterInverter(VenusMicro):
         self.version = version
         self.started = False
         self._head02 = None
+        log.info("the inverter board is a model: its power factor (1.00) and version (%d) are constants", version)
         self.energy_day_wh = 0.0
         self.energy_month_wh = 0.0
         # the Pylontech-style BMS frames give the limits
