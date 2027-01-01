@@ -532,7 +532,45 @@ class GpioPorts:
         #: level of inputs nobody drives (pull-ups are on by default on most pins)
         self.float_level = 1
         self.listeners: List[Callable[[int, int], None]] = []
+        #: called when a latch or a pin's function changed
+        self.lookers: List[Callable[[], None]] = []
         self.aio_inputs: Dict[int, int] = {}
+
+    def reset(self) -> None:
+        """A reset of the chip: all pins are inputs, the latches clear (SPRUI10, tables 1-66 to 1-76)."""
+        self.mux = [0, 0, 0, 0x22202220]       # AIO2, 4, 6, 10, 12, 14: analog
+        self.dir = [0, 0, 0]
+        self.out = [0, 0, 0]
+
+    def driven(self, n: int) -> Optional[int]:
+        """The level that the latch drives on GPIOn; None for an input or a peripheral's pin."""
+        port, pin = n >> 5, n & 31
+        muxed = self.mux[port * 2 + (pin >> 4)] >> 2 * (pin & 15) & 3
+        return self.out[port] >> pin & 1 if self.dir[port] >> pin & 1 and not muxed else None
+
+    def level_on(self, n: int) -> int:
+        """What the board sees on GPIOn, a switch that is off while nobody drives it.  With ``--lenient`` the latch."""
+        return self.driven(n) or 0 if self.m.strict and self.m.pins is not None else self.pin_out(n)
+
+    def board(self, n: int, fn: Callable[[int], None]) -> None:
+        """Call ``fn`` with :meth:`level_on` of GPIOn when it changes."""
+        last = [self.level_on(n)]
+
+        def look() -> None:
+            level = self.level_on(n)
+            if level != last[0]:
+                last[0] = level
+                fn(level)
+            if self.pin_out(n) and not level and not pending:
+                pending.append(self.m.clock.after_ms(100, check, "gpio-check"))
+
+        def check() -> None:
+            pending.clear()
+            if self.pin_out(n) and not self.level_on(n):
+                self.m.violation("pins", f"GPIO{n}", f"GPIO{n} is set, but is no output (GPADIR, GPAMUX): the board does "
+                                 "not see it")
+        pending: list = []
+        self.lookers.append(look)
 
     def level(self, port: int, pin: int) -> int:
         n = port * 32 + pin
@@ -555,6 +593,12 @@ class GpioPorts:
                 if ch >> pin & 1:
                     for fn in self.listeners:
                         fn(port * 32 + pin, new >> pin & 1)
+        if ch:
+            self.look()
+
+    def look(self) -> None:
+        for fn in self.lookers:
+            fn()
 
     def pin_out(self, n: int) -> int:
         """Output latch of GPIOn (port A/B) or AIO (64+n)."""
@@ -571,6 +615,17 @@ class GpioCtrl(C28xPeripheral):
     def __init__(self, m, name, base, size):
         super().__init__(m, name, base, size)
         self.ports: GpioPorts = m.gpio
+
+    def reset(self):
+        super().reset()
+        self.regs[0x0C] = 0x0FFF            # GPAPUD: no pull-ups on the pins of the ePWMs (1.4.2)
+        self.ports.reset()
+        self._changed()
+
+    def _changed(self) -> None:
+        if self.m.pins is not None:
+            self.m.pins.changed()
+        self.ports.look()
 
     def _get32(self, off):
         lo = off & ~1
@@ -619,6 +674,9 @@ class GpioCtrl(C28xPeripheral):
         else:
             self.regs[lo] = new & 0xFFFF
             self.regs[lo + 1] = new >> 16
+            return
+        if new != cur:
+            self._changed()
 
 
 class GpioData(C28xPeripheral):

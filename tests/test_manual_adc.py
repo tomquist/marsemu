@@ -14,6 +14,7 @@ TXEN, RXEN, UEN = 8, 4, 1 << 13
 def strict():
     m = n32()
     enable(m)
+    m.pins = None                # wired without a set-up: the pins have tests of their own (test_pins.py)
     rcc = m.bus.get("RCC")
     for reg in (AHBEN, APB2EN, APB1EN):
         rcc.write32(reg, 0xFFFFFFFF)

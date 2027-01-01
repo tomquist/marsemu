@@ -26,6 +26,7 @@ import random
 from array import array
 from typing import Dict, List, Optional, Tuple
 
+from ..core.pins import attach
 from .cpu import IO, M16, RAM, ROM
 from .f2803x import BLOCKS, BOOT_ROM, FLASH_BASE, FLASH_END, OTP_BASE, OTP_END
 
@@ -443,6 +444,7 @@ def enable(machine, seed: int = 0) -> None:
         from . import _c28x
         _c28x.strict_enable(core, g.attr, g.cla_ptype, g.cla_io, g.from_core, m.clock.hz // 1000)
     m.cpu.flush()
+    attach(m)
 
 
 __all__ = ["CLOCKS", "Guard", "PROTECTED", "enable"]

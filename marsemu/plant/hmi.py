@@ -171,7 +171,7 @@ class HmiPlant:
         source.batch = self._adc_batch      # all 16 at once (the native ADC samples a batch)
         m.adc.source = source
         m.adc.temp_raw = self._temp_raw(ambient_c)
-        m.gpio.listeners.append(self._gpio)
+        m.gpio.board(RELAY_GPIO, self._relay)
         self._zc_ev = None
         self._schedule_zero_crossing()
 
@@ -209,9 +209,8 @@ class HmiPlant:
             self.grid_hz = hz
 
     # -- relay
-    def _gpio(self, n: int, level: int) -> None:
-        if n == RELAY_GPIO:
-            self.relay = bool(level)
+    def _relay(self, level: int) -> None:
+        self.relay = bool(level)
 
     # -- PV
     def set_pv(self, watts: Sequence[float]) -> None:

@@ -66,6 +66,7 @@ class Sh36735FrontEnd(CodingLine):
         self.afe.measure = self._measure
         m.bus.get("SPI1").device = self.afe
         gb = m.bus.get("GPIOB")
+        self.board_pins(("GPIOC", 5), ("GPIOB", 0))
         self.i2c = GpioI2cBus(gb, 10, gb, 11)
         self.eeprom = I2cEeprom(0x50, 65536, 2, 128, clock=emu.machine.clock)
         if master:                       # factory/pack-coding state of a single-pack unit
@@ -91,8 +92,7 @@ class Sh36735FrontEnd(CodingLine):
 
     def mos(self):
         m = self.emu.machine
-        c = m.bus.get("GPIOC").regs.get(0x0C, 0)
-        b = m.bus.get("GPIOB").regs.get(0x0C, 0)
+        c, b = m.bus.get("GPIOC").levels(), m.bus.get("GPIOB").levels()
         return {"charge": bool(c >> 5 & 1), "discharge": bool(b & 1)}
 
 

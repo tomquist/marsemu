@@ -117,6 +117,8 @@ class Comp(Base):
         if k in {n - 1 for n in self.elsewhere}:
             return
         pin = INP[k][v >> 8 & 1]
+        if self.m.pins is not None:
+            self.m.pins.check_analog(pin, f"COMP{k + 1}_INP")
         why = "its inverting input" if v >> 4 & 7 not in (4, 5) else "its hysteresis or blanking" if v & 0x3F0000 else \
             f"what is on {pin}" if pin not in self.inputs else None
         if why:

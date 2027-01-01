@@ -70,6 +70,7 @@ def chip(variant="python", words=(), seed=0):
             pytest.skip("the native C28x core is not built")
     m.cla.jit = variant != "python-cla-interpreter"
     enable(m, seed)
+    m.pins = None                # wired without a set-up: the pins have tests of their own (test_pins.py)
     for at, word in BUS.values():
         m.cpu.mem[at] = word
     if words:

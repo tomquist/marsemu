@@ -179,6 +179,8 @@ class C28xMachine:
     #: strict mode (see :mod:`.strict`) and its rules
     strict = False
     guard = None
+    #: which pins carry which signals (see core.pins)
+    pins = None
     violation = Machine.violation
     violations = Machine.violations
 

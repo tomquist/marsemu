@@ -9,12 +9,14 @@ import struct
 from dataclasses import replace
 from typing import Callable, Dict, List, Optional
 
+from .core import pins
 from .core.machine import Machine
 from .fc41d.module import Fc41d, Fc41dConfig
 from .fc41d.net import Network
 from .periph import n32g45x
 from .periph.n32g45x import UartDevice
 from .analysis.idle import find_idle_loop, find_watchdog_waits
+from .wiring import wire
 from .profiles import PROFILES, Profile, detect, load_base, strip_header
 
 log = logging.getLogger("emu")
@@ -156,6 +158,8 @@ class Emulator:
                 m.uc.mem_unmap(n32g45x.EXT_RAM_BASE, n32g45x.EXT_RAM_SIZE)
                 m.ext_ram = None
             enable(m, strict_seed)
+        pins.attach(m)
+        wire(m, p.name)
         #: devices with a save() method that keep state across runs (EEPROMs, ...)
         self.persist: List = []
         #: external flash behind the QSPI controller (N32G45x boards)
@@ -251,6 +255,8 @@ class Emulator:
         if strict:
             from .c28x.strict import enable
             enable(m, strict_seed)
+        pins.attach(m)
+        wire(m, p.name)
         self.uid = uid or hashlib.sha1(image).digest()[:12]
         self.state_dir = state_dir
         self.persist: List = []

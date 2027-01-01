@@ -168,6 +168,8 @@ class ECan(C28xPeripheral):
             self.regs[CANMC + 1] = mc_h
             return
         self.regs[off] = v
+        if base in (CANTIOC, CANRIOC) and self.m.pins is not None:
+            self.m.pins.changed()
         if base in (CANMIM, CANGIM, CANMIL):
             self._irq_after_clear()
 
@@ -191,6 +193,10 @@ class ECan(C28xPeripheral):
         self._tx_ev = None
         trs = self.r32(CANTRS) & self.r32(CANME) & ~self.r32(CANMD)
         if not trs or self.regs.get(CANMC, 0) & MC_CCR:
+            return
+        pins = self.m.pins
+        if pins is not None and not (pins.out("CANTXA") and pins.into("CANRXA")):
+            self._tx_ev = self.m.clock.after_ms(1, self._tx_next, "ecan-tx")      # waits for its pins
             return
         # highest transmit priority level first, then the highest mailbox number
         k = max((i for i in range(32) if trs >> i & 1), key=lambda i: (self._mbox(i, 3) >> 8 & 0x1F, i))
@@ -236,6 +242,8 @@ class ECan(C28xPeripheral):
     def inject(self, ident: int, data: bytes, ext: bool = True) -> bool:
         """A frame from the bus.  False if no mailbox took it."""
         if self.stopped or self.regs.get(CANMC, 0) & MC_CCR:
+            return False
+        if self.m.pins is not None and not self.m.pins.into("CANRXA"):
             return False
         me, md = self.r32(CANME), self.r32(CANMD)
         rx = me & md

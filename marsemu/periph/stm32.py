@@ -508,18 +508,21 @@ class GpioV2(n32.Gpio):
     """MODER/OTYPER/OSPEEDR/PUPDR/IDR/ODR/BSRR/LCKR/AFR/BRR."""
 
     pure_reads = (0x10,)
-    IDR = 0x10
+    IDR, ODR = 0x10, 0x14
+    CONFIG = {0x00: (2, 0), 0x20: (4, 0), 0x24: (4, 8)}
+    #: MODER after a reset, by port, and of the other ports (RM0440, 9.4.1): all pins analog but the debug port's
+    RESET = {"A": 0xABFFFFFF, "B": 0xFFFFFEBF}, 0xFFFFFFFF
 
     def reset(self):
         before = self._drives()
         Base.reset(self)
-        if self.port == "A":
-            self.regs[0x00] = 0xABFFFFFF
-        elif self.port == "B":
-            self.regs[0x00] = 0xFFFFFEBF
-        else:
-            self.regs[0x00] = 0xFFFFFFFF
+        self.regs[0x00] = self.RESET[0].get(self.port, self.RESET[1])
         self._notify_drives(before)
+        self._reconfigured(0xFFFF)
+
+    def _find_outputs(self) -> int:
+        moder = self.regs.get(0x00, 0)
+        return sum(1 << n for n in range(16) if moder >> 2 * n & 3 == 1)
 
     def driven(self, pin: int) -> Optional[int]:
         """The level the port's output register drives on ``pin``, or None in the other
@@ -574,15 +577,14 @@ class GpioV2(n32.Gpio):
         elif off == 0x28:  # BRR
             self.regs[0x14] = old & ~(v & 0xFFFF)
         else:
-            self.regs[off] = v
-        new = self.regs.get(0x14, 0)
-        if new != old and self.watchers:
-            for pin in range(16):
-                if (new ^ old) >> pin & 1:
-                    for w in self.watchers:
-                        w(pin, (new >> pin) & 1)
-        if drives is not None:
-            self._notify_drives(drives)
+            self._write(off, v)
+        self._written(old, drives)
+
+
+class GpioF0(GpioV2):
+    """The STM32F0's: all pins but the debug port's are inputs after a reset (RM0360, 8.4.1)."""
+
+    RESET = {"A": 0x28000000}, 0
 
 
 # --------------------------------------------------------------------------- USART
@@ -980,6 +982,9 @@ class I2cV2(Base):
                 return
             if self.bus_hz() > 1.1e6:       # Fast-mode Plus, and some room for what bus_hz leaves out
                 self._refuse("rate", f"its bus runs at up to {self.bus_hz() / 1000:.0f} kHz: more than the 1 MHz of Fast-mode Plus")
+        pins = self.m.pins
+        if pins is not None and not pins.bus(self.name + "_SCL", self.name + "_SDA"):
+            return
         dev = self.devices.get(addr7)
         if dev is None and self.default_ack:
             if addr7 not in self.unknown_seen:
@@ -1051,6 +1056,14 @@ class TimerG4(n32.Timer):
 
     def _listened(self) -> bool:
         return self._trgo() or super()._listened()
+
+    def capture(self, ch: int) -> None:
+        # TISEL (RM0440, 29.6.26): another input than the pin; the F0 has none, and 0 there
+        pins = self.m.pins
+        if pins is not None and not self.regs.get(0x5C, 0) >> 8 * ch - 8 & 0xF and \
+                self.regs.get(0x20, 0) >> 4 * ch - 4 & 1 and not pins.into(f"{self.name}_CH{ch}"):
+            return
+        super().capture(ch)
 
     def arm_adc(self, adc, on: bool) -> None:
         self._catch_up()
@@ -1284,6 +1297,10 @@ class AdcV2(Base):
         else:   # the common case, at tens of kHz under a power stage
             get, default = self.values.get, self.default
             vals = [get(ch, default) for ch in self.sequence()]
+        if self.m.pins is not None:
+            held = self.m.pins.analog(self, self.sequence())
+            if held:
+                vals = [held.get(ch, v) for ch, v in zip(self.sequence(), vals)]
         if vals:
             self.regs[0x40] = vals[-1]
             if dma and self.dma is not None:
@@ -1678,6 +1695,11 @@ class Fdcan(Base):
             if self.m.strict and cccr & 3:
                 self._refuse("init", "a frame is to be sent while it is being set up (CCCR.INIT): it stays off the bus")
                 return
+            pins = self.m.pins
+            if pins is not None and not (pins.out(self.name + "_TX") and pins.into(self.name + "_RX")):
+                # stays pending until the pins are there (no retry by the firmware needed)
+                self.m.clock.after_ms(1, lambda: self.regs.get(0x18, 0) & 1 or self.write32(off, v), self.name + "-tx")
+                return
             for i in range(3):
                 if v & (1 << i):
                     self._send(_TXB + i * _ELEM)
@@ -1758,6 +1780,8 @@ class Fdcan(Base):
 
     def inject(self, ident: int, data: bytes, xtd: bool = False) -> bool:
         if self.regs.get(0x18, 0) & 1:  # INIT: not on the bus
+            return False
+        if self.m.pins is not None and not self.m.pins.into(self.name + "_RX"):
             return False
         f, r1 = self._route(ident, xtd)
         if f is None:
@@ -1958,7 +1982,7 @@ def build_f0(machine, uid: bytes, flash_kb: int = 128) -> None:
                                     5: "DMA1_CH4_5"}.get(i, "DMA1_CH1")
         machine.bus.attach(p)
     for port in "ABCDF":
-        machine.bus.attach(GpioV2(machine, "GPIO" + port, 0x48000000 + 0x400 * "ABCDEF".index(port), port))
+        machine.bus.attach(GpioF0(machine, "GPIO" + port, 0x48000000 + 0x400 * "ABCDEF".index(port), port))
     machine.bus.map_window(0x40000000, 0x24000)
     machine.bus.map_window(0x48000000, 0x1800)
     machine.map_ram(0x1FFF0000, 0x10000)

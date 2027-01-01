@@ -39,6 +39,7 @@ class Sh36735(SpiDevice):
         self._out: List[int] = []
         if cs is not None:
             gpio, pin = cs
+            gpio.board(pin, low=cs_active_high)
             gpio.watchers.append(lambda p, lvl: self._cs(bool(lvl) == cs_active_high) if p == pin else None)
 
     def _cs(self, active: bool) -> None:

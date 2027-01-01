@@ -86,6 +86,8 @@ import math
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
+from ..wiring import wire
+
 TWO_PI = 2 * math.pi
 SQRT2 = math.sqrt(2)
 
@@ -187,10 +189,12 @@ class _Lines:
 
     def __init__(self, bus, pins: Dict[str, Tuple[str, int]]):
         self._pins = {n: (bus.get(f"GPIO{p}"), i) for n, (p, i) in pins.items()}
+        for gpio, pin in self._pins.values():
+            gpio.board(pin)
 
     def __getattr__(self, name: str) -> int:
         gpio, pin = self._pins[name]
-        return gpio.pin_out(pin)
+        return gpio.level_on(pin)
 
 
 # ===================================================================== DC/DC
@@ -209,6 +213,7 @@ class MiniDcdcPlant:
         self.a1 = m.bus.get("ADC1").values
         self.a2 = m.bus.get("ADC2").values
         self.gpio_a, self.gpio_b = m.bus.get("GPIOA"), m.bus.get("GPIOB")
+        wire(m, "mini-dcdc")
         m.bus.get("GPIOC").set_input(13, 0)
         self.comp = m.bus.get("COMP")
         self.trips = CompTrips(m)
@@ -307,6 +312,7 @@ class MiniInverterPlant:
         self.trips = CompTrips(m)
         self.tim2 = bus.get("TIM2")
         self.tim2.external_cc = 1 << 3 | 1 << 4
+        wire(m, "mini-inverter")
         self.lines = _Lines(bus, {"discharge": ("A", 12), "off_grid": ("C", 8), "relay_grid": ("B", 13),
                                   "relay_grid2": ("B", 14), "relay_inv": ("B", 15), "bypass": ("C", 14)})
         self.eeprom = I2cEeprom(0x57, 8192, 2, 32, eeprom_path, m.clock)

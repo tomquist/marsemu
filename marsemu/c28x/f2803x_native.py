@@ -144,7 +144,7 @@ class NativeEpwm(f2803x_pwm.Epwm):
     def period_cycles(self):
         return _fp().fp(self._core, OP_EP_PERIOD, self.index)
 
-    def duty(self, ch: str = "A") -> float:
+    def block_duty(self, ch: str) -> float:
         return _fp().fp(self._core, OP_EP_DUTY, self.index, 0 if ch == "A" else 1)
 
     def outputs_enabled(self) -> bool:

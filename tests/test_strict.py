@@ -23,6 +23,7 @@ def chip(code=SPIN, handler=SPIN, strict=True, seed=0, r0=0, r1=0):
     m.load_flash(bytes(image))
     if strict:
         enable(m, seed)
+        m.pins = None                # wired without a set-up: the pins have tests of their own (test_pins.py)
     m.reset()
     return m
 
