@@ -1028,8 +1028,9 @@ class Machine:
         if self.clock.cycles >= self._flash_until:
             return False
         off, (lo, hi) = self.pc, self._flash_range
+        in_sram = self._at_zero_sram and off < self.flash_base
         off -= self.flash_base if off >= self.flash_base else 0
-        if not lo <= off < hi:
+        if in_sram or not lo <= off < hi:
             return False
         self._held_until = self._flash_until
         return True

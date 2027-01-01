@@ -122,6 +122,22 @@ def test_the_instructions_at_address_0_are_checked_where_they_are():
         assert bool(m.fault) is ((sram if on else flash) == LDR)
 
 
+def test_code_in_the_sram_at_address_0_runs_on_during_an_erase():
+    from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R3
+    for on, pc in ((3, 0x20000400), (3, 0x400), (0, 0x400)):
+        m = remapped()
+        code = with_regs(STR + b"\x01\x33\xfd\xe7")[:-2]           # FLASH_CR = PER | STRT; 1: adds r3, #1; b 1b
+        m.write(0x20000400, code)
+        m.load_flash(code, 0x400)
+        m.load_flash(struct.pack("<2I", FLASH + 0x10, 0x42), 0x100)
+        for reg, v in ((RCC, 1), (0x40010000, on), (FLASH + 4, 0x45670123), (FLASH + 4, 0xCDEF89AB), (FLASH + 0x10, 2),
+                       (FLASH + 0x14, 0x08010000)):
+            m.bus.write(reg, v)
+        m.rw(UC_ARM_REG_PC, pc | 1)
+        m.run(seconds=0.01)
+        assert texts(m) == [] and (m.rr(UC_ARM_REG_R3) > 0x08000200) is bool(on)
+
+
 def test_an_interrupt_that_waits_takes_the_new_vectors():
     from unicorn.arm_const import UC_ARM_REG_PRIMASK
     code = with_regs(STR + b"\x62\xb6")                         # CFGR1 = 3; cpsie i
