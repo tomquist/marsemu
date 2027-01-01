@@ -104,7 +104,7 @@ class InstructionCounter:
 
 
 class Arm9Machine:
-    #: the bus asks; strict mode (core.strict) knows the N32G45x only
+    #: the bus asks; this chip has no strict mode (core.strict)
     strict = False
 
     def __init__(self, *, hz: int, flash_size: int, ram: List[tuple], windows: List[tuple], cpi: float = 2,

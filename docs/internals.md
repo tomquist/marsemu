@@ -170,10 +170,12 @@ How exact the DMA, the ADC and the serial blocks are:
   The STM32 ADCs raise no interrupts and have no watchdog; the G4's
   are triggered by a timer's TRGO or the HRTIM.
 * **Comparators, DAC and HRTIM faults** (STM32G4, after RM0440): COMP1 to 7 compare a pin that a
-  board model drives with a DAC channel, and pass edges on to EXTI and to the HRTIM's fault inputs. An HRTIM fault switches the outputs off that enable it and
+  board model drives with a DAC channel, and pass edges on to EXTI and to the HRTIM's fault inputs.
+  An HRTIM fault switches the outputs off that enable it and
   leaves them off until the firmware enables them again, which works only once the fault is over.
   Locked comparators and fault inputs keep their configuration until a reset.
-  Not modelled: VREFINT and pins as the comparators' inverting input (strict mode notes it), hysteresis, blanking, the fault inputs' filters and pins, the DAC's hardware
+  Not modelled: VREFINT and pins as the comparators' inverting input (strict mode notes it),
+  hysteresis, blanking, the fault inputs' filters and pins, the DAC's hardware
   triggers and waves, external events (a cycle-by-cycle current limit), delays.
 * **Analog pins** read 0 in the input register on the STM32s, whatever drives them (RM0440 9.3.12).
 
@@ -343,8 +345,8 @@ inverter boards 115 and 116 of the Venus D print a string from a null pointer at
 
 Not covered here: the G4's timers beyond what the N32's rules say, write protection and
 the option bytes' effects, the ECC, how the bit rate of the FDCAN fits the other nodes, the clock of the I2C against
-its set-up and hold times, the SPI's receive FIFO (one frame here) and data packing, comparators,
-operational amplifiers and DACs, and the HRTIM's faults.
+its set-up and hold times, the SPI's receive FIFO (one frame here) and data packing, the
+operational amplifiers, and what is [not modelled](#peripherals) of the comparators, the DAC and the HRTIM's faults.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)
 
