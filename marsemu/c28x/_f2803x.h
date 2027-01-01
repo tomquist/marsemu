@@ -686,6 +686,8 @@ static int ep_needs_events(Core *c, NEpwm *e) {
             if (n->regs[0x00] & 0x4) {
                 int64_t p; uint32_t ph, ct;
                 ep_sync_key(n, &p, &ph, &ct);
+                /* in step: for good only with a period that fits the master's and stays as it is */
+                if (e->prd_pend || n->prd_pend || (p && ep_period_cycles(e) % p)) return 1;
                 if (!(n->sync_valid && n->sync_mprd == ep_period_cycles(e) && n->sync_prd == p && n->sync_phs == ph
                       && n->sync_ctl == ct))
                     return 1;
@@ -715,9 +717,12 @@ static void ep_restart(Core *c, NEpwm *e, int64_t ctr, int dir) {
     ep_schedule(c, e);
 }
 
+static int ep_boundary(Core *c, NEpwm *e, int kind);
+
 static void ep_sync_in(Core *c, NEpwm *e) {
     uint32_t t = e->regs[0x00];
     if (!(t & 0x4) || e->stopped) return;
+    if (e->ev_t <= c->cycles && ep_boundary(c, e, e->ev_kind) < 0) return;  /* its turning point now comes first */
     ep_catch_up(c, e);
     int64_t phs = e->regs[0x03];
     int dir = 1;
@@ -878,11 +883,19 @@ static uint32_t ep_read(Core *c, NEpwm *e, uint32_t off) {
     return off < 0x40 ? e->regs[off] : 0;
 }
 
+/* count from the current TBCLK tick on */
+static void ep_anchor_now(Core *c, NEpwm *e) {
+    int64_t ct = ep_counter(c, e);
+    int d = ep_direction(c, e);
+    e->anchor_t = c->cycles - pymod(c->cycles - e->anchor_t, ep_div(e));
+    e->anchor_ctr = ct;
+    e->dir = d;
+}
+
 static void ep_rearm(Core *c, NEpwm *e) {
     if (e->ev_t == FP_NONE_T && ep_mode(e) != EP_FREEZE && e->prd && ep_needs_events(c, e)) {
-        int64_t part = pymod(c->cycles - e->anchor_t, ep_div(e));
-        ep_restart(c, e, ep_counter(c, e), ep_direction(c, e));
-        if (part) { e->anchor_t -= part; ep_schedule(c, e); }
+        ep_anchor_now(c, e);
+        ep_schedule(c, e);
     }
 }
 
@@ -908,9 +921,9 @@ static int ep_write_inner(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
             int64_t ct = ep_counter(c, e);
             ep_restart(c, e, ct < (int64_t)v ? ct : (int64_t)v, ep_direction(c, e));
         } else {
-            if (e->prd == 0 || ep_mode(e) == EP_FREEZE) { e->prd = v; ep_schedule(c, e); }
             e->prd_shadow = v;
-            e->prd_pend = 1;
+            e->prd_pend = e->prd != 0 && ep_mode(e) != EP_FREEZE;
+            if (!e->prd_pend) { e->prd = v; ep_schedule(c, e); }
         }
         return 0;
     case 0x09:
@@ -926,8 +939,8 @@ static int ep_write_inner(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
         int64_t ct = ep_counter(c, e);
         int d = ep_direction(c, e);
         e->regs[0x00] = (uint16_t)(v & ~0x40u);
-        if (v & 0x40) ep_sync_in(c, e);
         ep_restart(c, e, ct, d);
+        if ((v & 0x40) && !(v & 0x30)) { ep_sync_in(c, e); ep_sync_out(c, e); }     /* SWFSYNC, passed on */
         return 0;
     }
     case 0x1C: e->etflg &= ~v; return 0;
@@ -951,9 +964,11 @@ static int ep_write_inner(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
 
 static int ep_write(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
     ep_catch_up(c, e);
+    /* shadow loads wait for a turning point still to come */
+    if (off == 0x05 || off == 0x07 || off == 0x09 || off == 0x0A) ep_anchor_now(c, e);
     if (ep_write_inner(c, e, off, v) < 0) return -1;
     switch (off) { case 0x05: case 0x09: case 0x0A: case 0x19: case 0x1A: case 0x00: case 0x07: ep_rearm(c, e); }
-    if (off == 0x00 || off == 0x03 || off == 0x04) ep_out_of_step(c, e);
+    if (off == 0x00 || off == 0x03 || off == 0x04 || off == 0x05) ep_out_of_step(c, e);
     return c->err ? -1 : 0;
 }
 

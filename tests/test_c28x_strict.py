@@ -401,6 +401,68 @@ def test_a_sync_slave_moved_by_software_is_synchronized_again():
     assert got == [0, 20] and rep == []
 
 
+def test_a_new_period_waits_for_zero_and_keeps_the_epwms_in_step():
+    def script(m):
+        cpu, a, b = epwm_pair(m)
+        cpu.wr16(EPWM1 + 0x43, 25)              # TBPHS
+        m.advance(300 / 60e6)
+        while a.counter() < 80:                 # ePWM1 is at zero first, with ePWM2 still in its old period
+            m.advance(1 / 60e6)
+        cpu.wr16(EPWM1 + 5, 149)
+        cpu.wr16(EPWM1 + 0x45, 149)
+        cpu.wr16(EPWM1 + 9, 30)                 # CMPA
+        out = [a.counter() in range(80, 90), a.period_cycles(), a.cmpa]
+        m.advance(600 / 60e6)
+        return out + [a.period_cycles(), a.cmpa, (b.counter() - a.counter()) % 150]
+    got, rep = everywhere(script)
+    assert got == [True, 100, 0, 150, 30, 25] and rep == []
+
+
+def test_a_sync_slave_with_another_period_is_synchronized_every_time():
+    def script(m):
+        cpu, a, b = epwm_pair(m)
+        cpu.wr16(EPWM1 + 5, 149)
+        m.advance(300 / 60e6)
+        out = []
+        for _ in range(8):
+            m.advance(37 / 60e6)
+            out.append(b.counter() - a.counter() % 100)
+        return out
+    got, rep = everywhere(script)
+    assert got == [0] * 8 and rep == []
+
+
+def test_a_software_sync():
+    def script(m):
+        cpu, a, b = epwm_pair(m)
+        cpu.wr16(EPWM1 + 0x43, 70)
+        cpu.wr16(EPWM1, 0)                      # no sync at zero
+        out = []
+        for reg, v in ((EPWM1 + 0x40, 0x44), (EPWM1, 0x40), (EPWM1, 0x50)):     # SWFSYNC; not with SYNCOSEL 1
+            cpu.wr16(EPWM1 + 0x44, 10)
+            cpu.wr16(reg, v)
+            out.append(70 <= b.counter() < 75)
+        return out
+    got, rep = everywhere(script)
+    assert got == [True, True, False] and rep == []
+
+
+def test_a_sync_at_zero_keeps_the_slaves_own_events():
+    def script(m):
+        cpu, a, b = epwm_pair(m)
+        for base in (EPWM1, EPWM1 + 0x40):
+            cpu.wr16(base + 0x19, 9)            # interrupt at zero
+            cpu.wr16(base + 0x1A, 1)
+        n = 0
+        for _ in range(10):
+            cpu.wr16(EPWM1 + 0x5C, 1)           # ETCLR
+            m.advance(100 / 60e6)
+            n += cpu.rd16(EPWM1 + 0x5B) & 1
+        return n
+    got, rep = everywhere(script)
+    assert got == 10 and rep == []
+
+
 # --------------------------------------------------------------------- memory
 def test_memory_that_is_not_there():
     def script(m):
