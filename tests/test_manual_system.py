@@ -684,11 +684,53 @@ def test_the_bus_fault_address_can_be_written():
     assert m.bus.read(0xE000ED38) == 0x20010142
 
 
-def test_deep_sleep_is_listed():
+def test_standby_is_listed():
     m = chip(code=struct.pack("<2H", 0xBF30, 0xE7FD))
+    m.bus.get("PWR").regs[0] |= 2
     m.nvic.scr = 4
     m.run(seconds=0.0001)
     assert len(texts(m)) == 1 and "SLEEPDEEP" in texts(m)[0]
+
+def stopped(ctrl=0, ctrl2=1, **kw):
+    """Stopped with the pin PC2 (EXTI2) to wake it."""
+    m = chip(code=b"\x30\xbf" + SPIN, **kw)                     # wfi
+    m.nvic.scr = 4
+    m.bus.get("PWR").regs.update({0x00: 0x100 | ctrl, 0x08: 0x2E4 | ctrl2})
+    m.bus.get("EXTI").regs.update({0x00: 4, 0x08: 4})
+    m.bus.get("AFIO").regs[0x08] = 2 << 8
+    m.nvic.enabled[16 + 8] = m.nvic.enabled[15] = m.nvic.enabled[16 + 28] = True
+    m.write(0x20001000, b"kept")
+    m.write(0x20020000, b"kept")
+    m.bus.get("TIM2").regs[0x2C] = 1234
+    m.run(seconds=0.001)
+    return m
+
+
+@pytest.mark.parametrize("ctrl2", [0, 1])
+def test_in_stop_only_the_exti_wakes(ctrl2):
+    m = stopped(ctrl2=ctrl2)
+    m.nvic.set_pending(16 + 28)                             # a timer's: its clock stands still
+    m.nvic.set_pending(15)
+    m.run(seconds=0.001)
+    assert m._sleeping
+    m.bus.get("EXTI").trigger(2)
+    m.run(seconds=0.001)
+    rcc = m.bus.get("RCC")
+    assert m.nvic.irq_count[16 + 8] == 1 and m.nvic.irq_count[16 + 28] == 0 and texts(m) == []
+    assert rcc.regs[CFG] & 0xF == 0 and rcc.regs[CTRL] & 0x03030003 == 3
+    assert (m.read(0x20001000, 4) == b"kept", m.bus.get("TIM2").regs.get(0x2C) == 1234) == (not ctrl2, not ctrl2)
+    assert m.read(0x20020000, 4) == b"kept"
+    m.nvic.set_pending(16 + 28)
+    assert m.nvic.pending[16 + 28]
+
+
+def test_the_independent_watchdog_ends_a_stop_if_it_may():
+    for may in (False, True):
+        m = stopped()
+        m.bus.get("PWR").regs[0x08] |= may << 10
+        m.bus.get("IWDG").write32(0x00, 0xCCCC)
+        assert (expires(m, 1.0) is not None) is may
+
 
 
 def test_power_register_reset_values():

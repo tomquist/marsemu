@@ -4543,9 +4543,52 @@ class Can(Base):
 
 # --------------------------------------------------------------------------- misc
 class Pwr(Base):
+    """Power control, with STOP0 and STOP2 (4.2.2, 4.2.3).  While the chip is stopped only the interrupts of the
+    EXTI, so pins and the RTC, wake it; the IWDG counts on.  What the other blocks would do meanwhile (events of
+    timers, received frames) still happens in their registers, but asks for no interrupt: on the chip their
+    clocks stand still.  Afterwards the HSI is the system clock in the RCC; the emulator's time keeps its rate."""
+
+    #: what keeps its registers in STOP2, and the end of the SRAM that is lost in it
+    KEPT, LOST_SRAM = ("RCC", "PWR", "RTC", "BKP", "IWDG", "EXTI", "GPIO", "FLASH"), 0x20000
+
     def reset(self):
         super().reset()
         self.regs.update({0x08: 0x6E4, 0x0C: 0x5B70})
+        self._resume()
+
+    def _resume(self) -> None:
+        self.m.nvic.__dict__.pop("set_pending", None) if hasattr(self.m, "nvic") else None
+
+    def deep_sleep(self) -> bool:
+        """WFI or WFE with SLEEPDEEP: False for STANDBY (CTRL.PDS), which is not modelled."""
+        ctrl, nvic = self.regs.get(0x00, 0), self.m.nvic
+        if ctrl & 2:
+            return False
+        if nvic.pend_set:
+            return True                                     # it goes on at once
+        stop2 = self.regs.get(0x08, 0) & 1 and not ctrl & 1
+        wakes = {16 + irq for irq in self.m.bus.get("EXTI")._lines}
+
+        def set_pending(exc: int) -> None:
+            if exc in wakes and nvic.enabled[exc]:
+                self._resume()
+                self._woken(stop2)
+                nvic.set_pending(exc)
+            elif exc in wakes:
+                nvic.pending[exc] = True
+        nvic.set_pending = set_pending
+        return True
+
+    def _woken(self, stop2: bool) -> None:
+        bus = self.m.bus
+        rcc = bus.get("RCC").regs
+        rcc[0x00] = rcc.get(0x00, 0) & ~0x03030000 | 3      # HSE and PLL off, HSI on
+        rcc[0x04] = rcc.get(0x04, 0) & ~0xF
+        if stop2:
+            self.m.write(self.m.sram_base, random.Random(self.m.clock.cycles).randbytes(min(self.LOST_SRAM, self.m.sram_size)))
+            for name, p in bus.peripherals.items():
+                if not name.startswith(self.KEPT) and p.base < 0xE0000000:       # those are the core's
+                    p.reset()
 
     def write32(self, off, v):
         self.regs[off] = v & ~0xC if off == 0x00 else v     # CWKUP, CSBVBAT: always read 0

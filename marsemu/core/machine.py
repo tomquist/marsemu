@@ -1447,9 +1447,11 @@ class Machine:
                     except UcError:
                         prev = 0
                     if prev in (0xBF30, 0xBF20):
-                        if self.strict and self.nvic.scr & 4:
-                            self.violation("power", "deep sleep", "WFI or WFE with SLEEPDEEP set: marsemu knows no STOP "
-                                           "or STANDBY mode and only sleeps")
+                        if self.nvic.scr & 4:
+                            stop = getattr(self.bus.peripherals.get("PWR"), "deep_sleep", None)
+                            if not (stop and stop()) and self.strict:
+                                self.violation("power", "deep sleep", "WFI or WFE with SLEEPDEEP set: marsemu knows no "
+                                               + ("STANDBY" if stop else "STOP or STANDBY") + " mode here and only sleeps")
                         if not self.nvic.pend_set:
                             self._sleeping = True
                 break
