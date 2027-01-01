@@ -105,6 +105,8 @@ class ECan(C28xPeripheral):
         if self._tx_ev is not None:
             self._tx_ev.cancel()
             self._tx_ev = None
+        if self.m.pins is not None:
+            self.m.pins.changed()           # CANTIOC and CANRIOC, also with CANMC.SRES
 
     # -- 32-bit views
     def r32(self, off: int) -> int:
@@ -195,7 +197,7 @@ class ECan(C28xPeripheral):
         if not trs or self.regs.get(CANMC, 0) & MC_CCR:
             return
         pins = self.m.pins
-        if pins is not None and not (pins.out("CANTXA") and pins.into("CANRXA")):
+        if pins is not None and not pins.can("CAN"):
             self._tx_ev = self.m.clock.after_ms(1, self._tx_next, "ecan-tx")      # waits for its pins
             return
         # highest transmit priority level first, then the highest mailbox number

@@ -190,7 +190,8 @@ def test_spi_lines(missing, got, answer):
     spi.write32(0x00, 0x344)
     spi.write32(0x0C, 0x12)
     m.run(seconds=0.2)
-    assert spi.device.got == got and len(problems(m)) == (missing is not None)
+    assert spi.device.got == got and len(problems(m)) == (missing in ("PA5", "PA7"))
+    assert len(notes(m)) == (missing == "PA6")                              # a master that only sends needs no MISO
     assert spi.read32(0x0C) == (answer if missing != "PA5" else 0xFF)
     if missing:
         put(m, missing, FLOAT if missing == "PA6" else AF)
@@ -229,6 +230,86 @@ def test_a_can_frame_waits_for_its_pins():
     assert sent == [(0x123, b"\x07", False)] and can.regs[0x08] >> 26 & 1 and can.inject(1, b"1")
 
 
+def test_a_can_frame_that_waits_can_be_given_up():
+    """20.4.1: ABRQM ends the request of a mailbox that is pending."""
+    m = machine()
+    can, sent = m.bus.get("CAN1"), []
+    can.tx_listeners.append(lambda *f: sent.append(f))
+    can.write32(0x00, 0)
+    can.write32(0x180, 0x123 << 21 | 1)
+    can.write32(0x08, 1 << 7)
+    assert can.regs[0x08] & 0xF == 1 and can.regs[0x08] >> 26 & 1 and not can.regs[0x180] & 1
+    put(m, "PA12", AF)
+    put(m, "PA11", PULL)
+    m.run(seconds=0.2)
+    assert sent == [] and problems(m) == []
+
+
+def test_a_can_controller_that_is_off_asks_for_no_pin():
+    m = machine()
+    can = m.bus.get("CAN1")
+    assert not can.inject(1, b"1")                                          # asleep since the reset
+    m.run(seconds=0.2)
+    assert problems(m) == notes(m) == []
+
+
+def test_a_can_frame_whose_pins_come_in_time_is_no_violation():
+    m = machine()
+    can = m.bus.get("CAN1")
+    can.write32(0x00, 0)
+    can.write32(0x180, 1)
+    m.run(seconds=0.01)
+    put(m, "PA12", AF)
+    put(m, "PA11", PULL)
+    m.run(seconds=0.2)
+    assert can.regs[0x08] >> 26 & 1 and problems(m) == []
+
+
+@pytest.mark.parametrize("ctrl,mosi,pins_used", [(0x344 | 0x400, None, {"SPI1_SCK", "SPI1_MISO"}),
+                                                 (0x344 | 0x8000, AF, {"SPI1_SCK", "SPI1_MOSI"}),
+                                                 (0x344 | 0xC000, AF, {"SPI1_SCK", "SPI1_MOSI"})])
+def test_spi_modes_that_need_fewer_pins(ctrl, mosi, pins_used):
+    """Table 7-45: with one data line MISO is free; RONLY sends nothing."""
+    m = machine()
+    spi = m.bus.get("SPI1")
+    spi.device = Echo()
+    put(m, "PA5", AF)
+    put(m, "PA7", mosi) if mosi else put(m, "PA6", FLOAT)
+    spi.write32(0x00, ctrl)
+    spi.write32(0x0C, 0x12)
+    m.run(seconds=0.2)
+    assert len(spi.device.got) == 1 and problems(m) == notes(m) == [] and set(m.pins.used) == pins_used
+
+
+def test_qspi_io1_may_be_an_input():
+    """Before table 7-36: in single-line mode QSPI_IO1 is MISO: an alternate output, or a floating or pull-up input."""
+    m = machine()
+    q = m.bus.get("QSPI")
+    q.device = Echo()
+    for pin in ("PA4", "PA5", "PA6"):
+        put(m, pin, AF)
+    assert q._xfer(1) == 0 and q.device.got == [1]                          # the flash hears it, the answer is lost
+    put(m, "PA7", FLOAT)
+    assert q._xfer(2) == 0x5A
+    put(m, "PA5", ANALOG)
+    q._xfer(3)
+    assert q.device.got == [1, 2]
+
+
+def test_a_reset_ends_the_wait_for_a_pin():
+    b = Uart()
+    g = b.m.bus.get("GPIOC")
+    g.board(4, low=False)
+    b.receive(b"x")
+    g.write32(0x10, 1 << 4)                                                 # the level first, then the mode
+    g.write32(0x14, 1 << 4)
+    put(b.m, "PA10", FLOAT)
+    put(b.m, "PC4", OUT)
+    b.m.reset()                                                             # takes both pins back
+    b.m.run(seconds=0.2)
+    assert problems(b.m) == []
+
+
 def test_a_timer_gives_no_pwm_without_its_pin():
     m = machine()
     t = m.bus.get("TIM8")
@@ -254,6 +335,8 @@ def test_adc_and_dac_pins():
     assert adc._samples([1]) == [1234] and "analog mode" in notes(m)[0]
     put(m, "PA0", OUT)
     assert adc._samples([1]) == [0] and "PA0 is an output" in problems(m)[0]
+    m.bus.get("GPIOA").write32(0x10, 1)                                     # the level changes, the pin's mode does not
+    assert adc._samples([1]) == [4095] and adc._samples([1, 2]) == [4095, adc.sample(2)]
     put(m, "PA4", FLOAT)
     m.bus.get("DAC").write32(0x00, 1)
     m.run(seconds=0.2)
@@ -427,6 +510,52 @@ def test_a_capture_from_inside_needs_no_pin():
     assert t.regs[0x10] & 2
 
 
+def test_a_capture_from_the_other_channels_pin():
+    """CCxS = 2: channel 2 measures the input of channel 1."""
+    m = machine("g4")
+    t = m.bus.get("TIM2")
+    t.write32(0x18, 2 << 8)
+    t.write32(0x20, 1 << 4)
+    put(m, "PA1", 1)
+    t.capture(2)
+    assert not t.regs.get(0x10, 0) & 4
+    put(m, "PA0", 1)
+    t.capture(2)
+    assert t.regs[0x10] & 4
+
+
+@pytest.mark.parametrize("soc,af", [("g4", 7), ("f0", 1)])
+def test_swapped_uart_pins(soc, af):
+    b = Uart(soc)
+    b.u.write32(b.u.O_CR1, 0)
+    b.u.write32(0x04, 1 << 15)                                              # CR2.SWAP
+    b.u.write32(b.u.O_CR1, b.u.CR1_UE | 8 | b.u.CR1_RE)
+    put(b.m, "PA10", af)
+    b.send(1)
+    assert b.sent == b"\x01" and not b.receive(b"x")
+    put(b.m, "PA9", af)
+    assert b.receive(b"x") and "CR2.SWAP" in notes(b.m)[0]
+
+
+def test_fdcan_requests_wait_and_can_be_given_up():
+    """RM0440, 44.4.27 to 44.4.32."""
+    m = machine("g4")
+    can, sent = m.bus.get("FDCAN2"), []
+    can.tx_listeners.append(lambda *f: sent.append(f))
+    can.write32(0x18, 0)
+    can.write32(0xCC, 1)
+    can.write32(0xCC, 1)                                                    # again: ignored
+    can.write32(0xCC, 2)
+    assert can.read32(0xC8) == 3 and can.read32(0xC4) == 2 << 16 | 1 and can.regs.get(0xD4, 0) == 0
+    can.write32(0xD0, 2)
+    assert can.read32(0xC8) == 1 and can.read32(0xD8) == 2
+    put(m, "PB5", 9)
+    put(m, "PB6", 9)
+    m.run(seconds=0.2)
+    assert len(sent) == 1 and can.read32(0xC8) == 0 and can.read32(0xC4) == 3 and can.read32(0xD4) == 1
+    assert problems(m) == []
+
+
 def test_fdcan_and_i2c_of_the_g4():
     m = machine("g4")
     i2c = m.bus.get("I2C1")
@@ -546,7 +675,8 @@ def test_ecan_needs_its_mux_and_the_io_control_registers():
     c.write(0x2C, 8)                                                        # CANRIOC.RXFUNC
     later(m, 0.01)
     assert len(sent) == 1
-    assert any("GPIO31" in t for t in problems(m))
+    c.write(0x14, 0x20)                                                     # CANMC.SRES takes them back
+    assert not m.pins.out("CANTXA") and "TXFUNC" in problems(m)[-1]
 
 
 @pytest.mark.parametrize("native", [False, True])

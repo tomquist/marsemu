@@ -622,7 +622,9 @@ class Gpio(Base):
         self.outputs, self._idle = 0xFFFF, 0
         #: pins that the board reads (enables, relays), and those of them that it holds low itself
         self.board_pins = self.board_low = 0
-        self._board_off = self._board_check = 0
+        self._board_off = 0
+        #: pins that were written but are no outputs, and when to look again
+        self._board_check, self._board_ev = 0, None
         #: strict mode: pins that the debug port keeps
         self.kept = 0
         #: (pin, fn): ``fn(level)`` whenever what the MCU drives on ``pin``
@@ -637,6 +639,7 @@ class Gpio(Base):
         strength = {"F": 0xF03F, "G": 0x023F}.get(self.port, 0xFFFF)
         self.regs.update({0x00: 0, 0x04: 0, 0x0C: 0, 0x20: strength, 0x24: strength, **self.RESET.get(self.port, {})})
         self._frozen, self._lock_steps = (0, 0), ()
+        self._board_check = 0
         self._notify_drives(before)
         self._reconfigured(0xFFFF)
 
@@ -704,11 +707,13 @@ class Gpio(Base):
     def _check_board(self, pins: int) -> None:
         """Strict mode: pins that the board reads are written, but are no outputs (they may become some soon)."""
         if not self._board_check:
-            self.m.clock.after_ms(100, self._board_checked, "gpio-check")
+            if self._board_ev is not None:          # from before a reset
+                self._board_ev.cancel()
+            self._board_ev = self.m.clock.after_ms(100, self._board_checked, "gpio-check")
         self._board_check |= pins
 
     def _board_checked(self) -> None:
-        pins, self._board_check = self._board_check & self._board_off, 0
+        pins, self._board_check, self._board_ev = self._board_check & self._board_off, 0, None
         for pin in range(16):
             if pins >> pin & 1 and self.pin_out(pin) != self._idle >> pin & 1:
                 self.m.violation("pins", f"P{self.port}{pin}", f"P{self.port}{pin} is {'set' if self.pin_out(pin) else 'cleared'}"
@@ -3825,8 +3830,9 @@ class Spi(Base):
         xfer = self.device.xfer if self.device else lambda b: 0xFF
         pins = self.m.pins
         if pins is not None:
-            if self._routed != (pins.version, self.device):
-                self._routed, self._way = (pins.version, self.device), self._route(pins)
+            key = pins.version, self.device, self.regs.get(0x00, 0) & 0xC400
+            if self._routed != key:
+                self._routed, self._way = key, self._route(pins)
             if self._way is not None:
                 xfer = self._way
         if not self._wide:
@@ -3837,10 +3843,13 @@ class Spi(Base):
 
     def _route(self, pins) -> Optional[Callable[[int], int]]:
         """How a byte gets to the device and back with the pins as they are; None if nothing is in its way.
-        Assumed: the board holds an open MOSI high; an open MISO reads 0, as an analog pin does."""
-        device = self.device
-        sck, mosi = pins.out(self.name + "_SCK"), pins.out(self.name + "_MOSI")
-        miso = device is None or pins.into(self.name + "_MISO")
+        Assumed: the board holds an open MOSI high; an open MISO reads 0, as an analog pin does.  With one data
+        line (BIDIRMODE, BIDIROEN) that is MOSI both ways; RONLY leaves MOSI alone.  A missing MISO is only a
+        note: a master that just sends needs none (21.3.2, "send-only mode"), and its registers do not say so."""
+        device, c1 = self.device, self.regs.get(0x00, 0)
+        one, sends = c1 & 0x8000, c1 & 0x4000 if c1 & 0x8000 else not c1 & 0x400
+        sck, mosi = pins.out(self.name + "_SCK"), not sends or pins.out(self.name + "_MOSI")
+        miso = device is None or (one and sends) or pins.into(self.name + ("_MOSI" if one else "_MISO"), harmless=not one)
         if sck and mosi and miso:
             return None
         if not sck or device is None:           # the device sees no clock
@@ -4523,6 +4532,11 @@ class Can(Base):
             return
         if off == 0x08:  # TSTS: rc_w1
             self.regs[0x08] = self.regs.get(0x08, 0) & ~(v & 0x00838383)
+            for mb in range(3):             # ABRQ: a frame that still waits for the pins is given up (20.4.6)
+                if v >> 8 * mb & 0x80 and self.regs.get(0x180 + 0x10 * mb, 0) & 1:
+                    self.regs[0x180 + 0x10 * mb] &= ~1
+                    self.regs[0x08] = self.regs[0x08] & ~(0xF << 8 * mb) | 1 << 8 * mb | 1 << 26 + mb
+                    self.update_irq()
             return
         if off == 0x0C:  # RFF0: release mailbox
             if v & 0x20 and self.rx:
@@ -4541,8 +4555,8 @@ class Can(Base):
         if not tmi & 1:                     # a reset since
             return
         pins = self.m.pins
-        if pins is not None and not (pins.out(self.name + "_TX") and pins.into(self.name + "_RX")):
-            self.regs[0x08] = self.regs.get(0x08, 0) & ~(1 << 26 + mb)
+        if pins is not None and not pins.can(self.name + "_"):
+            self.regs[0x08] = self.regs.get(0x08, 0) & ~(0xF << 8 * mb | 1 << 26 + mb)
             self.m.clock.after_ms(1, lambda: self._send(off), self.name + "-tx")
             return
         ide = bool(tmi & 4)
@@ -4556,8 +4570,9 @@ class Can(Base):
         self.update_irq()
 
     def inject(self, ident: int, data: bytes, ide: bool = False) -> bool:
-        if self.m.pins is not None and not self.m.pins.into(self.name + "_RX"):
-            return False
+        pins = self.m.pins
+        if pins is not None and (self.m.strict and pins.active(self.name + "_RX") is None or not pins.into(self.name + "_RX")):
+            return False                    # it is off the bus: no clock, INIRQ or SLPRQ
         if len(self.rx) >= 3:  # FIFO 0 is three messages deep: overrun
             self.regs[0x0C] = self.regs.get(0x0C, 0) | 0x10
             return False
@@ -4637,7 +4652,9 @@ class Qspi(Base):
         pins = self.m.pins
         if pins is not None and not pins.quad(self.name):
             return 0xFF
-        return self.device.xfer(b & 0xFF) if self.device is not None else 0xFF
+        v = self.device.xfer(b & 0xFF) if self.device is not None else 0xFF
+        # IO1 is MISO of a standard frame, and may be an input then (above table 7-36)
+        return v if pins is None or pins.into(self.name + "_IO1") else 0
 
     def _tx(self, v: int) -> None:
         ctrl0 = self.regs.get(self.CTRL0, 0)

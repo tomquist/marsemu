@@ -360,7 +360,8 @@ all signals are connected, and what would be missing is only logged (`emu.pins`)
   7-36), `PL_CFG` and `PH_CFG` what each pin is. An output needs an alternate function output, an input any
   mode but analog, where the input stage is off (7.2.1, table 7-2). An output mode on an input pin is a note
   if nothing drives against the signal (an alternate function or an open drain), and a violation with a
-  push-pull general output. Exempt is MISO, for which table 7-45 allows it. I2C with a push-pull output is a
+  push-pull general output. Exempt are the signals for which tables 7-43 to 7-48 allow it (SPI data lines, a
+  UART's TX in half duplex, QSPI data). I2C with a push-pull output is a
   note. So are two blocks that drive the same pin. The five pins of the debug port (PA13 to PA15, PB3, PB4)
   belong to nothing else until `SW_JTAG_CFG` releases them. A remap value that the manual calls unused gives
   no pin. The manual contradicts itself in three places: for I2C2 and I2C3 fully remapped (the register's text
@@ -368,7 +369,9 @@ all signals are connected, and what would be missing is only logged (`emu.pins`)
   is accepted with both values given.
 * **STM32G4 and STM32F0**: `MODER` and `AFRL`/`AFRH`, with the datasheets' tables (`data/pins_stm32.json`).
   Two pins with the same input signal are a note: the manual does not say which one counts. A timer's capture
-  channel needs no pin if `TISEL` takes it from a comparator.
+  channel needs no pin if `TISEL` takes it from a comparator, and with `CCxS` = 2 it is the other channel's pin.
+  `CR2.SWAP` exchanges a UART's RX and TX; that is a note, as no board is known to have its lines that way, and the
+  emulated board is connected all the same.
 * **C2000** (SPRUI10, 1.4): `GPAMUX1`, `GPAMUX2` and `GPBMUX1`; the eCAN needs `TXFUNC` and `RXFUNC`, too. An
   input with no pin, or with two, is not connected at all (table 1-59), so two pins are a violation here. The
   ADC and the comparators get their inputs whatever `AIOMUX1` says (figure 1-56), so that is not looked at.
@@ -379,18 +382,26 @@ What happens then, and when it is listed:
 
 * A byte sent without a pin is a violation at once. A PWM output is one after 100 ms, as firmware may start
   the timer first and connect its pin last; the board sees a duty of 0 until then. An input is one 100 ms
-  after something came in, or a note if its pin was set up meanwhile.
+  after something came in, or a note if its pin was set up meanwhile. A reset within that time ends the wait, and
+  nothing is listed.
 * SPI without a clock pin: the device sees nothing. Without MOSI it gets 0xFF, without MISO the MCU reads 0
   (both assumed: the manuals do not say what a block reads that no pin is connected to, or what the board does
-  with an open line). The NSS pin is not looked at, as the boards select with a GPIO.
+  with an open line). Only the missing MISO is a note, not a violation: a master that just sends needs none, and its
+  registers do not tell. With one data line (`BIDIRMODE`) that is MOSI, and a receive-only master needs no MOSI
+  (table 7-45). The NSS pin is not looked at, as the boards select with a GPIO. Of the QSPI, NSS, CLK and IO0 have to
+  be outputs; IO1 may be an input (said before table 7-36). That is looked at for standard frames only: that dual and
+  quad frames need IO1 (and IO2, IO3) as outputs when they send is not checked.
 * I2C starts only with both lines; else nothing moves on the bus, as with the other refusals there (assumed).
-* A CAN frame waits in its mailbox until both pins are there: a controller sends only once it has seen the bus
-  idle. That one without its RX pin still enters and leaves the initialisation mode is a simplification.
-* ADC inputs, comparator inputs and the DAC's outputs want analog mode: a digital input there is a note, as
-  the conversion works, and so is a pin given to another block: control 146 to 148 of the Venus C/E leave
+* A CAN frame waits in its mailbox until both pins are there, and the firmware can give it up meanwhile (`ABRQM`,
+  `TXBCR`, `TRR`): a controller sends only once it has seen the bus idle. It is a violation after 100 ms. A
+  controller that is off or being set up hears nothing and needs no pin yet. That one without its RX pin still
+  enters and leaves the initialisation mode is a simplification.
+* ADC inputs, the STM32G4's comparator inputs and the N32G45x's DAC outputs want analog mode: a
+  digital input there is a note, as the conversion works, and so is a pin given to another block: control 146 to 148 of the Venus C/E leave
   COMP5 on PB13, an output of the HRTIM. A general output is a violation, and the ADC reads its level.
   N32G45x: the pins of ADC3 and ADC4 are not in the datasheet of the N32G452 and are not checked.
-* Not checked: RTS, CTS and clock lines of the UARTs, ETR and break inputs, the comparators' outputs, the
+* Not checked: the outputs of the STM32G4's DACs (which of them reach a pin is up to `MCR.MODE`), the comparators'
+  inverting inputs, RTS, CTS and clock lines of the UARTs, ETR and break inputs, the comparators' outputs, the
   HRTIM's external events and fault inputs, the QSPI's IO2 and IO3, external interrupts beyond what the pin
   reads, the trip zone pins of the ePWMs, and that PD0 and PD1 of the smaller N32 packages are the crystal's
   unless `PD01_RMP` is set (the boards' packages are not known).
@@ -402,8 +413,8 @@ the MCU is not taken into account. A pin that the board reads and that is still 
 firmware wrote it is a violation.
 
 The boards' wiring is not published. `tools/pins.py` runs images for a few seconds each and lists the pin of
-each signal (the HRTIM's and the ePWMs' outputs come from runs of whole devices, one or two versions each). All versions of a board's firmware that were available agree, so `marsemu/wiring.py` takes that
-as the wiring. A firmware that puts a signal on another pin the chip allows gets a note in strict mode: the
+each signal (the HRTIM's and the ePWMs' outputs come from runs of whole devices, one or two versions each). All versions of a
+board's firmware that were available agree, so `marsemu/wiring.py` takes that as the wiring. A firmware that puts a signal on another pin the chip allows gets a note in strict mode: the
 signal leaves the chip and the emulated board still gets it, but the real board may have nothing there.
 Signals that are missing here were not seen in use, which does not mean that the pin is free.
 

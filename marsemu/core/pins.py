@@ -38,6 +38,9 @@ class Found(NamedTuple):
 class PinMux:
     """What all chips share; the subclasses know the registers."""
 
+    #: what follows TX and RX in the name of a CAN signal
+    CAN_END = ""
+
     def __init__(self, machine):
         self.m = machine
         self._out: Dict[str, bool] = {}
@@ -74,13 +77,14 @@ class PinMux:
             ok = self._out[signal] = not (f.problem and self.m.strict)
         return ok
 
-    def into(self, signal: str) -> bool:
-        """Whether the input ``signal``, which somebody drives, enters the chip."""
+    def into(self, signal: str, harmless: bool = False) -> bool:
+        """Whether the input ``signal``, which somebody drives, enters the chip.  ``harmless``: the firmware may
+        not care, so that it does not is only a note."""
         ok = self._in.get(signal)
         if ok is None:
             f = self._find(signal, True)
             if f.problem and self.m.strict:
-                self._wait(signal)
+                self._wait(signal, note=harmless)
             elif f.problem:
                 self.report(signal, f"{signal} comes from no pin: {f.problem}")
             ok = self._in[signal] = not (f.problem and self.m.strict)
@@ -97,6 +101,10 @@ class PinMux:
                 self.report(signal, f"{signal} leaves the chip on no pin: {f.problem}")
             ok = self._out[signal] = not (f.problem and self.m.strict)
         return ok
+
+    def can(self, name: str) -> bool:
+        """Whether a CAN controller, which has a frame to send, is on the bus.  The frame waits for the pins."""
+        return all([self.pwm(name + "TX" + self.CAN_END), self.into(name + "RX" + self.CAN_END)])
 
     def bus(self, *signals: str) -> bool:
         """Whether an open-drain bus (I2C: SCL, SDA) works: each line goes out and comes in."""
@@ -117,19 +125,26 @@ class PinMux:
             self.report(f"{signal} {text}", f"{signal}: {text}", note=True)
         return f
 
-    def _wait(self, signal: str, inward: bool = True) -> None:
+    def _wait(self, signal: str, inward: bool = True, note: bool = False) -> None:
         """A signal without a pin: a violation if the firmware does not set the pin up soon, nor turns an output off."""
         if signal in self._pending:
             return
+        resets = self.m.reset_count
 
         def check():
             del self._pending[signal]
+            if self.m.reset_count != resets:        # a reset took the pins away since: look again
+                (self._in if inward else self._out).pop(signal, None)
+                self._groups.clear()
+                return
             f = self.find(signal, inward)
             if f.problem:
                 if inward or self.active(signal) is not None:
-                    self.report(signal, f"{signal} {'comes from' if inward else 'leaves the chip on'} no pin: {f.problem}")
+                    self.report(signal, f"{signal} {'comes from' if inward else 'leaves the chip on'} no pin: {f.problem}",
+                                note=note)
                 else:
                     self._out.pop(signal, None)     # ask again when it is on again
+                    self._groups.clear()
             elif inward:
                 self.report(f"{signal} late", f"{signal}: something came in before its pin was set up; it is lost", note=True)
         self._pending[signal] = self.m.clock.after_ms(GRACE_MS, check, "pins")
@@ -178,6 +193,7 @@ class CortexPins(PinMux):
     def __init__(self, machine):
         super().__init__(machine)
         self.ports = {n[-1]: p for n, p in machine.bus.peripherals.items() if n.startswith("GPIO")}
+        #: ADC -> version, its sequence, the channels whose pins the chip drives
         self._adc: Dict[str, tuple] = {}
 
     def port(self, pin: str):
@@ -230,25 +246,25 @@ class CortexPins(PinMux):
         return was[1]
 
     def quad(self, name: str) -> bool:
-        """Whether a QSPI block gets to its flash: clock, select and both data lines of a standard frame."""
-        return self.bus(name + "_NSS", name + "_CLK", name + "_IO0", name + "_IO1")
+        """Whether what a QSPI block sends gets to its flash: select, clock and the first data line."""
+        return self.bus(name + "_NSS", name + "_CLK", name + "_IO0")
 
     # -- analog inputs and outputs
     def analog(self, adc, seq) -> Optional[Dict[int, int]]:
         """The pins of a conversion's channels.  Returns channel -> value for those that the chip itself drives."""
         was = self._adc.get(adc.name)
         if was is not None and was[0] == self.version and was[1] == seq:
-            return was[2]
-        over = {}
-        for ch in seq:
-            pin = self.adc_pins.get(adc.name, {}).get(ch)
-            if pin:
-                self.used.setdefault(f"{adc.name}_IN{ch}", set()).add(pin)
-                level = self.analog_pin(pin, f"{adc.name}_IN{ch}")
-                if level is not None and self.m.strict:
-                    over[ch] = 4095 * level
-        self._adc[adc.name] = self.version, list(seq), over or None
-        return over or None
+            over = was[2]
+        else:
+            over = []
+            for ch in dict.fromkeys(seq):
+                pin = self.adc_pins.get(adc.name, {}).get(ch)
+                if pin:
+                    self.used.setdefault(f"{adc.name}_IN{ch}", set()).add(pin)
+                    if self.analog_pin(pin, f"{adc.name}_IN{ch}") is not None and self.m.strict:
+                        over.append((ch, *self.port(pin)))
+            self._adc[adc.name] = self.version, list(seq), over
+        return {ch: 4095 * p.pin_out(n) for ch, p, n in over} if over else None     # (the levels change)
 
     def analog_pin(self, pin: str, signal: str) -> Optional[int]:
         """Check a pin that ``signal`` needs as an analog one; the level that the port drives on it, if it does."""
@@ -347,8 +363,8 @@ class N32Pins(CortexPins):
     """N32G45x: a remap field moves a block's signals, the pin's mode has to fit their direction (7.2.5)."""
 
     adc_pins = N32_ADC
-    #: inputs for which the manual allows an alternate output mode as well (tables 7-44, 7-45, 7-48)
-    BIDIRECTIONAL = ("MISO", "TX", "SDA", "SCL", "IO0", "IO1", "IO2", "IO3")
+    #: inputs for which the manual allows an alternate output mode as well (tables 7-43 to 7-45, 7-48)
+    BIDIRECTIONAL = ("MISO", "MOSI", "TX", "SDA", "SCL", "IO0", "IO1", "IO2", "IO3")
 
     def __init__(self, machine):
         super().__init__(machine)
@@ -487,6 +503,8 @@ C2000_DEFAULT_0 = ("EPWMSYNCI", "SPISTEA", "SPISTEB")
 
 class C2000Pins(PinMux):
     """TMS320F2803x: GPAMUX1/2 and GPBMUX1 choose what each pin is (SPRUI10, 1.4.5)."""
+
+    CAN_END = "A"
 
     def __init__(self, machine):
         super().__init__(machine)

@@ -674,6 +674,14 @@ class UsartV2(n32.Usart):
         self.m.violation("uart", f"{self.name} overrun{self.EARLY}", f"{self.name} lost received bytes that were not read in "
                          f"time: the firmware polls for them, or did not begin to receive within {self.START_S:g} s")
 
+    def signal(self, what: str) -> str:
+        if self.regs.get(0x04, 0) & 1 << 15:            # CR2.SWAP
+            self.m.pins.report(self.name + " swap", f"{self.name}: RX and TX are swapped (CR2.SWAP), as far as is known no "
+                               "board has them that way", note=True)
+            what = "RX" if super().signal(what).endswith("TX") else "TX"
+            return f"{self.name}_{what}"
+        return super().signal(what)
+
     def rx_fifo(self) -> bool:
         return bool(self.regs.get(self.O_CR1, 0) & (1 << 29))
 
@@ -1058,10 +1066,12 @@ class TimerG4(n32.Timer):
         return self._trgo() or super()._listened()
 
     def capture(self, ch: int) -> None:
-        # TISEL (RM0440, 29.6.26): another input than the pin; the F0 has none, and 0 there
+        # CCxS = 2: the input of the other channel of the pair.  TISEL (RM0440, 29.6.26): another input
+        # than the pin; the F0 has none, and 0 there
         pins = self.m.pins
-        if pins is not None and not self.regs.get(0x5C, 0) >> 8 * ch - 8 & 0xF and \
-                self.regs.get(0x20, 0) >> 4 * ch - 4 & 1 and not pins.into(f"{self.name}_CH{ch}"):
+        ti = (ch - 1 ^ 1) + 1 if self.regs.get(0x18 if ch < 3 else 0x1C, 0) >> (0 if ch & 1 else 8) & 3 == 2 else ch
+        if pins is not None and not self.regs.get(0x5C, 0) >> 8 * ti - 8 & 0xF and \
+                self.regs.get(0x20, 0) >> 4 * ch - 4 & 1 and not pins.into(f"{self.name}_CH{ti}"):
             return
         super().capture(ch)
 
@@ -1640,6 +1650,9 @@ class Fdcan(Base):
 
     def reset(self):
         super().reset()
+        if getattr(self, "_tx_ev", None) is not None:
+            self._tx_ev.cancel()
+        self._tx_ev = None                  # looks again for the pins that TXBRP waits for
         # CCCR.INIT, NBTP, TXFQS free level, XIDAM
         self.regs.update({0x18: 0x1, 0x1C: 0x06000A03, 0xC4: 0x3, 0x84: 0x1FFFFFFF})
         if hasattr(self, "fifo"):
@@ -1695,17 +1708,14 @@ class Fdcan(Base):
             if self.m.strict and cccr & 3:
                 self._refuse("init", "a frame is to be sent while it is being set up (CCCR.INIT): it stays off the bus")
                 return
-            pins = self.m.pins
-            if pins is not None and not (pins.out(self.name + "_TX") and pins.into(self.name + "_RX")):
-                # stays pending until the pins are there (no retry by the firmware needed)
-                self.m.clock.after_ms(1, lambda: self.regs.get(0x18, 0) & 1 or self.write32(off, v), self.name + "-tx")
-                return
-            for i in range(3):
-                if v & (1 << i):
-                    self._send(_TXB + i * _ELEM)
-            self.regs[0xD8] = self.regs.get(0xD8, 0) | v  # TXBTO
-            self.regs[0x50] = self.regs.get(0x50, 0) | (1 << 7) | (1 << 9)  # IR.TC, IR.TFE
-            self.update_irq()
+            self._request(self.regs.get(0xC8, 0) | v & 7)
+            for r in (0xD4, 0xD8):
+                self.regs[r] = self.regs.get(r, 0) & ~v
+            self._transmit()
+            return
+        if off == 0xD0:  # TXBCR: give up what has not gone out
+            self._request(self.regs.get(0xC8, 0) & ~v)
+            self.regs[0xD8] = self.regs.get(0xD8, 0) | v & 7
             return
         if off == 0x50:  # IR w1c
             self.regs[0x50] = self.regs.get(0x50, 0) & ~v
@@ -1720,6 +1730,31 @@ class Fdcan(Base):
         self.regs[off] = v
         if off in (0x54, 0x58, 0x5C):
             self.update_irq()
+
+    def _request(self, pending: int) -> None:
+        """TXBRP, and TXFQS with the free level, put index and full bit that go with it."""
+        self.regs[0xC8] = pending
+        free = [i for i in range(3) if not pending >> i & 1]
+        self.regs[0xC4] = len(free) | free[0] << 16 if free else 1 << 21
+
+    def _transmit(self) -> None:
+        """The pending buffers go out, as soon as the block is on its pins."""
+        if self._tx_ev is not None:
+            self._tx_ev.cancel()
+            self._tx_ev = None
+        v, pins = self.regs.get(0xC8, 0), self.m.pins
+        if not v:
+            return
+        if pins is not None and (self.m.strict and self.regs.get(0x18, 0) & 1 or not pins.can(self.name + "_")):
+            self._tx_ev = self.m.clock.after_ms(1, self._transmit, self.name + "-tx")
+            return
+        self._request(0)
+        for i in range(3):
+            if v & (1 << i):
+                self._send(_TXB + i * _ELEM)
+        self.regs[0xD4] = self.regs.get(0xD4, 0) | v  # TXBTO
+        self.regs[0x50] = self.regs.get(0x50, 0) | (1 << 7) | (1 << 9)  # IR.TC, IR.TFE
+        self.update_irq()
 
     def _send(self, a):
         t0, t1 = self._rd(a), self._rd(a + 4)
