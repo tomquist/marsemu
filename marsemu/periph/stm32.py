@@ -746,6 +746,9 @@ class UsartV2(n32.Usart):
             self._receives = True
             self._stop_waiting()
         was = self.rx_enabled()
+        if off == self.O_CR1 and old & ~v & self.CR1_UE:        # RM0440, 40.8.1: the flags are reset
+            self._fifo.clear()
+            self._clr(self.RXNE | 0x1F)
         super().write32(off, v)
         if self.rx_enabled() and not was and self._start_ev is None:
             self._rx_since = self.m.clock.cycles
@@ -1000,6 +1003,7 @@ class I2cV2(n32.BusPoll, Base):
             else:
                 self.regs[0x04] &= ~self.START
         elif v & self.STOP and not old & self.STOP:
+            self._isr(clr=self.TC)
             if self.cur is None:
                 self.regs[0x04] &= ~self.STOP
             elif self._ev is None or self._shift is not None:       # else when the byte is over
@@ -1058,7 +1062,9 @@ class I2cV2(n32.BusPoll, Base):
             then()
             self._firing = False
             self.update_irq()
-        self._ev = self.m.clock.after(int(cycles), end, self.name)
+        self._polled.clear()
+        self._tries = 0
+        self._ev = self.m.clock.at(self.m.now() + max(1, int(cycles)), end, self.name)
 
     def read32(self, off):
         if off == 0x24:
@@ -1206,8 +1212,9 @@ class AdcV2(Base):
     #: RM0360, 12.10.6 and table 38)
     SAMPLING, SAMPLING_F0 = (2.5, 6.5, 12.5, 24.5, 47.5, 92.5, 247.5, 640.5), (1.5, 7.5, 13.5, 28.5, 41.5, 55.5, 71.5, 239.5)
     APPROXIMATION, APPROXIMATION_F0 = (12.5, 10.5, 8.5, 6.5), (12.5, 11.5, 9.5, 7.5)
-    #: ADC clocks from a trigger to the sampling, by CKMODE (datasheet STM32G474, table 66; RM0360, table 36; the F0's
-    #: with its own oscillator varies, and that one is the datasheet's typical 0.219 us)
+    #: ADC clocks from a trigger to the sampling, by CKMODE (datasheets STM32G474, table 66, and STM32F070, tlatr; the
+    #: F0's with its own oscillator is anywhere from 0.188 to 0.259 us); one more where an injected start breaks off a
+    #: regular conversion
     LATENCY, LATENCY_F0 = (2.0, 2.0, 2.25, 2.125), (3.0, 2.75, 2.625, 2.625)
     #: a continuous sequence shorter than this (in strict mode, and else) is delivered several at a time by the
     #: DMA, or at its own pace as soon as somebody reads the results: saves events
@@ -1229,7 +1236,7 @@ class AdcV2(Base):
         #: the ADCs that run on the same triggers
         self.peers: list = []
         self._dma_exc, self._join = None, machine.clock.us_to_cycles(self.JOIN_US)
-        self._armed: set = set()            # timers whose TRGO triggers a group
+        self._armed: Dict[str, TimerG4] = {}        # timers whose TRGO triggers a group
         self._extsel = self.HRTIM_EXTSEL.get(name, {})
         # ADC1 and ADC2 share a vector, which the table gives to ADC1
         super().__init__(machine, name, base, irqs={"ADC1_2": 18} if name == "ADC2" else None)
@@ -1284,6 +1291,8 @@ class AdcV2(Base):
         self._plan, self._plan_clock = None, None
         #: how many results beyond the thresholds came in a row (TR1.AWDFILT)
         self._outside = 0
+        #: a one-shot DMA transfer is over: no more requests, and the data register stays as it is
+        self._frozen = False
         #: strict mode: when the voltage regulator is up (None: it is off), and whether it was calibrated
         self._supplied: Optional[int] = 0 if self.f0 else None
         self._calibrated, self._cal_end = False, 0
@@ -1346,15 +1355,16 @@ class AdcV2(Base):
                 if not self._calibrated:
                     self._refuse("uncalibrated", "enabled without a calibration: its results have an offset", note=True)
                 # datasheets: tSTAB is a conversion (G4), or 14 clocks
-                self._ready_ev = m.clock.after(int(15 * m.clock.hz / hz), self._ready, self.name + "-ready")
+                self._ready_ev = m.clock.at(now + int(15 * m.clock.hz / hz), self._ready, self.name + "-ready")
             else:
                 clocks = 83 if self.f0 else 116         # datasheets: tCAL
-                self._cal_ev = m.clock.after(int(clocks * m.clock.hz / hz), self._cal_done, self.name + "-cal")
+                self._cal_ev = m.clock.at(now + int(clocks * m.clock.hz / hz), self._cal_done, self.name + "-cal")
         if old >> 31 and self._cal_ev:
             v |= 1 << 31
-        if v & 4 and not old & 4 and (not (v | old) & 1 or v & 2):
+        starts = self.ADSTART if self.f0 else self.ADSTART | self.JADSTART
+        if v & ~old & starts and (not (v | old) & 1 or v & 2):
             self._refuse("start", "started while it is off (CR.ADEN)")
-            v &= ~4
+            v &= ~starts | old
         return v
 
     def _cal_done(self) -> None:
@@ -1387,6 +1397,7 @@ class AdcV2(Base):
             self._refuse(f"busy {off}", f"{self.reg_name(off)} changed while conversions run (CR.ADSTART): what that does "
                          "is not defined")
         if off == 0x08:  # CR
+            self._settle()
             old = self.regs.get(0x08, 0)
             if self.m.strict:
                 v = self._control(old, v)
@@ -1411,6 +1422,7 @@ class AdcV2(Base):
             if v & 0x20 and not self.f0:                # JADSTP
                 v &= ~self.JADSTART
                 self._halt(1)
+                self._resume(self.m.now())
             v &= ~0x30
             self.regs[0x08] = v
             self._arm()
@@ -1429,12 +1441,12 @@ class AdcV2(Base):
         self.m.violation("unmodelled", f"{self.name} {key}", f"{self.name}: marsemu does not model {what}", note=True)
 
     #: regular-group EXTSEL values of the timers' TRGO outputs, the same for all five ADCs
-    #: (RM0440 tables 163/164)
-    TRGO_EXTSEL = {4: "TIM3", 7: "TIM8", 9: "TIM1", 11: "TIM2", 12: "TIM4", 13: "TIM6", 14: "TIM15", 30: "TIM7"}
+    #: (RM0440, tables 166 and 168)
+    TRGO_EXTSEL = {4: "TIM3", 7: "TIM8", 9: "TIM1", 11: "TIM2", 12: "TIM4", 13: "TIM6", 14: "TIM15", 16: "TIM20", 30: "TIM7"}
 
-    #: the injected group's JEXTSEL values (tables 165/167)
+    #: the injected group's JEXTSEL values (tables 167 and 169); HRTIM triggers 1 and 3 are ADC3 to 5's only
     TRGO_JEXTSEL = {0: "TIM1", 2: "TIM2", 5: "TIM4", 9: "TIM8", 12: "TIM3", 14: "TIM6", 15: "TIM15", 16: "TIM20", 30: "TIM7"}
-    HRTIM_JEXTSEL = {19: 2, 20: 4, 27: 1, 28: 3}
+    HRTIM_JEXTSEL = {19: 2, 20: 4}
 
     def _source(self, j: int):
         """What triggers the regular or the injected group: a timer's name, the number of an
@@ -1447,8 +1459,10 @@ class AdcV2(Base):
         if self.f0:
             return ""
         sel = v >> (2 if j else 5) & 0x1F
-        timers, hrtim = (self.TRGO_JEXTSEL, self.HRTIM_JEXTSEL) if j else (self.TRGO_EXTSEL, self._extsel)
-        return timers.get(sel) or hrtim.get(sel) or ""
+        if not j:
+            return self.TRGO_EXTSEL.get(sel) or self._extsel.get(sel) or ""
+        return self.TRGO_JEXTSEL.get(sel) or self.HRTIM_JEXTSEL.get(sel) or \
+            self.name not in ("ADC1", "ADC2") and {27: 1, 28: 3}.get(sel) or ""
 
     def _runs(self, j: int) -> bool:
         """Whether the hardware trigger of a group comes at all."""
@@ -1459,16 +1473,17 @@ class AdcV2(Base):
 
     def _arm(self) -> None:
         """Tell the timers that trigger a started group."""
-        cr, used = self.regs.get(0x08, 0), set()
+        cr, used = self.regs.get(0x08, 0), {}
         for j, bit in ((0, self.ADSTART), (1, self.JADSTART)):
             src = self._source(j) if cr & bit else None
             if src == "" and self.m.strict:
                 self._note(f"trigger {j}", "its trigger")
             tim = self.m.bus.peripherals.get(src) if isinstance(src, str) else None
             if tim is not None:
-                used.add(tim)
-        for tim in self._armed ^ used:
-            tim.arm_adc(self, tim in used)
+                used[src] = tim
+        for src, tim in {**self._armed, **used}.items():
+            if (src in used) != (src in self._armed):
+                tim.arm_adc(self, src in used)
         self._armed = used
 
     def timer_trigger(self, name: str) -> None:
@@ -1479,7 +1494,7 @@ class AdcV2(Base):
         if cr & self.JADSTART and self._source(1) == name:
             self._convert(1)
 
-    #: regular-group EXTSEL values of the HRTIM ADC triggers (RM0440 tables 163/164)
+    #: regular-group EXTSEL values of the HRTIM ADC triggers (RM0440, tables 166 and 168)
     HRTIM_EXTSEL = {"ADC1": {21: 1, 22: 3}, "ADC2": {21: 1, 22: 3},
                     "ADC3": {21: 1, 22: 2}, "ADC4": {21: 1, 22: 2}, "ADC5": {21: 1, 22: 2}}
 
@@ -1549,17 +1564,36 @@ class AdcV2(Base):
                 self._conv[j].cancel()
             self._conv[j] = None
         if 0 in groups or not groups:
-            #: next conversion of the regular group, a trigger that waits for the injected group,
+            #: next conversion of the regular group, whether it waits for the injected group (a trigger, or to go on),
             #: a conversion that waits for the software (AUTDLY)
-            self._next, self._waits, self._delayed = 0, False, False
+            self._next, self._waits, self._delayed = 0, "", False
             self._due = 0                                   # when a slowed-down continuous sequence would have been over
+            self._late = False                              # its end was put off: JOIN_US
         if 1 in groups or not groups:
             self._jnext = 0
 
+    def _resume(self, when: float) -> None:
+        """The injected group is over: what the regular one waits with."""
+        waits, self._waits = self._waits, ""
+        if waits == "trigger":
+            self._begin(when, True)
+        elif waits:
+            self._go_on(when, self._cfgr())
+
+    def _settle(self) -> None:
+        """Deliver a sequence that is over, and only waits for another ADC's (:attr:`JOIN_US`)."""
+        if self._late and self._since + self._span <= self.m.now():
+            ev = self._conv[0]
+            ev.cancel()
+            ev.fn()
+
     def _convert(self, j: int = 0) -> None:
         """A start of the regular or the injected group."""
-        if self._conv[j] is not None or not j and (self._waits or self._delayed or (
-                self._cfgr() >> 14 & 1 and self.regs.get(0x00, 0) & self.EOC)):
+        self._settle()
+        # with AUTDLY a trigger has to wait until the last result was read, a start by software has not (21.4.27)
+        unread = self._cfgr() >> 14 & 1 and self.regs.get(0x00, 0) & (self.JEOS if j else self.EOC) and \
+            self._source(j) is not None
+        if self._conv[j] is not None or unread or not j and (self._waits or self._delayed):
             # "any hardware triggers which occur while a conversion is ongoing are ignored" (RM0440, 21.4.18)
             if self.m.strict:
                 self._refuse(f"busy {j}", "a trigger came before the conversions of the one before were over: it is "
@@ -1570,15 +1604,15 @@ class AdcV2(Base):
         other = self._conv[1 - j]
         if not j:
             if other is not None:                           # after the injected sequence
-                self._waits = True
+                self._waits = "trigger"
                 return
             self._begin(self.m.now(), True)
             return
-        cycles = self._inject(self.m.now(), True)
+        cycles = self._inject(self.m.now(), True, other is not None)
         if other is not None:
             # the conversion that runs is broken off, and starts again after the injected ones
             now = self.m.now()
-            lost = (now - self._since) % self._span
+            lost = (now - self._since) % self._span if now > self._since else 0
             for c in self._part:
                 if lost < c:
                     break
@@ -1614,11 +1648,12 @@ class AdcV2(Base):
             get, default = self.values.get, self.default
             vals = [get(ch, default) for ch in chans]
         end = int(when + self._span)
+        self._late = False
         if stop > i + 1 and self._quiet(dma):
             for p in self.peers:                            # see JOIN_US
                 ev = p._conv[0]
                 if ev is not None and 0 < ev.when - end < self._join:
-                    end = ev.when
+                    end, self._late = ev.when, True
                     break
         self._conv[0] = self.m.clock.at(end, lambda: self._regular_end(chans, vals, stop, n), self.name)
 
@@ -1651,8 +1686,10 @@ class AdcV2(Base):
                     top = (1 << 12 - low) - 1
                     if o >> 25 & 1:
                         v = max(0, min(top, v))
-                    left = 3 if cfgr >> 15 & 1 and not o >> 25 & 1 else 4 if cfgr >> 15 & 1 else 0
-                    return (v << low + left if left else v) & 0xFFFF, v << low
+                    if not cfgr >> 15 & 1:
+                        return v & 0xFFFF, v << low
+                    # figures 117 and 118: with a sign one bit less to the left, and 6 bits stay in the low byte
+                    return v << (2 if res == 3 else 4 + low) - (not o >> 25 & 1) & 0xFFFF, v << low
         if cfgr >> (5 if self.f0 else 15) & 1:              # ALIGN; 6 bits stay in the low byte
             return v << (2 if res == 3 else 4 + low), v << low
         return v, v << low
@@ -1690,7 +1727,7 @@ class AdcV2(Base):
         """Conversions of the regular group are over, the sequence's up to ``stop`` of ``n`` (``times``: so
         often since the last call)."""
         when = self._since + self._span
-        self._conv[0], self._due = None, 0
+        self._conv[0], self._due, self._late = None, 0, False
         regs = self.regs
         cfgr = regs.get(0x0C, 0)
         if self._plan is None:
@@ -1714,22 +1751,28 @@ class AdcV2(Base):
             regs[0x40] = vals[-1]
             dma.push_many(moved)
             if not cfgr & 2 and not dma.ndtx and not dma.cfg() & 0x20:
-                # one shot (DMACFG = 0): with the transfer's end the ADC stops
-                regs[0x08] = regs.get(0x08, 0) & ~self.ADSTART
+                # one shot (DMACFG = 0, 21.4.26): with the transfer's end the sequence stops.  ADSTART goes as ever only
+                # after a single sequence started by software, or with ADSTP (21.4.15)
+                self._frozen = True
+                if stop == n and not cfgr >> 13 & 1 and not cfgr >> 10 & 3:
+                    regs[0x08] = regs.get(0x08, 0) & ~self.ADSTART
                 self._halt(0)
-                self._arm()
                 self._flag(2 | (self.EOS if stop == n else 0))
                 return
         bits = 2 | (self.EOS if stop == n else 0)           # EOSMP comes with the result here
+        if left and self._frozen and cfgr & 1 and not cfgr & 2:
+            left = 0
         if left:
             lost = bool(isr & self.EOC) or left > 1
             if lost:
                 bits |= self.OVR
-            if not isr & self.EOC:
-                regs[0x40] = vals[-left] if left <= len(vals) else vals[0]
-            if lost and cfgr >> 12 & 1:                     # OVRMOD: the last one wins
+            if cfgr >> 12 & 1:                              # OVRMOD: the last one wins
                 regs[0x40] = vals[-1]
-            bits |= self.EOC
+                bits |= self.EOC
+            elif not isr & self.OVR:                        # else the result is discarded, until OVR is cleared
+                if not isr & self.EOC:
+                    regs[0x40] = vals[-left] if left <= len(vals) else vals[0]
+                bits |= self.EOC
         regs[0x00] = isr | bits
         if regs[0x00] & regs.get(0x04, 0):
             self.update_irq()
@@ -1743,7 +1786,7 @@ class AdcV2(Base):
             regs[0x08] = regs.get(0x08, 0) & ~self.ADSTART
         if not self.f0 and cfgr >> 25 & 1 and stop == n:    # JAUTO
             self._inject(when, False)
-            self._waits = bool(again)
+            self._waits = "next" if again else ""
             return
         if again:
             self._go_on(when, cfgr)
@@ -1794,9 +1837,11 @@ class AdcV2(Base):
             self._due = 0
             self._begin(due - span)
 
-    def _inject(self, when: float, triggered: bool) -> float:
-        """Start the injected group at ``when``; returns how long it takes."""
+    def _inject(self, when: float, triggered: bool, breaks: bool = False) -> float:
+        """Start the injected group at ``when``, breaking off (``breaks``) the regular one; returns how long it takes."""
         seq, cycles, latency = self._timing()[1]
+        if breaks:
+            latency += self.m.clock.hz / (self.clock_hz() or self.m.clock.hz)
         i = self._jnext
         end = i + 1 if triggered and self._cfgr() >> 20 & 1 else len(seq)           # JDISCEN
         if triggered:
@@ -1822,12 +1867,11 @@ class AdcV2(Base):
         elif not self.regs.get(0x4C, 0) >> 7 & 3:           # software start
             self.regs[0x08] = self.regs.get(0x08, 0) & ~self.JADSTART
         self._flag(self.JEOC | (self.JEOS if last else 0))
-        if self._waits and self._conv[1] is None:
-            self._waits = False
-            self._go_on(when, self._cfgr())
+        if self._conv[1] is None:
+            self._resume(when)
 
     def dma_to_memory(self, ch):
-        self.dma, self._dma_exc = ch, None
+        self.dma, self._dma_exc, self._frozen = ch, None, False
 
 
 # --------------------------------------------------------------------------- RTC (G4)

@@ -39,12 +39,12 @@ from typing import Callable, Dict, List, Optional
 from .n32g45x import Base
 
 UNITS = "MABCDEF"
-#: ADC trigger register bits per source unit: compare 1-4, period (master: bits 0-4)
-_TRG_BITS_13 = {"M": (0, 1, 2, 3, 4), "A": (None, None, 11, 12, 13), "B": (None, None, 16, 17, 18),
+#: ADC trigger register bits per source unit: compare 1-4, period, reset and roll-over (RM0440, 28.5.71 and 72)
+_TRG_BITS_13 = {"M": (0, 1, 2, 3, 4), "A": (None, None, 11, 12, 13, 14), "B": (None, None, 16, 17, 18, 19),
                 "C": (None, None, 21, 22, 23), "D": (None, None, 25, 26, 27), "E": (None, None, 29, 30, 31),
-                "F": (None, 10, 15, 20, 24)}
+                "F": (None, 10, 15, 20, 24, 28)}
 _TRG_BITS_24 = {"M": (0, 1, 2, 3, 4), "A": (None, 10, None, 12, 13), "B": (None, 14, None, 16, 17),
-                "C": (None, 18, None, 20, 21), "D": (None, 23, None, 25, 26), "E": (None, 28, 29, 30, None),
+                "C": (None, 18, None, 20, 21, 22), "D": (None, 23, None, 25, 26, 27), "E": (None, 28, 29, 30, None, 31),
                 "F": (None, 11, 15, 19, 24)}
 #: comparator on fault input 1-6 with FLTxSRC = 1 (RM0440, table 84)
 FAULT_COMP = (2, 4, 6, 1, 3, 5)
@@ -53,6 +53,8 @@ EVENT_COMP = ({1: 2}, {1: 4}, {1: 6}, {1: 1, 2: 5}, {1: 3, 2: 7}, {1: 2, 2: 1}, 
 #: two events closer than the CPU's interrupt entry (12 cycles) are one for it: a compare value next to the
 #: turning point of a counter that goes up and down
 MERGE = 12
+#: TIMxISR and TIMxDIER: compare 1-4, repetition, update, reset or roll-over
+CMP, REP, UPD, RST = 0xF, 1 << 4, 1 << 6, 1 << 13
 
 
 class HrtimUnit(Base):
@@ -102,7 +104,7 @@ class HrtimUnit(Base):
     def level(self):
         isr = self.regs.get(0x04, 0)
         ier = self.regs.get(0x0C, 0)
-        on = isr & ier & 0x7F
+        on = isr & ier & (CMP | REP | UPD | (RST if self.key != "M" else 0))
         if self.key == "M" and self.hrtim:      # DLLRDY and BMPER have the master's interrupt
             common = self.hrtim.common
             on |= common.regs.get(common.ISR, 0) & common.regs.get(common.IER, 0) & 0x30000
@@ -116,7 +118,8 @@ class HrtimUnit(Base):
         self.ev, self._on, self._heard = None, False, False
         self._t0 = 0.0              # when the running period began
         self._points: list = []     # (cycles into the period, flags, ADC triggers) of its events
-        self._i, self._length, self._rep, self._stale = 0, 0.0, 1, False
+        self._i, self._length, self._stale = 0, 0.0, False
+        self._left = 1              # roll-overs until the repetition event
 
     def _tick(self) -> float:
         return (1 << self.ckpsc()) / 32.0
@@ -164,7 +167,7 @@ class HrtimUnit(Base):
 
     def start(self) -> None:
         """The counter runs, from the value in CNTxR."""
-        self._on = True
+        self._on, self._left = True, self._repeat()
         self._t0 = self.m.now() - self.regs.get(0x10, 0) * self._tick()
         master = self.hrtim.units["M"]
         by = self.regs.get(0x54, 0) >> 4 & 0x1F             # RSTxR: reset by the master's period, compare 1-4
@@ -180,6 +183,10 @@ class HrtimUnit(Base):
         if self.ev is not None:
             self.ev.cancel()
             self.ev = None
+
+    def _repeat(self) -> int:
+        """REPxR: a repetition event comes every that many roll-overs (28.3.4)."""
+        return (self.regs.get(0x18, 0) & 0xFF) + 1
 
     def restart(self) -> None:
         """A software reset (CR2.TxRST): the counter goes on from 0."""
@@ -213,7 +220,6 @@ class HrtimUnit(Base):
         self._stale = False
         length, per, tick = self.period_cycles(), self.period_ticks(), self._tick()
         self._length, self._points = length * self.divider, []
-        self._rep = (self.regs.get(0x18, 0) & 0xFF) + 1
         if not length:
             return
         get = self.regs.get
@@ -238,14 +244,17 @@ class HrtimUnit(Base):
             down = length - up                              # the same value again, on the way down
             if both and down - up >= MERGE and up + length - down >= MERGE:
                 add(down, 1 << n, masks[n])
-        # the roll-over: at 0, at PERxR or at both (28.3.6, TIMxCR2.ROM and ADROM)
+        # the roll-over: at 0, at PERxR or at both (28.3.6, TIMxCR2.ROM and ADROM).  The updates' sources other than
+        # TIMxCR.TxRSTU are taken to come with the repetition
+        roll = REP | UPD if self.key == "M" else REP | UPD | RST
         cr2 = get(0x6C, 0) if both else 0x440
         for at, sel in ((length, 1), (length / 2, 2)):
-            bits = ier & 0x50 if cr2 >> 6 & 3 in (0, sel) else 0
+            bits = roll if ier & roll and cr2 >> 6 & 3 in (0, sel) else 0
             mask = masks[4] if cr2 >> 10 & 3 in (0, sel) else 0
             if bits or mask:
                 add(at, bits, mask)
-        silent |= 0x50 & ~ier
+        if not ier & roll:
+            silent |= roll
         if not points and self.hrtim.period_listeners:
             add(length, 0, 0)
         self._points = [(at, *points[at]) for at in sorted(points)]
@@ -266,9 +275,13 @@ class HrtimUnit(Base):
             last = True
         else:
             last = False
-        if bits & 0x50 and self._rep > 1 and self.periods % self._rep:
-            bits &= ~0x50
         regs = self.regs
+        if bits & REP:
+            self._left -= self.divider
+            if self._left > 0:                          # UPD too, unless TxRSTU makes one of each roll-over
+                bits &= ~(REP if regs.get(0x00, 0) & 1 << 18 and self.key != "M" else REP | UPD)
+            else:
+                self._left = self._repeat()
         regs[0x04] = regs.get(0x04, 0) | bits
         if last and self._stale:
             self._plan()
@@ -549,11 +562,11 @@ class Hrtim:
 
     def trigger_masks(self, key: str) -> List[int]:
         """ADC triggers (bit i = ADC(i+1)R) that compare 1-4 and the period of unit ``key`` are a source of."""
-        masks = [0] * 5
+        masks = [0] * 5             # the roll-over with the period
         for i, reg in enumerate(self._trg_regs()):
             for n, b in enumerate((_TRG_BITS_13 if i in (0, 2) else _TRG_BITS_24)[key]):
                 if b is not None and reg >> b & 1:
-                    masks[n] |= 1 << i
+                    masks[min(n, 4)] |= 1 << i
         return masks
 
     def fire_triggers(self, mask: int) -> None:
@@ -564,7 +577,7 @@ class Hrtim:
                     fn(i + 1)
 
     def listened(self, u: HrtimUnit) -> bool:
-        return bool(u.regs.get(0x0C, 0) & 0x7F or any(self.trigger_masks(u.key)) or self.period_listeners)
+        return bool(u.regs.get(0x0C, 0) & (CMP | REP | UPD | RST) or any(self.trigger_masks(u.key)) or self.period_listeners)
 
     def update(self) -> None:
         """Timers were switched on or off (the master first: it resets others)."""

@@ -54,14 +54,36 @@ def test_the_hrtims_counter_can_be_read_and_is_written_only_while_it_stands():
 
 def test_an_hrtim_interrupt_and_the_repetition_counter():
     m, u, _ = hrtim(cmp=(250,))
-    u.write32(0x18, 2)
+    m.hrtim.units["M"].write32(0x00, 0)
+    u.write32(0x18, 2)                                          # loaded at the start
     u.write32(0x0C, 1 | 0x10)                                   # compare 1, repetition
+    m.hrtim.units["M"].write32(0x00, 1 << 17)
     got = []
     for _ in range(6):
         step(m, 500)
         got.append(u.read32(0x04) & 0x11)
         u.write32(0x08, 0x7F)
     assert got == [1, 0, 1, 0, 1, 0x10]
+
+
+@pytest.mark.parametrize("rom, want", [(0, [1000, 2000, 3000]), (1, [2000, 4000]), (2, [1000, 3000])])
+def test_roll_overs_up_and_down_and_what_counts_them(rom, want):
+    for rep in (0, 1):
+        m, u, at = hrtim(udm=True, trigger=1 << 14)             # ADC1R: reset and roll-over of A
+        m.hrtim.units["M"].write32(0x00, 0)
+        u.write32(0x6C, 0x10 | rom << 6 | rom << 10)
+        u.write32(0x18, rep)
+        u.write32(0x0C, 0x10 | 1 << 13)                         # repetition, reset and roll-over
+        m.hrtim.units["M"].write32(0x00, 1 << 17)
+        reps, rolls = [], []
+        for t in range(1000, 5000, 1000):
+            step(m, t - m.now())
+            isr = u.read32(0x04)
+            u.write32(0x08, 0x3FFF)
+            reps += [t] * bool(isr & 0x10)
+            rolls += [t] * bool(isr & 1 << 13)
+        assert rolls[:len(want)] == want and [t for _, t in at] == rolls
+        assert reps == rolls[rep::rep + 1] and m.nvic.pending[16 + 68]
 
 
 def test_a_new_compare_value_counts_from_the_next_period():
@@ -228,8 +250,10 @@ def test_injected_conversions_go_first_and_the_regular_one_starts_again():
     step(m, LAT + 20)
     start(a, 8)
     step(m, LAT + 61)
+    assert not a.read32(ISR) & JEOC                             # breaking one off takes a clock more
+    step(m, 4)
     assert a.read32(ISR) & (EOC | JEOC | JEOS) == JEOC | JEOS and a.read32(JDR1) == 502
-    step(m, 58)
+    step(m, 54)
     assert not a.read32(ISR) & EOC
     step(m, 6)
     assert a.read32(ISR) & EOC and not a.read32(ISR) & JEOC     # the read of JDR1 cleared it
@@ -249,6 +273,119 @@ def test_the_analog_watchdog_counts_with_its_filter():
     assert not a.read32(ISR) & AWD1
     step(m, 120)
     assert a.read32(ISR) & AWD1 and m.nvic.pending[16 + 18]
+
+
+def test_an_injected_start_during_the_latency_loses_nothing():
+    m, a, _ = adc()
+    a.write32(JSQR, 5 << 9)
+    start(a)
+    step(m, 2)                                                  # the regular conversion has not begun
+    start(a, 8)
+    step(m, 2 + 2 * LAT + 4 + 120)
+    assert a.read32(ISR) & (EOC | JEOC) == EOC | JEOC
+
+
+@pytest.mark.parametrize("dma", [False, True])
+def test_a_trigger_during_the_injected_group_starts_one_group(dma):
+    m, a, got = adc(seq=(1, 2, 3, 4), cfgr=1 << 10 | 21 << 5 | 1 << 16 | 3 * dma)       # one at a time
+    m.hrtim.active = True
+    ch = Channel()
+    if dma:
+        a.dma_to_memory(ch)
+    a.write32(JSQR, 5 << 9)
+    start(a)
+    for n in (1, 2):
+        start(a, 8)
+        step(m, 20)
+        a.hrtim_trigger(1)
+        step(m, 500)
+        assert [c for c, _ in got if c != 5] == [1, 2][:n]
+
+
+def test_the_regular_group_goes_on_when_the_injected_one_is_stopped():
+    m, a, _ = adc(cfgr=1 << 10 | 21 << 5)
+    m.hrtim.active = True
+    a.write32(JSQR, 5 << 9)
+    start(a)
+    start(a, 8)
+    step(m, 20)
+    a.hrtim_trigger(1)
+    a.write32(CR, a.regs[CR] | 0x20)                            # JADSTP
+    step(m, 100)
+    assert a.read32(ISR) & (EOC | JEOC) == EOC
+
+
+def test_with_autdly_software_may_start_again_before_it_reads():
+    m, a, got = adc(cfgr=1 << 14)
+    for n in (1, 2):
+        start(a)
+        step(m, 100)
+        assert not a.read32(CR) & 4 and len(got) == n
+    m, a, got = adc(cfgr=1 << 14 | 1 << 10 | 21 << 5)           # a trigger has to wait
+    m.hrtim.active = True
+    start(a)
+    for _ in range(2):
+        a.hrtim_trigger(1)
+        step(m, 100)
+    assert len(got) == 1
+
+
+def test_after_an_overrun_results_are_discarded_until_it_is_cleared():
+    m, a, _ = adc()
+    for _ in range(2):
+        start(a)
+        step(m, 100)
+    assert a.read32(ISR) & OVR and a.read32(DR) == 101
+    start(a)
+    step(m, 100)
+    assert a.read32(DR) == 101 and not a.read32(ISR) & EOC
+    a.write32(ISR, OVR)
+    start(a)
+    step(m, 100)
+    assert a.read32(DR) == 104
+
+
+def test_hrtim_triggers_of_the_injected_group_depend_on_the_adc():
+    for name, trg in (("ADC1", ""), ("ADC3", 1)):               # RM0440, tables 167 and 169
+        _, a, _ = adc(name)
+        a.write32(JSQR, 27 << 2 | 1 << 7)
+        assert a._source(1) == trg
+    a.write32(CFGR, 1 << 10 | 16 << 5)
+    assert a._source(0) == "TIM20"
+
+
+@pytest.mark.parametrize("res, ofr, want", [(3, 1 << 31, 0x3F << 1), (3, 0, 0x3F << 2), (0, 1 << 31, 0xFFF << 3),
+                                            (1, 1 << 31, 0x3FF << 5), (3, 1 << 31 | 1 << 25, 0x3F << 2)])
+def test_left_alignment_with_an_offset(res, ofr, want):         # RM0440, figures 117 and 118
+    _, a, _ = adc(cfgr=1 << 15 | res << 3)
+    a.write32(0x60, ofr | 1 << 26)
+    assert a._data(0, 1, 0xFFF)[0] == want
+
+
+def test_a_sequence_that_waits_for_another_adcs_does_not_lose_a_trigger():
+    m, a, got = adc(seq=(1, 2), cfgr=1 << 10 | 21 << 5 | 3)
+    b = m.bus.get("ADC2")
+    b.write32(CFGR, 1 << 10 | 21 << 5)
+    b.write32(SMPR1, 5)                                         # IN0: 92.5 clocks
+    b.write32(CR, 1 << 28 | 1)
+    m.hrtim.active = True
+    ch = Channel()
+    a.dma_to_memory(ch)
+    start(a)
+    start(b)
+    b.hrtim_trigger(1)
+    a.hrtim_trigger(1)                                          # over after 128 cycles, delivered with b's after 428
+    assert a._conv[0].when == b._conv[0].when
+    step(m, 200)
+    a.hrtim_trigger(1)
+    assert len(ch.got) == 2 and len(got) == 4
+
+
+def test_an_injected_group_does_not_start_while_the_adc_is_off():
+    m = g4()
+    a = m.bus.get(ADC)
+    a.write32(CR, 1 << 28 | 8)
+    assert not a.read32(CR) & 8 and "CR.ADEN" in " ".join(texts(m))
 
 
 class Channel:
@@ -291,7 +428,18 @@ def test_a_one_shot_dma_transfer_stops_the_adc():
     a.dma_to_memory(ch)
     start(a)
     step(m, 5000)
-    assert len(ch.got) == 8 and not a.read32(CR) & 4
+    assert len(ch.got) == 8 and a.read32(DR) == ch.got[-1] and not a.read32(ISR) & OVR
+    assert a.read32(CR) & 4                                     # in continuous mode only ADSTP clears it (21.4.15)
+    a.write32(CR, a.regs[CR] | 0x10)
+    start(a)                                                    # without a new transfer there is nothing to get
+    step(m, 5000)
+    assert len(ch.got) == 8 and not a.read32(ISR) & OVR and a.read32(DR) == ch.got[-1]
+    a.write32(CR, a.regs[CR] | 0x10)
+    a.dma_to_memory(ch)
+    ch.ndtx = 8
+    start(a)
+    step(m, 5000)
+    assert len(ch.got) == 16
 
 
 def test_the_f0s_adc_takes_its_time_with_hsi14():
@@ -400,6 +548,17 @@ def test_an_i2c_read_waits_while_the_data_register_is_full(monkeypatch):
     assert d.read32(0x18) & (TC | STOPF) == STOPF and not d.read32(0x04) & 1 << 14
 
 
+def test_i2c_events_count_from_the_access_and_a_stop_clears_tc(monkeypatch):
+    m, d = i2c(monkeypatch, Slave())
+    monkeypatch.setattr(m, "now", lambda: m.clock.cycles + 5000)        # in the middle of a slice
+    d.write32(0x04, WRITE)
+    assert d._ev.when - m.clock.cycles == pytest.approx(5000 + HIGH + 9 * BIT, abs=1)
+    step(m, 5000 + HIGH + 9 * BIT + 1)
+    assert d.read32(0x18) & TC
+    d.write32(0x04, 1 << 14)
+    assert d.read32(0x18) & (TC | STOPF) == 0
+
+
 def test_i2c_reload_goes_on_with_the_next_count(monkeypatch):
     s = Slave()
     m, d = i2c(monkeypatch, s)
@@ -503,6 +662,44 @@ def test_the_receive_fifo_keeps_nine_bytes(cfg, level):
     step(m, u.byte_cycles())
     assert u.read32(0x1C) & 8 and "lost" in texts(m, True)[0]
     assert [u.read32(0x24) for _ in range(9)] == list(range(9)) and not u.read32(0x1C) & 0x20
+
+
+class Sink:
+    """A receive DMA channel."""
+
+    def __init__(self, n):
+        self.ndtx, self.got = n, []
+
+    def active(self):
+        return self.ndtx > 0
+
+    def push(self, b):
+        self.got.append(b)
+        self.ndtx -= 1
+
+
+def test_the_dma_takes_what_waits_in_the_fifo_first():
+    m, u = port(cr1=0xD | 1 << 29)
+    u.inject(b"abcd")
+    step(m, 3 * u.byte_cycles() + 3)
+    u.write32(0x08, 1 << 6)                                     # DMAR
+    u.dma_to_memory(Sink(2))
+    assert bytes(u.dma_rx.got) == b"ab" and u.read32(0x1C) & 0x20
+    u.dma_to_memory(Sink(9))
+    step(m, 2 * u.byte_cycles())
+    assert bytes(u.dma_rx.got) == b"cd" and not u.read32(0x1C) & 0x20
+
+
+def test_switched_off_a_usart_drops_what_it_received():
+    m, u = port(cr1=0xD | 1 << 29)
+    u.inject(b"ab")
+    step(m, 3 * u.byte_cycles() + 2)
+    u.write32(0x00, 0xC | 1 << 29)
+    assert not u.read32(0x1C) & 0x3F
+    u.write32(0x00, 0xD | 1 << 29)
+    u.inject(b"c")
+    step(m, 2 * u.byte_cycles())
+    assert u.read32(0x24) == ord("c") and not u.read32(0x1C) & 0x20
 
 
 def test_errors_in_the_fifo_show_with_their_byte():

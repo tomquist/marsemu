@@ -691,7 +691,8 @@ def test_standby_is_listed():
     m.run(seconds=0.0001)
     assert len(texts(m)) == 1 and "SLEEPDEEP" in texts(m)[0]
 
-def stopped(ctrl=0, ctrl2=1, **kw):
+
+def stopped(ctrl=0, ctrl2=1, before=lambda m: None, **kw):
     """Stopped with the pin PC2 (EXTI2) to wake it."""
     m = chip(code=b"\x30\xbf" + SPIN, **kw)                     # wfi
     m.nvic.scr = 4
@@ -702,6 +703,7 @@ def stopped(ctrl=0, ctrl2=1, **kw):
     m.write(0x20001000, b"kept")
     m.write(0x20020000, b"kept")
     m.bus.get("TIM2").regs[0x2C] = 1234
+    before(m)
     m.run(seconds=0.001)
     return m
 
@@ -732,6 +734,14 @@ def test_the_independent_watchdog_ends_a_stop_if_it_may():
         assert (expires(m, 1.0) is not None) is may
 
 
+def test_the_window_watchdog_stands_still_in_stop():
+    m = stopped(ctrl2=0, before=lambda m: m.bus.get("WWDG").write32(0x00, 0xFF))
+    w = m.bus.get("WWDG")
+    left = w.regs[0] & 0x7F
+    m.run(seconds=0.1)                                      # it would be over after 3.6 ms at 72 MHz
+    assert left > 0x50 and w.regs[0] == 0x80 | left
+    m.bus.get("EXTI").trigger(2)
+    assert w.ev is not None and w.read32(0) & 0x7F == left
 
 def test_power_register_reset_values():
     pwr = chip(False, clocks=False).bus.get("PWR")

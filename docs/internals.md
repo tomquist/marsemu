@@ -185,16 +185,18 @@ How exact the DMA, the ADC and the serial blocks are:
   sequence is sampled at its start and delivered at its end. A continuous sequence is delivered several at a time as on
   the N32G45x (not past the half or the end of a DMA buffer whose channel interrupts). A sequence whose DMA channel interrupts nobody is delivered together with that
   of another ADC that ends up to 5 µs later, which saves the emulator a stop in every switching period. `EOC`, `EOS`, `OVR`,
-  the injected group's flags and the three analog watchdogs interrupt. A trigger during a conversion is ignored, as RM0440 21.4.18 says; the strict
-  mode notes it. An injected start breaks off a regular conversion, which starts again afterwards. Discontinuous, automatic injected
+  the injected group's flags and the three analog watchdogs interrupt. After an overrun results are discarded until `OVR` is
+  cleared, unless `OVRMOD` is set. A one-shot DMA transfer (`DMACFG` = 0) that is over freezes the data register until the
+  channel is set up again; `ADSTART` stays set where the manual names no end for it but `ADSTP`. A trigger during a conversion is ignored, as RM0440 21.4.18 says; the strict
+  mode notes it. During an injected group it waits. An injected start breaks off a regular conversion, which starts again afterwards. Discontinuous, automatic injected
   and delayed (`AUTDLY`) mode work. `EOSMP` comes with the result, not before it. Not modelled: dual mode, gain compensation,
   bulb and triggered sampling, oversampling with one trigger per conversion (notes), the queue of injected sequences (`JSQR`
-  counts at once), and triggers other than a timer's TRGO or the HRTIM's first four; on the F0 no trigger but software.
+  counts at once), `AUTDLY` with the automatic injected group (it does not wait for `JEOS`), and triggers other than a timer's TRGO or the HRTIM's first four; on the F0 no trigger but software.
 * **HRTIM** (STM32G4, RM0440 chapter 28): the master and timers A to F count their periods, up or up and down; compare
-  events, roll-overs and the repetition counter raise their interrupts and ADC triggers at their time. A new period
+  events, roll-overs (`RST` too) and the repetition counter raise their interrupts and ADC triggers at their time. A new period
   or compare value counts from the next period (without the preload it would count at once), and the plant models take the
   compare values as they are written, so up to a period earlier than the outputs would. Not modelled: the outputs' waveforms,
-  captures, burst mode, the post-scaler of the ADC triggers and triggers 5 to 10.
+  resets of a counter by another timer but for the phase it starts with, captures, burst mode, the post-scaler of the ADC triggers and triggers 5 to 10.
 * **Comparators, DAC and HRTIM faults** (STM32G4, after RM0440): COMP1 to 7 compare a pin that a
   board model drives with a DAC channel, with their hysteresis (the datasheet's typical 9 mV per step, at a
   VREF+ of 3.0 V), and pass edges on to EXTI and to the HRTIM's fault inputs and external events.
@@ -625,7 +627,7 @@ DNS, TCP and UDP (`lan.py`), the servers' ends of TLS, MQTT and HTTP
   the program bit or of the wrong size, or over a cell that was not erased (a wild pointer,
   usually). The rules are from the manuals of the chips.
 * N32G45x: STOP0 and STOP2 end with an interrupt of the EXTI (pins, RTC) or the independent watchdog, and every other one is
-  held off. STOP2 loses the SRAM but for its last 16 KB and the registers of most blocks. Afterwards the RCC shows the
+  held off; the window watchdog stands still. STOP2 loses the SRAM but for its last 16 KB and the registers of most blocks. Afterwards the RCC shows the
   HSI as system clock, but the emulator's time keeps the rate it had, and a wake-up takes no time. The BMS images power down
   this way and reset themselves when they wake. What the blocks without a clock would have done meanwhile still
   happens in their registers. STANDBY is plain sleep, and so are STOP and STANDBY of the STM32s, which no shipped image enters.

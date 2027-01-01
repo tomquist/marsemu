@@ -1166,7 +1166,7 @@ class Usart(Base):
 
     def _send_break(self, done) -> None:
         """A break is requested: ``done`` when it is over.  Who is on the other end does not see it."""
-        self.m.clock.after(self.byte_cycles(), done, self.name + "-break")
+        self.m.clock.at(self.m.now() + self.byte_cycles(), done, self.name + "-break")
         if self.m.strict:
             self.m.violation("unmodelled", self.name + " break", f"{self.name}: a break is not passed on to the other end",
                              note=True)
@@ -1397,12 +1397,15 @@ class Usart(Base):
         self._schedule_rx()
 
     def _dma_unread(self) -> None:
-        """The receive DMA goes on: a byte that waits in the data register is the first it takes (F1-style parts)."""
+        """The receive DMA goes on: what waits in the data register, and in the FIFO behind it, is the first it takes."""
         ch = self.dma_rx
-        if self.O_RDR == self.O_TDR and ch is not None and self.regs.get(self.O_STS, 0) & self.RXNE and \
+        while ch is not None and self.regs.get(self.O_STS, 0) & self.RXNE and \
                 self.regs.get(self.O_CR3, 0) & self.CR3_DMAR and ch.active() and ch.ndtx:
             self._clr(self.RXNE)
-            ch.push(self.regs.get(self.O_RDR, 0))
+            b = self.regs.get(self.O_RDR, 0)
+            if self._fifo:
+                self._to_data(self._fifo.popleft())
+            ch.push(b & 0xFF)
 
 
 # --------------------------------------------------------------------------- DMA
@@ -4577,6 +4580,7 @@ class Pwr(Base):
             elif exc in wakes:
                 nvic.pending[exc] = True
         nvic.set_pending = set_pending
+        self.m.bus.get("WWDG").hold()
         return True
 
     def _woken(self, stop2: bool) -> None:
@@ -4589,6 +4593,8 @@ class Pwr(Base):
             for name, p in bus.peripherals.items():
                 if not name.startswith(self.KEPT) and p.base < 0xE0000000:       # those are the core's
                     p.reset()
+        else:
+            bus.get("WWDG").go_on()
 
     def write32(self, off, v):
         self.regs[off] = v & ~0xC if off == 0x00 else v     # CWKUP, CSBVBAT: always read 0
@@ -4766,6 +4772,16 @@ class Wwdg(Base):
                 self.ev = self.m.clock.at(self.t0 + self._tick(), self._expire, "wwdg")
             else:
                 self._expire()
+
+    def hold(self) -> None:
+        """PCLK1 stops."""
+        self.regs[0x00] = self.regs.get(0x00, 0) & 0x80 | self._count()
+        if self.ev:
+            self.ev.cancel()
+        self.ev = None
+
+    def go_on(self) -> None:
+        self._set(self.regs.get(0x00, 0) & 0x7F)
 
     def _warn(self) -> None:
         self._set(0x40)
