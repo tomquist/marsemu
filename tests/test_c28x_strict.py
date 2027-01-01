@@ -432,6 +432,37 @@ def test_a_sync_slave_with_another_period_is_synchronized_every_time():
     assert got == [0] * 8 and rep == []
 
 
+def test_a_sync_to_zero_is_a_zero():
+    """An HMI's pair: ePWM2 counts up and down in half of ePWM1's TBPRD, TBPHS 0.  With a much
+    shorter period ePWM1 sets ePWM2 to zero before it gets there by itself.  That loads the
+    shadow registers too: they wait for TBCTR = 0, no matter why."""
+    def script(m):
+        cpu = Bus(m)
+        clocks(m)
+        a, b = m.epwm[1], m.epwm[2]
+        cpu.wr16(EPWM1 + 5, 599)
+        cpu.wr16(EPWM1 + 0x45, 300)
+        cpu.wr16(EPWM1 + 0x59, 9)               # interrupt at zero
+        cpu.wr16(EPWM1 + 0x5A, 1)
+        cpu.wr16(EPWM1 + 0x40, 0x2036)          # up and down, PHSEN, PHSDIR
+        cpu.wr16(EPWM1, 0x10)
+        m.advance(2000 / 60e6)
+        while a.counter() < 400:
+            m.advance(1 / 60e6)
+        cpu.wr16(EPWM1 + 5, 199)
+        m.advance(1000 / 60e6)                  # ePWM2 no longer gets to zero by itself
+        cpu.wr16(EPWM1 + 0x45, 100)
+        cpu.wr16(EPWM1 + 0x49, 40)
+        m.advance(400 / 60e6)
+        n = b.ints
+        for _ in range(10):
+            cpu.wr16(EPWM1 + 0x5C, 1)
+            m.advance(200 / 60e6)
+        return a.period_cycles(), b.period_cycles(), b.cmpa, 9 <= b.ints - n <= 11
+    got, rep = everywhere(script)
+    assert got == (200, 200, 40, True) and rep == []
+
+
 def test_a_software_sync():
     def script(m):
         cpu, a, b = epwm_pair(m)
