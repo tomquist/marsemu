@@ -717,7 +717,7 @@ static void ep_restart(Core *c, NEpwm *e, int64_t ctr, int dir) {
 
 static void ep_sync_in(Core *c, NEpwm *e) {
     uint32_t t = e->regs[0x00];
-    if (!(t & 0x4)) return;
+    if (!(t & 0x4) || e->stopped) return;
     ep_catch_up(c, e);
     int64_t phs = e->regs[0x03];
     int dir = 1;
@@ -879,8 +879,25 @@ static uint32_t ep_read(Core *c, NEpwm *e, uint32_t off) {
 }
 
 static void ep_rearm(Core *c, NEpwm *e) {
-    if (e->ev_t == FP_NONE_T && ep_mode(e) != EP_FREEZE && e->prd && ep_needs_events(c, e))
+    if (e->ev_t == FP_NONE_T && ep_mode(e) != EP_FREEZE && e->prd && ep_needs_events(c, e)) {
+        int64_t part = pymod(c->cycles - e->anchor_t, ep_div(e));
         ep_restart(c, e, ep_counter(c, e), ep_direction(c, e));
+        if (part) { e->anchor_t -= part; ep_schedule(c, e); }
+    }
+}
+
+/* this ePWM's phase changed: the sync pulses it gets and gives count again */
+static void ep_out_of_step(Core *c, NEpwm *e) {
+    e->sync_valid = 0;
+    for (int k = e->idx + 1; k <= 7; k++) {
+        EP(c, k)->sync_valid = 0;
+        if (((EP(c, k)->regs[0x00] >> 4) & 3) != 0) break;
+    }
+    ep_rearm(c, e);
+    for (int k = e->idx - 1; k >= 1; k--) {
+        ep_rearm(c, EP(c, k));
+        if (((EP(c, k)->regs[0x00] >> 4) & 3) != 0) break;
+    }
 }
 
 static int ep_write_inner(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
@@ -936,6 +953,7 @@ static int ep_write(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
     ep_catch_up(c, e);
     if (ep_write_inner(c, e, off, v) < 0) return -1;
     switch (off) { case 0x05: case 0x09: case 0x0A: case 0x19: case 0x1A: case 0x00: case 0x07: ep_rearm(c, e); }
+    if (off == 0x00 || off == 0x03 || off == 0x04) ep_out_of_step(c, e);
     return c->err ? -1 : 0;
 }
 

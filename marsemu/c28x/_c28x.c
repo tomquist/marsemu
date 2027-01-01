@@ -237,6 +237,7 @@ static void invalidate(Core *c, uint32_t a) {
     Entry *e = entry_for(c, a);
     if (e) e->key = -1;
     if (a) { e = entry_for(c, a - 1); if (e) e->key = -1; }
+    if (a >= 0x8000 && a < 0x8800) invalidate(c, a + 0x3F0000);     /* L0's second address */
 }
 
 static int fp_io_read(Core *c, uint32_t a, uint32_t *out);
@@ -264,9 +265,15 @@ static inline int strict_ok(Core *c, uint32_t a, int wr, uint32_t v) {
     return !(at & hit) || strict_cb(c, ST_ACCESS, (long)a, wr ? (long)v : -1, 0);
 }
 
+/* whether an access goes to the CPU's peripheral there: for the CLA strict mode may have another one */
+static inline int io_same(Core *c, uint32_t a) {
+    return !c->in_cla || PyList_GET_ITEM(c->cla_io, a >> 6) == PyList_GET_ITEM(c->io, a >> 6);
+}
+
 static uint32_t io_read(Core *c, uint32_t a) {
-    if (c->fp) { uint32_t v; if (fp_io_read(c, a, &v)) { if (c->spin && !c->spin->event) c->spin->bad = 1; return v & M16; } }
-    IoCache *ce = (c->ioc && a < IOC_SIZE && c->ioc[a].on && !fp_tracing(c)) ? &c->ioc[a] : NULL;
+    int same = io_same(c, a);
+    if (c->fp && same) { uint32_t v; if (fp_io_read(c, a, &v)) { if (c->spin && !c->spin->event) c->spin->bad = 1; return v & M16; } }
+    IoCache *ce = (c->ioc && same && a < IOC_SIZE && c->ioc[a].on && !fp_tracing(c)) ? &c->ioc[a] : NULL;
     if (ce && ce->epoch == c->epoch) { if (c->spin) c->spin->cache = 1; return ce->val; }
     sync_clock(c);          /* (marks the spin state dirty: a read of a model) */
     PyObject *p = PyList_GET_ITEM(c->in_cla ? c->cla_io : c->io, a >> 6);
@@ -283,7 +290,7 @@ static uint32_t io_read(Core *c, uint32_t a) {
 
 static void io_write(Core *c, uint32_t a, uint32_t v) {
     if (c->spin && !c->spin->event) c->spin->bad = 1;     /* an effect: never skipped */
-    if (c->fp && fp_io_write(c, a, v & M16)) return;
+    if (c->fp && io_same(c, a) && fp_io_write(c, a, v & M16)) return;
     sync_clock(c);
     PyObject *p = PyList_GET_ITEM(c->in_cla ? c->cla_io : c->io, a >> 6);
     PyObject *pa = PyLong_FromUnsignedLong(a), *pv = PyLong_FromUnsignedLong(v & M16);

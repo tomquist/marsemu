@@ -268,6 +268,12 @@ class Compiler:
 
     def discover(self, entry: int) -> Dict[int, _Block]:
         mem = self.cpu.mem
+        strict = getattr(self.cpu, "g", None) is not None
+
+        def fetch(a):
+            if strict and a > 0x9FFF:       # the interpreter halts there
+                raise Unsupported("it runs out of the program RAM")
+            return parse(mem[a + 1], mem[a], a)
         leaders = {entry}
         todo = [entry]
         seen = set()
@@ -280,7 +286,7 @@ class Compiler:
                 count += 1
                 if count > self.MAX_INSNS:
                     raise Unsupported("task too large")
-                ir = parse(mem[a + 1], mem[a], a)
+                ir = fetch(a)
                 op = ir[0]
                 if op == "stop":
                     break
@@ -315,7 +321,7 @@ class Compiler:
                 if a != start and a in leaders:
                     b.exit = ("fall", a)
                     break
-                ir = parse(mem[a + 1], mem[a], a)
+                ir = fetch(a)
                 op = ir[0]
                 if op == "stop":
                     b.insns.append((a, ir))
@@ -325,7 +331,7 @@ class Compiler:
                     b.insns.append((a, ir))
                     for k in range(1, 4):
                         s = a + 2 * k
-                        sir = parse(mem[s + 1], mem[s], s)
+                        sir = fetch(s)
                         if sir[0] in ("br", "call", "ret", "stop"):
                             raise Unsupported("branch or stop in a delay slot")
                         b.insns.append((s, sir))

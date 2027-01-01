@@ -373,6 +373,7 @@ class Guard:
     def fetchable(self, pc: int) -> bool:
         """Whether the CPU can fetch code at ``pc``: not from peripherals, missing memory, the CLA's
         message RAMs and its blocks (reads 0: an illegal instruction)."""
+        pc = self.cpu.where(pc)
         return self.cpu.ptype[pc >> 6] != IO and not (CLA_TO_CPU[0] <= pc < CPU_TO_CLA[1] or 0xB00 <= pc < 0xB40)
 
     def illegal(self, pc: int, w: int) -> None:

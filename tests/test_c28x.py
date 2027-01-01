@@ -31,10 +31,10 @@ def _run_one(words, steps, setup, native):
         assert accelerate(m.cpu)
     end = CODE + len(words) - 1
     for _ in range(steps or 2000):
-        if m.cpu.pc == end:
+        if m.cpu.where(m.cpu.pc) == end:
             break
         m.cpu.run(1)
-    assert m.cpu.pc == end, f"did not finish, pc=0x{m.cpu.pc:06x}"
+    assert m.cpu.where(m.cpu.pc) == end, f"did not finish, pc=0x{m.cpu.pc:06x}"
     return m.cpu
 
 

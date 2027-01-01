@@ -440,7 +440,7 @@ native accelerator:
 * *clock*: a block whose clock is off in PCLKCR0–3 ignores writes and reads as 0. That is a violation for the ADC and
   the eCAN, where the manual forbids it, else a note. The block stands still meanwhile: the ADC takes no trigger and
   finishes no conversion, the CLA starts no task, the ePWM and eCAP counters and the CPU timers stop, and bytes and CAN
-  frames that arrive are lost. Without TBCLKSYNC all ePWM counters stand still. The registers of the CPU timers stay
+  frames that arrive are lost. Without TBCLKSYNC all ePWM counters stand still; a stopped ePWM takes no sync pulse. The registers of the CPU timers stay
   accessible without their clock, as the manual says nothing else. The PLL locks after PLLLOCKPRD; `PLLCR` needs
   `DIVSEL` 0 or 1, a multiplier up to 12 and 50 MHz at the PLL's output, `DIVSEL` can only be raised once locked,
   another clock source clears `PLLCR`, a switch from INTOSC1 to INTOSC2 needs the external clocks turned off first, and

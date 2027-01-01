@@ -118,6 +118,7 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
         int dir = ep_direction(c, e);
         e->stopped = (int)b;
         ep_restart(c, e, ct, dir);
+        ep_out_of_step(c, e);
         break;
     }
     case OP_ADC_STOP: adc_stop(c, (int)a); break;

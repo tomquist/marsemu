@@ -346,6 +346,61 @@ def test_the_epwm_stands_still_without_tbclksync():
     assert 6000 <= a < 6020 and a <= b < a + 20 and c == b and b + 6000 <= d < b + 6020 and rep == []
 
 
+def epwm_pair(m):
+    """ePWM2 follows ePWM1 (TBPRD 99, TBPHS 0) and is in step with it."""
+    cpu = Bus(m)
+    clocks(m)
+    for a in (EPWM1, EPWM1 + 0x40):
+        cpu.wr16(a + 5, 99)
+    cpu.wr16(EPWM1 + 0x40, 4)                   # PHSEN
+    cpu.wr16(EPWM1, 0x10)                       # sync at zero
+    m.advance(10e-6)
+    return cpu, m.epwm[1], m.epwm[2]
+
+
+def test_an_epwm_without_its_clock_takes_no_sync():
+    def script(m):
+        cpu, a, b = epwm_pair(m)
+        cpu.wr16(EPWM1 + 0x19, 9)               # ETSEL, ETPS: interrupts, so that ePWM1 has events
+        cpu.wr16(EPWM1 + 0x1A, 1)
+        cpu.wr16(EPWM1 + 0x43, 7)               # TBPHS: the next sync would load it
+        eallow(m, (PCLKCR1, 0x417D))            # ePWM2 off
+        at = b.counter()
+        m.advance(10e-6)
+        return at != 7 and b.counter() == at
+    got, rep = everywhere(script)
+    assert got and rep == []
+
+
+@pytest.mark.parametrize("pause", [0x417D, 0x417E])
+def test_an_epwm_that_gets_its_clock_back_is_synchronized_again(pause):
+    """The slave (ePWM2) or the master paused."""
+    def script(m):
+        cpu, a, b = epwm_pair(m)
+        before = a.counter() - b.counter()
+        eallow(m, (PCLKCR1, pause))
+        m.advance(50 / 60e6)
+        eallow(m, (PCLKCR1, 0x417F))
+        apart = a.counter() - b.counter()
+        m.advance(300 / 60e6)
+        return before, apart != 0, a.counter() - b.counter()
+    got, rep = everywhere(script)
+    assert got == (0, True, 0) and rep == []
+
+
+def test_a_sync_slave_moved_by_software_is_synchronized_again():
+    def script(m):
+        cpu, a, b = epwm_pair(m)
+        out = []
+        for off, v in ((4, 50), (3, 20)):       # TBCTR, TBPHS
+            cpu.wr16(EPWM1 + 0x40 + off, v)
+            m.advance(300 / 60e6)
+            out.append((b.counter() - a.counter()) % 100)
+        return out
+    got, rep = everywhere(script)
+    assert got == [0, 20] and rep == []
+
+
 # --------------------------------------------------------------------- memory
 def test_memory_that_is_not_there():
     def script(m):
@@ -387,9 +442,14 @@ def test_l0_is_at_two_addresses():
         Bus(m).wr16(0x3F8010, 0x4711)
         m.cpu.pc = 0x3F8000
         m.cpu.run(20)
-        return Bus(m).rd16(0x8010), Bus(m).rd16(0x3F8010), m.cpu.acc & 0xFF, 0x8000 <= m.cpu.pc < 0x8010
+        out = [Bus(m).rd16(0x8010), Bus(m).rd16(0x3F8010), m.cpu.acc & 0xFF, m.cpu.pc]
+        for a, op in ((0x8000, 0x0206), (0x8001, 0x6F80)):       # MOVB ACC,#6; SB -128
+            Bus(m).wr16(a, op)
+        m.cpu.pc = 0x3F8000
+        m.cpu.run(2)
+        return out + [m.cpu.acc & 0xFF, m.cpu.pc]
     got, rep = everywhere(script, words=[0x0205, 0x6F00])       # MOVB ACC,#5; SB $
-    assert got == (0x4711, 0x4711, 5, True) and rep == []
+    assert got == [0x4711, 0x4711, 5, 0x3F8001, 6, 0x3F7F81] and rep == []
 
 
 def test_the_stack_runs_out_of_the_ram():
@@ -592,6 +652,17 @@ def test_the_cla_reaches_only_its_registers():
     assert [r[0] for r in rep] == ["cla"] * 4
 
 
+def test_the_cla_does_not_reach_the_adc_and_the_pie():
+    def script(m):
+        eallow(m, (SYSCTRL + 0xC, 0x4F1C), (ADC, 0x40E0), (PIE, 1))
+        run_task(m, ld16(ADC), MNOP, MNOP, st16(0x1480), ld16(PIE), MNOP, MNOP, st16(0x1481), MEALLOW,
+                 (0x7880, 5), st16(ADC + 0x20), MSTOP)
+        cpu = Bus(m)
+        return cpu.rd16(0x1480), cpu.rd16(0x1481), cpu.rd16(ADC + 0x20)
+    got, rep = everywhere(script)
+    assert got == (0, 0, 0) and [r[0] for r in rep] == ["cla"] * 3
+
+
 def test_the_cla_has_its_own_eallow():
     def script(m):
         m.cpu.eallow = 0
@@ -617,6 +688,18 @@ def test_an_illegal_cla_opcode_halts_it(cfg, text):
     got, rep = everywhere(script)
     assert got == ((1, 1), 1, 0, 0)
     assert [r[0] for r in rep] == ["fault"] and text in rep[0][1]
+
+
+def test_the_cla_runs_out_of_its_program_ram():
+    def script(m):
+        clocks(m)
+        cla_program(m, MSTOP)
+        cla_program(m, (0x7980 | 14, 0xF002), at=0x9FFE)        # MBCNDD 0x9000: no room for the delay slots
+        eallow(m, (MMEMCFG, 0x31), (CLA, 0xFFE), (MIER, 1), (MCTL, 4), (MIFRC, 1))
+        m.advance(1e-5)
+        return m.cla.faults
+    got, rep = everywhere(script)
+    assert got == 1 and [r[0] for r in rep] == ["fault"] and "0xa000" in rep[0][1]
 
 
 def test_lenient_machines_have_no_guard():

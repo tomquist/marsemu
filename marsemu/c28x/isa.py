@@ -40,7 +40,7 @@ class Insn:
         self.size = size
         self.fn = fn
         self.text = text
-        #: None (falls through), "jump", "call", "ret", "cond", "rpt", "idle", "trap", "mirror", "unimpl"
+        #: None (falls through), "jump", "call", "ret", "cond", "rpt", "idle", "trap", "unimpl"
         self.flow = flow
         self.repeatable = repeatable
         self.target = target

@@ -53,6 +53,7 @@ class Epwm(C28xPeripheral):
         ctr, d = self.counter(), self.direction()
         self.stopped = stopped
         self._restart(ctr, d)
+        self._out_of_step()
 
     def _reset_state(self):
         self.prd = 0
@@ -297,7 +298,7 @@ class Epwm(C28xPeripheral):
 
     def sync_in(self) -> None:
         t = self.r(0x00)
-        if not t & 0x4:   # PHSEN
+        if not t & 0x4 or self.stopped:   # PHSEN
             return
         self._catch_up()
         phs = self.r(0x03)
@@ -471,13 +472,36 @@ class Epwm(C28xPeripheral):
         """Something that needs turning points was set up while the counter
         ran without events: continue from where it is now."""
         if self._ev is None and self.mode() != FREEZE and self.prd and self._needs_events():
+            part = (self.m.clock.cycles - self.anchor_t) % self._tbclk_div()
             self._restart(self.counter(), self.direction())
+            if part:
+                self.anchor_t -= part
+                self._schedule()
+
+    def _out_of_step(self) -> None:
+        """This ePWM's phase changed: the sync pulses it gets and gives count again."""
+        self._sync_state = None
+        nxt = self.next_in_chain
+        while nxt is not None:
+            nxt._sync_state = None
+            if (nxt.r(0x00) >> 4) & 3 != 0:
+                break
+            nxt = nxt.next_in_chain
+        self._rearm()
+        up = self._master()
+        while up is not None:
+            up._rearm()
+            if (up.r(0x00) >> 4) & 3 != 0:
+                break
+            up = up._master()
 
     def write(self, off, v):
         self._catch_up()
         self._write(off, v)
         if off in (0x05, 0x09, 0x0A, 0x19, 0x1A, 0x00, 0x07):
             self._rearm()
+        if off in (0x00, 0x03, 0x04):
+            self._out_of_step()
 
     def _write(self, off, v):
         if off == 0x05:

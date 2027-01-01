@@ -155,8 +155,9 @@ class C28x:
         elif t == CODE:
             self.mem[a] = v
             ic = self.icache
-            ic.pop(a, None)
-            ic.pop(a - 1, None)
+            for dist in (0, *(d for lo, hi, d in self.mirrors if lo <= a + d < hi)):
+                ic.pop(a + dist, None)
+                ic.pop(a + dist - 1, None)
             if self._core is not None:
                 self._core.invalidate(a)
         elif self.rom_write is not None:
@@ -205,7 +206,7 @@ class C28x:
     def load(self, addr: int, words) -> None:
         self.mem[addr:addr + len(words)] = array("H", words)
         for a in list(self.icache):
-            if addr <= a < addr + len(words):
+            if addr <= self.where(a) < addr + len(words):
                 del self.icache[a]
         if self._core is not None:
             self._core.flush()
@@ -216,15 +217,17 @@ class C28x:
             self._core.flush()
 
     # ----------------------------------------------------------------- decode
-    def decode(self, pc: int) -> Insn:
+    def where(self, a: int) -> int:
+        """Where the memory seen at ``a`` is in ``mem``."""
         for lo, hi, dist in self.mirrors:
-            if lo <= pc < hi:           # goes on at the first address
-                def to_first(c, at=pc - dist):
-                    c.pc = at
-                ins = self.icache[pc] = Insn(pc, 1, to_first, f"(the memory at 0x{pc - dist:06x})", flow="mirror")
-                return ins
-        w1 = self.mem[pc] if self.fetchable is None or self.fetchable(pc) else 0
-        w2 = self.mem[(pc + 1) & M22]
+            if lo <= a < hi:
+                return a - dist
+        return a
+
+    def decode(self, pc: int) -> Insn:
+        at, at2 = self.where(pc), self.where((pc + 1) & M22)
+        w1 = self.mem[at] if self.fetchable is None or self.fetchable(pc) else 0
+        w2 = self.mem[at2]
         m = match(w1, w2)
         if m is None or (w1 in (0x0000, 0xFFFF)):
             ins = Insn(pc, 1, self._illegal_fn(pc, w1), f".word 0x{w1:04x}", flow="trap")
@@ -245,11 +248,9 @@ class C28x:
                 if hook(c) is not False:
                     inner(c)
             ins.fn = hooked
-        pg = pc >> PAGE_SHIFT
-        if self.ptype[pg] == RAM:
-            self.ptype[pg] = CODE
-        if self.ptype[(pc + 1) >> PAGE_SHIFT] == RAM:
-            self.ptype[(pc + 1) >> PAGE_SHIFT] = CODE
+        for pg in (at >> PAGE_SHIFT, at2 >> PAGE_SHIFT):
+            if self.ptype[pg] == RAM:
+                self.ptype[pg] = CODE
         self.icache[pc] = ins
         return ins
 
@@ -399,7 +400,7 @@ class C28x:
                 ins2 = cache.get(pc) or decode(pc)
                 self.pc = (pc + ins2.size) & M22
                 cnt = self.rptc
-                if ins2.key == "NOP" and ins2.size == 1 and (self.mem[pc] & 0xFF) == 0:
+                if ins2.key == "NOP" and ins2.size == 1 and (self.mem[self.where(pc)] & 0xFF) == 0:
                     clock.cycles += cnt + 1
                 elif ins2.repeatable and cnt:
                     for i in range(cnt + 1):
@@ -519,12 +520,12 @@ class AcceleratedC28x(C28x):
     def _c_decode(self, pc: int):
         """What the core needs of the instruction at ``pc``: (key, size, L, A,
         C, S, n, m, B, K, flags)."""
-        ins = self.icache.get(pc) or self.decode(pc)
-        w1 = self.mem[pc]
-        w2 = self.mem[(pc + 1) & M22]
+        ins = self.decode(pc)       # (the core may have written there since the last time)
+        w1 = self.mem[self.where(pc)]
+        w2 = self.mem[self.where((pc + 1) & M22)]
         m = match(w1, w2)
         flags = 0
-        if ins.flow in ("mirror", "unimpl"):
+        if ins.flow == "unimpl":
             return (-1, ins.size, 0, 0, 0, 0, 0, 0, 0, 0, 8)
         if ins.flow == "trap" or m is None:
             return (-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4)
