@@ -22,6 +22,7 @@ emulator):
 """
 from __future__ import annotations
 
+import logging
 import struct
 from typing import Sequence
 
@@ -31,6 +32,8 @@ from ..periph.sh36735 import Sh36735
 from .battery import _interp
 from .venus3 import CodingLine, MicroSpec, VenusBoard
 from .venusd import MpptNode
+
+log = logging.getLogger("marsemu.setup")
 
 #: Venus A inverter board, Micro v1211
 MICRO_A_1211 = MicroSpec("VNSA-0 Micro 1211", 1211, 48, 1450, unsupported=(0x08, 0x0A, 0x14, 0x15, 0x17),
@@ -64,7 +67,7 @@ class Sh36735FrontEnd(CodingLine):
         m.bus.get("SPI1").device = self.afe
         gb = m.bus.get("GPIOB")
         self.i2c = GpioI2cBus(gb, 10, gb, 11)
-        self.eeprom = I2cEeprom(0x50, 65536, 2, 128)
+        self.eeprom = I2cEeprom(0x50, 65536, 2, 128, clock=emu.machine.clock)
         if master:                       # factory/pack-coding state of a single-pack unit
             self.eeprom.mem[0x1F6:0x1FA] = MASTER_MARKER
         if stacked:                      # part of a coded stack: the master codes the others at boot
@@ -119,6 +122,8 @@ class VenusA(VenusBoard):
 
     def __init__(self, control, bms, *, pv: Sequence[float] = (0, 0, 0, 0), **kw):
         super().__init__(control, bms, **kw)
+        log.info("the first pack's BMS EEPROM comes with the master marker%s, which the factory writes",
+                 ", all with the stack flag" if len(self.packs) > 1 else "")
         self.mppt = self.bus.attach(AMppt(self.sim, self.terminals, pv, version=1211))
         self.mppt.cv_source = lambda: self.micro.bms_chg_v or None
         self.dc_sources.append(self.mppt)

@@ -108,9 +108,9 @@ Useful objects: `emu.machine` (CPU, memory, `clock`, `nvic`, `bus` with every
 peripheral by name), `emu.fc41d` (module state, `transcript`, `certs`, `mqtt`
 sessions), `emu.consoles` (text printed on each UART).
 
-A UART keeps received bytes the firmware is too slow for.
-`emu.machine.bus.get("USART2").rx_overruns` counts them, and `strict_rx = True` on
-the same object loses them with an overrun error, as the chip does.
+A UART loses received bytes the firmware is too slow for, with an overrun error, as the chip does;
+`emu.machine.bus.get("USART2").rx_overruns` counts them. With `strict=False` it keeps them until
+they are read, unless you set `strict_rx = True` on the same object.
 
 ## Registers by name
 
@@ -168,6 +168,9 @@ emu.machine.bus.get("GPIOB").set_input(14, 0)                                  #
 In a whole B2500 the plant sets the ADC channels and the front end's
 measurements itself, so values written like this are lost there: use
 `b.plant.override("pv_v0", 2900)` ([names](interfaces.md#faults-b2500)).
+The inverter boards of the Venus take trips of their hardware protection the same way:
+`v.micro.override("bus_overvoltage")` (D, E 3.0), `v.stage.override(…)` (C/E), `v.power.override(…)`
+(Mini) ([names](interfaces.md#faults-venus)).
 
 `Emulator(..., fc41d_firmware="….rbl")` (or `control_kwargs={"fc41d_firmware": …}`
 of a whole device) runs the Wi-Fi module's own firmware. `emu.fc41d` then is a

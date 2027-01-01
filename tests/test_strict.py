@@ -160,11 +160,10 @@ def test_a_violation_takes_the_place_of_a_note():
     assert [(v["text"], v["note"], v["count"]) for v in m.violations()] == [("wrong", False, 2)]
 
 
-def test_strict_mode_is_for_the_n32g45x():
-    from marsemu.emulator import Emulator
-    for profile in ("venus", "hmi"):
-        with pytest.raises(ValueError, match="N32G45x"):
-            Emulator(b"\0" * 1024, profile=profile, strict=True)
+def test_every_board_has_a_strict_mode():
+    from marsemu.core.strict import CLOCK_MAPS
+    from marsemu.profiles import PROFILES
+    assert {p.soc for p in PROFILES.values()} <= {*CLOCK_MAPS, "f2803x"}
 
 
 def test_a_converter_needs_its_references(b2500_bench):

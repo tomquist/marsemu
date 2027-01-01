@@ -44,6 +44,11 @@ class C28x:
         self.code_hooks: Dict[int, Callable] = {}
         #: IACK #16bit: fn(value) (starts CLA tasks)
         self.iack_hook: Optional[Callable[[int], None]] = None
+        #: (first word, end, distance): memory seen at a second address
+        self.mirrors: tuple = ()
+        #: strict mode: whether there is code to fetch at an address; an illegal instruction: fn(pc, word)
+        self.fetchable: Optional[Callable[[int], bool]] = None
+        self.on_illegal: Optional[Callable[[int, int], None]] = None
         self.trace: Optional[Callable[[int, str], None]] = None
         self.insn_count = 0
         self._io_list: Optional[list] = None
@@ -82,6 +87,9 @@ class C28x:
         self.rpt_last = True
         self.bio = 0
         self.idle_wait = False
+        #: the CLA is the one that reads and writes; a half of a 32-bit access
+        self.in_cla = 0
+        self.w32 = 0
         self.halted: Optional[str] = None
         #: a fast-forwarded delay loop: the CPU waits at ``wait_pc`` for
         #: ``wait_left`` cycles (interrupts still run meanwhile)
@@ -147,8 +155,9 @@ class C28x:
         elif t == CODE:
             self.mem[a] = v
             ic = self.icache
-            ic.pop(a, None)
-            ic.pop(a - 1, None)
+            for dist in (0, *(d for lo, hi, d in self.mirrors if lo <= a + d < hi)):
+                ic.pop(a + dist, None)
+                ic.pop(a + dist - 1, None)
             if self._core is not None:
                 self._core.invalidate(a)
         elif self.rom_write is not None:
@@ -160,7 +169,10 @@ class C28x:
             p = self.io[a >> 6]
             if hasattr(p, "read32"):
                 return p.read32(a) & M32
-            return (p.read16(a) & M16) | ((p.read16(a + 1) & M16) << 16)
+            self.w32 = 1
+            v = (p.read16(a) & M16) | ((p.read16(a + 1) & M16) << 16)
+            self.w32 = 0
+            return v
         m = self.mem
         return m[a] | (m[a + 1] << 16)
 
@@ -176,8 +188,10 @@ class C28x:
             if hasattr(p, "write32"):
                 p.write32(a, v & M32)
             else:
+                self.w32 = 1
                 p.write16(a, v & M16)
                 p.write16(a + 1, (v >> 16) & M16)
+                self.w32 = 0
         else:
             self.wr16(a, v & M16)
             self.wr16(a + 1, (v >> 16) & M16)
@@ -192,7 +206,7 @@ class C28x:
     def load(self, addr: int, words) -> None:
         self.mem[addr:addr + len(words)] = array("H", words)
         for a in list(self.icache):
-            if addr <= a < addr + len(words):
+            if addr <= self.where(a) < addr + len(words):
                 del self.icache[a]
         if self._core is not None:
             self._core.flush()
@@ -203,20 +217,29 @@ class C28x:
             self._core.flush()
 
     # ----------------------------------------------------------------- decode
+    def where(self, a: int) -> int:
+        """Where the memory seen at ``a`` is in ``mem``."""
+        for lo, hi, dist in self.mirrors:
+            if lo <= a < hi:
+                return a - dist
+        return a
+
     def decode(self, pc: int) -> Insn:
-        w1 = self.mem[pc]
-        w2 = self.mem[(pc + 1) & M22]
+        at, at2 = self.where(pc), self.where((pc + 1) & M22)
+        w1 = self.mem[at] if self.fetchable is None or self.fetchable(pc) else 0
+        w2 = self.mem[at2]
         m = match(w1, w2)
         if m is None or (w1 in (0x0000, 0xFFFF)):
             ins = Insn(pc, 1, self._illegal_fn(pc, w1), f".word 0x{w1:04x}", flow="trap")
         else:
             k, f, size, syn = m
             text = render(k, f, syn, pc, size)
+            flow = None
             try:
                 fn = build(k, f, pc, size)
             except Unimplemented as e:
-                fn = self._unimpl_fn(pc, text, str(e))
-            ins = Insn(pc, size, fn, text, repeatable=k in REPEATABLE, key=k)
+                fn, flow = self._unimpl_fn(pc, text, str(e)), "unimpl"
+            ins = Insn(pc, size, fn, text, flow, repeatable=k in REPEATABLE, key=k)
         hook = self.code_hooks.get(pc)
         if hook is not None:
             inner = ins.fn
@@ -225,11 +248,9 @@ class C28x:
                 if hook(c) is not False:
                     inner(c)
             ins.fn = hooked
-        pg = pc >> PAGE_SHIFT
-        if self.ptype[pg] == RAM:
-            self.ptype[pg] = CODE
-        if self.ptype[(pc + 1) >> PAGE_SHIFT] == RAM:
-            self.ptype[(pc + 1) >> PAGE_SHIFT] = CODE
+        for pg in (at >> PAGE_SHIFT, at2 >> PAGE_SHIFT):
+            if self.ptype[pg] == RAM:
+                self.ptype[pg] = CODE
         self.icache[pc] = ins
         return ins
 
@@ -243,15 +264,19 @@ class C28x:
 
     def _illegal_fn(self, pc, w):
         def fn(c):
-            log.error("illegal instruction 0x%04x at 0x%06x", w, pc)
             c.pc = pc
+            if self.on_illegal is not None:     # strict mode: the trap, as on the chip
+                self.on_illegal(pc, w)
+                c.enter(V_ILLEGAL, pc + 1)
+                return
+            log.error("illegal instruction 0x%04x at 0x%06x", w, pc)
             c.trap(V_ILLEGAL, pc + 1, False)
         return fn
 
     def _unimpl_fn(self, pc, text, why):
         def fn(c):
             c.pc = pc
-            raise CpuFault(f"unimplemented instruction at 0x{pc:06x}: {text} ({why})")
+            raise CpuFault(f"instruction not implemented by marsemu at 0x{pc:06x}: {text} ({why})")
         return fn
 
     def disasm(self, addr: int):
@@ -375,7 +400,7 @@ class C28x:
                 ins2 = cache.get(pc) or decode(pc)
                 self.pc = (pc + ins2.size) & M22
                 cnt = self.rptc
-                if ins2.key == "NOP" and ins2.size == 1 and (self.mem[pc] & 0xFF) == 0:
+                if ins2.key == "NOP" and ins2.size == 1 and (self.mem[self.where(pc)] & 0xFF) == 0:
                     clock.cycles += cnt + 1
                 elif ins2.repeatable and cnt:
                     for i in range(cnt + 1):
@@ -399,7 +424,7 @@ class C28x:
 REGISTERS = ("acc", "p", "xt", "pc", "rpc", "sp", "dp", "sxm", "ovm", "tc", "c", "z", "n", "v", "pm", "ovc",
              "intm", "dbgm", "page0", "vmap", "spa", "loop", "eallow", "idlestat", "amode", "objmode", "m0m1map",
              "xf", "arp", "ier", "ifr", "dbgier", "dbgstat", "rptc", "rpt_pending", "rpt_i", "rpt_last", "bio",
-             "idle_wait", "wait_pc", "wait_left", "insn_count")
+             "idle_wait", "wait_pc", "wait_left", "insn_count", "in_cla", "w32")
 _BOOLS = ("rpt_pending", "rpt_last", "idle_wait")
 
 
@@ -495,12 +520,14 @@ class AcceleratedC28x(C28x):
     def _c_decode(self, pc: int):
         """What the core needs of the instruction at ``pc``: (key, size, L, A,
         C, S, n, m, B, K, flags)."""
-        ins = self.icache.get(pc) or self.decode(pc)
-        w1 = self.mem[pc]
-        w2 = self.mem[(pc + 1) & M22]
+        ins = self.decode(pc)       # (the core may have written there since the last time)
+        w1 = self.mem[self.where(pc)]
+        w2 = self.mem[self.where((pc + 1) & M22)]
         m = match(w1, w2)
         flags = 0
-        if m is None or w1 in (0x0000, 0xFFFF):
+        if ins.flow == "unimpl":
+            return (-1, ins.size, 0, 0, 0, 0, 0, 0, 0, 0, 8)
+        if ins.flow == "trap" or m is None:
             return (-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4)
         k, f, size, _ = m
         if ins.repeatable:

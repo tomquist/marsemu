@@ -62,7 +62,7 @@ class Guard:
         self.uc = uc
         self.state = s = _State(limit=NO_LIMIT, skip=1, armed=WATCH)
         for i, (base, size, buf) in enumerate(regions):
-            s.mem[i] = _Region(base, size, ctypes.addressof(buf))
+            self.move(i, base, size, buf)
         s.stop = ctypes.cast(_uclib.uc_emu_stop, ctypes.c_void_p).value
         s.reg_read = ctypes.cast(_uclib.uc_reg_read, ctypes.c_void_p).value
         s.reg_write = ctypes.cast(_uclib.uc_reg_write, ctypes.c_void_p).value
@@ -81,6 +81,10 @@ class Guard:
                                  ctypes.byref(s), ctypes.c_uint64(1), ctypes.c_uint64(0))
         if err:
             raise UcError(err)
+
+    def move(self, i: int, base: int, size: int, buf) -> None:
+        """Other memory takes the place of region ``i``."""
+        self.state.mem[i] = _Region(base, size, ctypes.addressof(buf))
 
     def start(self, pc: int, until: int, count: int) -> None:
         s = self.state

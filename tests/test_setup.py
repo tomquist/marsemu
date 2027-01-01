@@ -4,12 +4,14 @@ from types import SimpleNamespace
 from marsemu.plant.venus3_cli import configure_self_consumption
 
 
-def _device(answers_from: float, cls=SimpleNamespace, command="cd=2,"):
+def _device(answers_from: float, cls=SimpleNamespace, command="cd=2,", user=None):
     """A stand-in that answers commands from ``answers_from`` seconds on."""
     handlers, sent, jobs = {}, [], []
 
     def inject(topic, cmd):
         sent.append((sim.now, cmd))
+        for fn in handlers.get("mqtt_message", []):
+            fn(topic, cmd.encode())
         if sim.now >= answers_from:
             for fn in handlers.get("mqtt_publish", []):
                 fn("dev", cmd.encode())
@@ -20,6 +22,8 @@ def _device(answers_from: float, cls=SimpleNamespace, command="cd=2,"):
     configure_self_consumption(device)
     for fn in handlers["mqtt_subscribe"]:
         fn("ctrl")
+    if user:
+        jobs.append((3.0, lambda: inject("ctrl", user)))
     while jobs and sim.now < 60:
         job = min(jobs, key=lambda j: j[0])
         jobs.remove(job)
@@ -36,12 +40,28 @@ def test_mode_is_sent_again_until_the_device_answers():
     assert _device(1e9) == ["cd=2,md=0"] * 4
 
 
+def test_the_setup_does_not_undo_what_someone_chose_meanwhile():
+    from marsemu.plant.jupiter import Jupiter
+    assert _device(1e9, Jupiter, user="cd=2,md=0") == ["cd=2,md=1", "cd=2,md=0"]
+    assert _device(1e9, Jupiter, user="cd=1") == ["cd=2,md=1"] * 4
+
+
 def test_a_jupiter_gets_its_meter_until_it_answers():
     """The C Plus 143 loses a command that comes right after its meter poll, and never steered."""
     from marsemu.plant.jupiter import Jupiter
     meter = "cd=16,meter=3,mac=112233445566"
     assert _device(0.0, Jupiter, "cd=16,") == [meter]
     assert _device(5.0, Jupiter, "cd=16,") == [meter] * 2
+
+
+def test_a_venus_ce_gets_its_mode_after_the_meter_until_it_answers():
+    """Control 154 loses commands around its meter polls, and a meter command drops it back to manual mode."""
+    from marsemu.plant.venusce import VenusCE
+    meter, mode = "cd=18,meter=3,mac=112233445566", "cd=2,md=0"
+    assert _device(0.0, VenusCE, "cd=") == [meter, mode]
+    assert _device(3.0, VenusCE, "cd=") == [meter, meter, mode]
+    assert _device(1e9, VenusCE, "cd=") == [meter] * 4 + [mode] * 4
+    assert _device(1e9, VenusCE, "cd=", user="cd=2,md=1") == [meter, "cd=2,md=1"], "a mode chosen meanwhile counts"
 
 
 def _b2500(answer, user=None, lost=lambda sent: False, profile="b2500-v3", v1=False):
@@ -205,3 +225,30 @@ def test_the_module_answers_a_publish_slowly_and_everything_else_after_it():
     assert abs(out[0][0] - 36) < 1 and text[0] == b"OK\r\n"
     assert b"+QVERSION" in text[1] and text[2] == b"OK\r\n" and b'"recv"' in text[3] and b'"closed"' in text[4]
     assert out[3][0] - out[2][0] >= 6
+
+
+def test_a_lost_command_is_reported_even_without_a_listener(caplog):
+    """marsemu repeats what a user would have to repeat, but the firmware did lose it."""
+    _device(5.0)
+    assert [r.levelname for r in caplog.records] == ["WARNING"] and "'cd=2,md=0'; sending it again" in caplog.text
+    caplog.clear()
+    _device(1e9)
+    assert len(caplog.records) == 4 and "it may not be set up" in caplog.records[-1].message
+    caplog.clear()
+    _device(0.0)
+    assert not caplog.records
+
+
+def test_repeated_b2500_commands_are_reported_with_what_the_status_shows():
+    _, said = _b2500(lambda s: "cs=0,md=1,ct_t=3,c1=4" if s.count("cd=18,md=1") >= 2 else "cs=1,md=0")
+    assert sum("sending the commands again" in x for x in said) == 1 and any("md=0, cs=1" in x for x in said)
+
+
+def test_made_up_factory_data_is_logged_once(caplog):
+    import logging
+    from marsemu.plant.cosim import CoSim
+    from marsemu.plant.battery import LfpPack
+    from marsemu.plant.venusa import AMppt
+    caplog.set_level(logging.INFO, "marsemu.setup")
+    AMppt(CoSim(), LfpPack())
+    assert len(caplog.records) == 1 and "reference voltage is a constant" in caplog.text

@@ -54,12 +54,14 @@ def test_reaches_mqtt(name, pattern, budget):
     assert "/App/" in topic and topic.endswith("/ctrl")
 
 
-STRICT = [("b2500-HMJ-V110", f"{FW}/HMJ-2/V110/*.bin"), ("b2500-HMJ-V116", f"{FW}/HMJ-2/V116/*.bin")]
+STRICT = [("b2500-HMJ-V110", f"{FW}/HMJ-2/V110/*.bin"), ("b2500-HMJ-V116", f"{FW}/HMJ-2/V116/*.bin"),
+          ("venus-HMG-V146", f"{FW}/HMG-50/V146/*.bin"), ("venus-HMG-V154", f"{FW}/HMG-50/V154/*.bin")]
 #: B2500 builds of each generation, on the strict board
 STRICT_B2500 = ["HMJ-2/V110", "HMJ-2/V116", "HMA-1/V119", "HMA-1/V224", "HMA-1/V232", "HMA-1/V255", "HMB-1/V144"]
 if EXTRA:
     STRICT += [(n.replace("/", "-"), f"{EXTRA}/**/{n}/*.bin") for n in (
-        "VNSA-0/Control/147", "VNSE3-0/Control/401", "VNSEMINI-0/Control/309", "JPLS-8H/144", "VNSE3-0/BMS/115")]
+        "HMG-50/Control/158", "HME-4/124", "HME-3/122", "VNSA-0/Control/147", "VNSE3-0/Control/401",
+        "VNSEMINI-0/Control/309", "JPLS-8H/144", "VNSE3-0/BMS/115")]
 
 
 @pytest.mark.firmware
@@ -74,6 +76,11 @@ def test_shipped_firmware_passes_strict_mode(name, pattern, seed):
     emu.run(seconds=20)
     assert [v for v in emu.machine.violations() if not v["note"]] == []
     assert emu.machine.fault is None and emu.machine.reset_count == 1
+
+
+def _found(v):
+    """What strict mode refused on the boards of a closed device."""
+    return [f for f in v.sim.violations() if not f["note"]]
 
 
 @pytest.mark.firmware
@@ -298,7 +305,8 @@ def test_venus_mini_with_its_inverter_and_dcdc_firmware():
     """All three boards of a Venus E Mini on their firmware: the DC/DC starts
     the bus from the battery, the inverter tests its relays and connects, the
     control's 800 W probe finds the phase, then the inverter regulates on the
-    meter; when the grid fails it keeps the backup socket up."""
+    meter; it recovers from a trip of its bus comparator, and when the grid
+    fails it keeps the backup socket up."""
     from marsemu.plant.battery import LfpPack
     from marsemu.plant.venus3_cli import House, configure_self_consumption, connect_house
     from marsemu.plant.venusmini import VenusMini
@@ -327,6 +335,14 @@ def test_venus_mini_with_its_inverter_and_dcdc_firmware():
         v.run(40, until=lambda: v.inverter.mode == 0 and abs(house.grid()["A"]) < 100)
         assert v.inverter.mode == 0 and abs(house.grid()["A"]) < 100, f"grid {house.grid()}"
         assert v.power.inverter.dc_power < -1.03 * v.ac_power, "the battery also covers the losses"
+        assert not any(st()["protection"].values()), "no comparator trips in normal operation"
+        # the bus comparator stops the inverter; it connects again once the bus has stayed lower for a while
+        v.power.override("inverter_bus_overvoltage")
+        v.run(1)
+        assert st()["relays"] == [0, 0, 0] and st()["faults"][3] == "1000", st()
+        v.run(40, until=lambda: all(st()["relays"]))
+        assert st()["relays"] == [1, 1, 1] and set(st()["faults"]) == {"0"}, st()
+        v.run(5)
         v.power.set_grid(present=False, load_w=200)
         v.run(4)
         assert st()["relays"][0] == 0 and 150 < st()["backup_w"] < 230, st()
@@ -334,6 +350,7 @@ def test_venus_mini_with_its_inverter_and_dcdc_firmware():
         assert v.control.machine.reset_count == 1
     finally:
         v.close()
+    assert _found(v) == []
 
 
 def _venus3_images():
@@ -539,7 +556,8 @@ def test_venus_ce_power_stage_syncs_and_connects():
     PLL locks on the emulated grid, the LLC charges the DC bus from the
     battery, the real BMS firmware reports over CAN, and in self-consumption
     mode the firmware closes the grid relay (state 0xCE), detects the phase it
-    is on with a 2 kW charge test against the CT and covers the house."""
+    is on with a 2 kW charge test against the CT and covers the house.  It
+    recovers from a trip of the hardware protection."""
     from marsemu import VenusCE, House, connect_house, configure_self_consumption
     ctl = sorted(glob.glob(f"{FW}/HMG-50/V154/*.bin"))
     bms = sorted(glob.glob(f"{EXTRA}/**/HMG-50/BMS/216/*.bin", recursive=True)) if EXTRA else []
@@ -561,8 +579,16 @@ def test_venus_ce_power_stage_syncs_and_connects():
         v.run(40, until=lambda: phase() == "B" and abs(sum(house.grid().values())) < 100)
         assert phase() == "B", f"phase reported in the CT polls: {meter.reports}"
         assert abs(sum(house.grid().values())) < 100, f"house not covered: {house.grid()}, battery {v.ac_power:.0f} W"
+        # a hardware trip: off at once, latched until the firmware resets it a minute later, then on again
+        v.stage.override("bus_overvoltage")
+        assert not v.stage.bridge_on() and not v.stage.llc_on()
+        v.run(5)
+        assert not v.stage.relay_closed() and v.stage.latch.latched == ["bus_overvoltage"], v.stage.status()
+        v.run(75, until=lambda: v.stage.relay_closed())
+        assert v.stage.relay_closed() and v.stage.latch.status() == {"tripped": [], "trips": 1, "resets": 1}
     finally:
         v.close()
+    assert _found(v) == []
 
 
 @pytest.mark.firmware
@@ -711,6 +737,7 @@ def test_mppt_firmware_finds_the_maximum_power_point(path, version, commands, se
     e.run(seconds)
     st = plant.status()
     assert m.reset_count == 1 and not m.fault
+    assert m.strict and [v for v in m.violations() if not v["note"]] == []
     ver = [d for i, d in sent if i == 0x012101CB]
     assert ver and struct.unpack_from("<H", ver[0], 2)[0] == version
     # the status block: a header frame with the number of data frames, then the frames
@@ -744,6 +771,8 @@ def test_venus_d_with_its_mppt_firmware_charges_from_pv():
         assert v.mppt.pv_v[0] < 45                                           # off open circuit (48 V)
     finally:
         v.close()
+    found = [x for x in v.sim.violations() if x["mcu"] == "mppt"]
+    assert found and all(x["note"] for x in found)                             # (16-bit accesses to the eCAN)
 
 
 #: an inverter board ("micro") image to test instead of the archive's Micro 116, and the
@@ -834,6 +863,7 @@ def test_venus_d_micro_firmware_feeds_the_grid_and_charges_from_it():
     b.run(8)
     st = b.plant.status()
     assert st["ac_w"] < -650 and st["bat_w"] > 600, st
+    assert [f for f in b.m.violations() if not f["note"]] == []
 
 
 @pytest.mark.firmware
@@ -906,6 +936,7 @@ def test_venus_d_with_its_micro_firmware_on_can():
         assert abs(measured - v.battery_voltage()) < 0.5, (measured, v.battery_voltage(), v.pack.voltage)
     finally:
         v.close()
+    assert _found(v) == []
 
 
 @pytest.mark.firmware
@@ -930,6 +961,7 @@ def test_venus_e3_micro_firmware_feeds_the_grid_and_charges_from_it():
     b.run(8)
     st = b.plant.status()
     assert st["ac_w"] < -650 and st["bat_w"] > 600, st
+    assert [f for f in b.m.violations() if not f["note"]] == []
 
 
 @pytest.mark.firmware
@@ -946,6 +978,43 @@ def test_venus_e3_with_its_micro_firmware_on_can():
         assert (mi.err1, mi.err2) == (0, 0)
     finally:
         v.close()
+    assert _found(v) == []
+
+
+@pytest.mark.firmware
+def test_venus_d_micro_firmware_resets_a_hardware_trip_and_starts_again():
+    """A trip switches the power stage off at once and stays latched.  The
+    firmware reports it, waits 60 s in standby, resets the latch with PB3 and
+    feeds again."""
+    b = _MicroBench()
+    b.run(3)
+    b.power = 1000
+    b.run(10)
+    assert b.state() == 0xCE and b.plant.status()["ac_w"] > 900
+    b.plant.override("grid_overcurrent")
+    st = b.plant.status()
+    assert not st["bridge"] and st["llc_drive"] == [0, 0], "off before the firmware knows"
+    b.run(2)
+    assert b.state() == 0xCA and struct.unpack_from("<I", b.block(), 8)[0] == 0
+    assert struct.unpack_from("<I", b.block(), 12)[0] == 0x12, "hardware protection, grid over-current"
+    b.run(50)
+    assert b.plant.latch.latched == ["grid_overcurrent"] and abs(b.plant.status()["ac_w"]) < 1
+    b.run(25)
+    assert b.plant.status()["protection"] == {"tripped": [], "trips": 1, "resets": 1}
+    assert b.state() == 0xCE and b.plant.status()["ac_w"] > 900, b.plant.status()
+
+
+@pytest.mark.firmware
+@pytest.mark.parametrize("name,bit", [("bus_overvoltage", 0x01), ("battery_overcurrent", 0x08)])
+def test_venus_e3_micro_firmware_tells_the_hardware_trips_apart(name, bit):
+    b = _MicroBench(_e3_micro_image())
+    b.run(3)
+    b.power = 1000
+    b.run(10)
+    assert b.plant.bridge_on()
+    b.plant.override(name)
+    b.run(1)
+    assert struct.unpack_from("<I", b.block(), 12)[0] == 0x10 | bit
 
 
 HMA_LAYOUT = {"pv_v1": ("ADC2", 5), "pv_i1": ("ADC2", 12), "out_i0": ("ADC1", 1), "out_i1": ("ADC1", 2)}
@@ -1456,6 +1525,8 @@ def test_ui_session_venus_mini_steers_and_logs_its_uarts():
     try:
         deadline = time.time() + 600
         while (n := s.read()["snapshot"])["t"] < 90 and not n["error"] and time.time() < deadline:
+            if abs(n["grid"]) < 60 and n["ac"] > 400:       # it regulates; the rest is there by then
+                break
             time.sleep(0.5)
         r = s.read()
     finally:
@@ -1790,11 +1861,15 @@ def test_hmi_connects_to_the_grid_and_feeds_in():
     pv = [(f.energy - e) / 10 for f, e in zip(h.plant.inputs, e0)]
     # the firmware's MPPT works both strings (not yet at their maximum: see docs/devices.md)
     assert pv[0] > 0.5 * 300 and pv[1] > 0.3 * 250, pv
-    h.control.mqtt_inject(subs[0], "cd=1")
-    h.run(2)
+    # the start time of the firmware's receive timeout is never initialised: with the random RAM of strict
+    # mode it drops the first message after power-on (docs/internals.md)
+    for _ in range(2):
+        h.control.mqtt_inject(subs[0], "cd=1")
+        h.run(2)
     r = dict(kv.split("=", 1) for kv in pubs[-1].split(",") if "=" in kv)
     assert abs(int(r["grd_v"]) - 2300) < 30 and abs(int(r["grd_f"]) - 5000) < 10
     assert r["rel_s"] == "1"
+    assert h.control.machine.strict and h.control.machine.violations() == []
 
 
 @pytest.mark.firmware

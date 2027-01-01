@@ -10,8 +10,8 @@ executes it.  The run loop sets ``cpu.pc`` to the next instruction before
 calling ``fn``; branches overwrite it.  Encodings and semantics follow TI's
 "TMS320C28x CPU and Instruction Set Reference Guide" (SPRU430F); only the C28x
 object mode (OBJMODE = 1, AMODE = 0) that the TI compiler uses is supported.
-Instructions the compiler never emits (the C2xLP ARP forms, IN/OUT ports) are
-decoded for the disassembly but raise :class:`Unimplemented` when executed.
+Some instructions the compiler never emits (bit-reversed addressing, CMPR, the IN/OUT ports) are
+decoded for the disassembly but raise :class:`Unimplemented` when built; executing one stops the run.
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class Insn:
         self.size = size
         self.fn = fn
         self.text = text
-        #: None (falls through), "jump", "call", "ret", "cond", "rpt", "idle", "trap"
+        #: None (falls through), "jump", "call", "ret", "cond", "rpt", "idle", "trap", "unimpl"
         self.flow = flow
         self.repeatable = repeatable
         self.target = target
@@ -299,9 +299,7 @@ def make_ea(L: int, size: int) -> Optional[Callable]:
         return None
     if sub == 5:
         if L in (0xAE, 0xAF):
-            def ea(c):
-                raise Unimplemented("bit-reversed addressing *BR0++/--")
-            return ea
+            raise Unimplemented("bit-reversed addressing *BR0++/--")
         return None
     if sub == 6:   # *,ARPn: use the current ARP register, then ARP = n
         def ea(c):
@@ -717,6 +715,10 @@ TABLE = [
     ("NEGTC", "0101 0110 0011 0010", None, "NEGTC ACC"),
     ("NOP", "0111 0111 LLLL LLLL", None, "NOP {L16}"),
     ("NORM_ACC_IND", "0101 0110 0010 0100", None, "NORM ACC,*"),
+    ("NORM_ACC_INC", "0101 0110 0101 1010", None, "NORM ACC,*++"),
+    ("NORM_ACC_DEC", "0101 0110 0010 0000", None, "NORM ACC,*--"),
+    ("NORM_ACC_0INC", "0101 0110 0111 0111", None, "NORM ACC,*0++"),
+    ("NORM_ACC_0DEC", "0101 0110 0011 0000", None, "NORM ACC,*0--"),
     ("NORM_XARN", "1111 1111 0111 Bnnn", None, "NORM ACC,XAR{n}{NORM}"),
     ("NOT_ACC", "1111 1111 0101 0101", None, "NOT ACC"),
     ("NOT_AX", "1111 1111 0101 111A", None, "NOT {A}"),
@@ -819,6 +821,18 @@ TABLE = [
     ("UOUT", "1011 0000 LLLL LLLL", "CCCC CCCC CCCC CCCC", "UOUT *(0x{C:x}),{L16}"),
     ("XB_AL", "0101 0110 0001 0100", None, "XB *AL"),
     ("XB_PMA_COND", "0101 0110 1101 KKKK", "CCCC CCCC CCCC CCCC", "XB 0x3F{C:04x},{K}"),
+    ("XB_PMA_ARP", "0011 1110 0111 0nnn", "CCCC CCCC CCCC CCCC", "XB 0x3F{C:04x},*,ARP{n}"),
+    ("XBANZ", "0101 0110 0000 1100", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*"),
+    ("XBANZ_INC", "0101 0110 0000 1010", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*++"),
+    ("XBANZ_DEC", "0101 0110 0000 1011", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*--"),
+    ("XBANZ_0INC", "0101 0110 0000 1110", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*0++"),
+    ("XBANZ_0DEC", "0101 0110 0000 1111", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*0--"),
+    ("XBANZ_ARP", "0011 1110 0011 0nnn", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*,ARP{n}"),
+    ("XBANZ_INC_ARP", "0011 1110 0011 1nnn", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*++,ARP{n}"),
+    ("XBANZ_DEC_ARP", "0011 1110 0100 0nnn", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*--,ARP{n}"),
+    ("XBANZ_0INC_ARP", "0011 1110 0100 1nnn", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*0++,ARP{n}"),
+    ("XBANZ_0DEC_ARP", "0011 1110 0101 0nnn", "CCCC CCCC CCCC CCCC", "XBANZ 0x3F{C:04x},*0--,ARP{n}"),
+    ("XCALL_PMA_ARP", "0011 1110 0110 1nnn", "CCCC CCCC CCCC CCCC", "XCALL 0x3F{C:04x},*,ARP{n}"),
     ("XCALL_AL", "0101 0110 0011 0100", None, "XCALL *AL"),
     ("XCALL_PMA_COND", "0101 0110 1110 KKKK", "CCCC CCCC CCCC CCCC", "XCALL 0x3F{C:04x},{K}"),
     ("XMAC", "1000 0100 LLLL LLLL", "CCCC CCCC CCCC CCCC", "XMAC P,{L16},*(0x3F{C:04x})"),
@@ -843,7 +857,8 @@ REPEATABLE = {
     "ADD_ACC_LOC", "ADD_ACC_LOC_S", "ADD_ACC_LOC_16", "ADDCU", "ADDL_ACC_LOC", "ADDU", "ADDUL_P", "ADDUL_ACC",
     "ADDCL", "ASR64_IMM", "ASR64_T", "DMAC", "IMACL", "IMPYAL", "IMPYSL", "IMPYXUL", "MAC_PMA", "MAC_XAR7",
     "MAXCUL", "MINCUL", "MOV_LOC_IMM", "MOV_LOC_0", "MOV_LOC_AX", "MOV_LOC_ACC_1", "MOV_LOC_ACC_S", "MOVH_LOC_ACC_1",
-    "MOVH_LOC_ACC_S", "MOVL_LOC_ACC", "NOP", "NORM_ACC_IND", "NORM_XARN", "PREAD", "PWRITE", "QMACL", "QMPYAL",
+    "MOVH_LOC_ACC_S", "MOVL_LOC_ACC", "NOP", "NORM_ACC_IND", "NORM_ACC_INC", "NORM_ACC_DEC",
+    "NORM_ACC_0INC", "NORM_ACC_0DEC", "NORM_XARN", "PREAD", "PWRITE", "QMACL", "QMPYAL",
     "QMPYSL", "ROL", "ROR", "SQRA", "SQRS", "SUB_ACC_LOC", "SUB_ACC_LOC_S", "SUB_ACC_LOC_16", "SUBBL",
     "SUBCU", "SUBCUL", "SUBL_ACC_LOC", "SUBU", "SUBUL_ACC", "SUBUL_P", "XMAC", "XMACD", "XPREAD_PMA",
     "XPREAD_AL", "XPWRITE_AL", "LSL64_IMM", "LSL64_T", "LSR64_IMM", "LSR64_T", "LSL_ACC_IMM", "LSL_ACC_T",

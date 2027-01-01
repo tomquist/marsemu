@@ -19,6 +19,8 @@ battery current, fine  ADC1 IN1      raw x 230 / 4096 - 115 A
 cell 1 / cell 2        ADC2 IN17/13  raw x 1.07698 mV
 cell NTCs              ADC2 IN3/4    10 kOhm NTC to ground, 10 kOhm pull-up
 board NTCs             ADC2 IN5/11/12  100 kOhm NTC to ground, 30 kOhm pull-up
+bus over-voltage       COMP3 (PC1)   against DAC3 (3695 counts: 540 V at IN6's scale)
+unknown                COMP1 (PA1)   against DAC1 (2737 counts)
 =====================  ============  ===========================================
 
 * PC13 is a strap: the firmware stops at start-up unless it reads low.
@@ -46,7 +48,15 @@ relay midpoint         ADC2 IN3      (raw - reference) x 475.4 / 2048 V
 bridge-side voltage    ADC2 IN4      (raw - reference) x 475.4 / 2048 V
 grid voltage           ADC2 IN5      (raw - 2048) x 475.4 / 2048 V
 board NTCs             ADC3 IN12/1   100 kOhm NTC to ground, 30 kOhm pull-up
+bus over-voltage       COMP2 (PA3)   against DAC3 (3900 counts: 540 V at IN8's scale)
+bridge over-current    COMP3 (PC1)   against DAC1 (2978 counts: 12.0 A at IN9's scale)
 =====================  ============  ===========================================
+
+The comparators trip from the model's own bus voltage and bridge current, as
+that is what their thresholds fit.  COMP3 of the inverter switches the bridge
+off itself, through the HRTIM's fault input 5, until the firmware enables the
+outputs again, which it does every switching period: a current limit.  The
+others only interrupt, and the firmware counts the edges.
 
 (The references are the channels' own means while the board is idle.)
 
@@ -140,6 +150,38 @@ class MiniPowerSpec:
     heat_k_per_w: float = 0.4        # board temperature rise per watt lost
 
 
+class CompTrips:
+    """Raises a comparator's input by hand.  A condition crosses the threshold once
+    per switching period, as ripple and the current limit make it, for
+    ``TRIP_S`` or until it is ended: the inverter's firmware takes five edges of
+    the bus comparator for noise, and 200 of the current's for its normal limit."""
+
+    TRIP_S = 0.02
+    HZ = 19200
+
+    def __init__(self, machine):
+        self.m = machine
+        self.comp = machine.bus.get("COMP")
+        self._runs: Dict[str, int] = {}
+
+    def set(self, pin: str, value: Optional[str]) -> None:
+        run = self._runs[pin] = self._runs.get(pin, 0) + 1
+        if value:
+            self._pulse(pin, run, None if value == "hold" else int(self.TRIP_S * self.HZ))
+
+    def _pulse(self, pin: str, run: int, left: Optional[int]) -> None:
+        if self._runs[pin] != run or left == 0:
+            return
+        before, half = self.comp.inputs.get(pin), self.m.clock.hz // (2 * self.HZ)
+        self.comp.drive(pin, 4095)
+
+        def fall() -> None:
+            if self.comp.inputs[pin] == 4095:           # else the model set it meanwhile
+                self.comp.drive(pin, before or 0)
+            self.m.clock.after(half, lambda: self._pulse(pin, run, left and left - 1), "comp-trip")
+        self.m.clock.after(half, fall, "comp-trip")
+
+
 class _Lines:
     """GPIO outputs by name."""
 
@@ -168,6 +210,8 @@ class MiniDcdcPlant:
         self.a2 = m.bus.get("ADC2").values
         self.gpio_a, self.gpio_b = m.bus.get("GPIOA"), m.bus.get("GPIOB")
         m.bus.get("GPIOC").set_input(13, 0)
+        self.comp = m.bus.get("COMP")
+        self.trips = CompTrips(m)
         self.board_temp_c = self.spec.ambient_c
         self.apply({"cells_v": [3.3, 3.3], "cell_temp_c": 25.0, "vbus": 0.0, "i_bat": 0.0,
                     "discharge": 1, "off_grid": 1})
@@ -177,6 +221,7 @@ class MiniDcdcPlant:
         a1, a2 = self.a1, self.a2
         c1, c2 = s["cells_v"]
         a1[6] = _clip(s["vbus"] * 4096 / 598.562)
+        self.comp.drive("PC1", a1[6])
         a1[8] = _clip((c1 + c2) * 4096 / 9.0)
         a1[9] = _clip((s["i_bat"] + 450.0) * 4096 / 900.0)
         a1[1] = _clip((s["i_bat"] + 115.0) * 4096 / 230.0)
@@ -186,6 +231,8 @@ class MiniDcdcPlant:
         a2[5] = a2[11] = a2[12] = BOARD_NTC.raw(self.board_temp_c)
         self.gpio_a.set_input(12, s["discharge"])
         self.gpio_b.set_input(6, s["off_grid"])
+        for pin, value in s.get("trips", ()):
+            self.trips.set(pin, value)
 
     def _bridge(self, key: str, outputs: int, per: int) -> float:
         """Share (0..1) of each half period the bridge's outputs conduct."""
@@ -204,7 +251,7 @@ class MiniDcdcPlant:
         return {"hz": f, "bat": self._bridge("A", 0x3, per), "bus": self._bridge("B", 0xC, per)}
 
     def report(self) -> dict:
-        return self.drive()
+        return {**self.drive(), "comp": list(self.comp.rises)}
 
 
 def tank_gain(spec: MiniPowerSpec, f: float) -> float:
@@ -256,11 +303,13 @@ class MiniInverterPlant:
         bus = m.bus
         self.hrtim = m.hrtim
         self.v1, self.v2, self.v3 = (bus.get(f"ADC{k}").values for k in (1, 2, 3))
+        self.comp = bus.get("COMP")
+        self.trips = CompTrips(m)
         self.tim2 = bus.get("TIM2")
         self.tim2.external_cc = 1 << 3 | 1 << 4
         self.lines = _Lines(bus, {"discharge": ("A", 12), "off_grid": ("C", 8), "relay_grid": ("B", 13),
                                   "relay_grid2": ("B", 14), "relay_inv": ("B", 15), "bypass": ("C", 14)})
-        self.eeprom = I2cEeprom(0x57, 8192, 2, 32, eeprom_path)
+        self.eeprom = I2cEeprom(0x57, 8192, 2, 32, eeprom_path, m.clock)
         gpio_c = bus.get("GPIOC")
         GpioI2cBus(gpio_c, 6, gpio_c, 7).devices[0x57] = self.eeprom
         if eeprom_path:
@@ -283,6 +332,8 @@ class MiniInverterPlant:
         for ch in (17, 13, 3, 4, 5):
             self.v2[ch] = 2048
         self.v3[12] = self.v3[1] = BOARD_NTC.raw(self.board_temp_c)
+        self.comp.drive("PA3", 0)
+        self.comp.drive("PC1", 2048)
         m.hrtim.adc_listeners.insert(0, self._sample)
         m.hrtim.active = True
 
@@ -294,6 +345,8 @@ class MiniInverterPlant:
         self.v3[12] = self.v3[1] = BOARD_NTC.raw(self.board_temp_c)
         for k, v in (s.get("grid") or {}).items():
             setattr(self.spec, k, v)
+        for pin, value in s.get("trips", ()):
+            self.trips.set(pin, value)
 
     def bridge(self) -> Optional[float]:
         """Mean bridge voltage as a share of the bus voltage, None with the switches off."""
@@ -392,6 +445,8 @@ class MiniInverterPlant:
         v1, v2 = self.v1, self.v2
         v1[8] = _clip(vbus * 4096 / 567.0)
         v1[9] = _clip(2048 + i * 2048 / 26.4)
+        self.comp.drive("PA3", v1[8])
+        self.comp.drive("PC1", v1[9])
         k = 2048 / 475.4
         v1[1] = _clip(2048 + v_load * k)
         v2[17] = _clip(2048 + i_load * 2048 / 20.0)
@@ -407,7 +462,7 @@ class MiniInverterPlant:
                 "p_grid": self.p_grid, "p_load": self.p_load,
                 "discharge": ln.discharge, "off_grid": ln.off_grid,
                 "relays": [ln.relay_grid, ln.relay_grid2, ln.relay_inv], "bypass": ln.bypass,
-                "bridge": self.bridge() is not None}
+                "bridge": self.bridge() is not None, "comp": list(self.comp.rises)}
 
 
 # ============================================================ in their processes
@@ -433,5 +488,5 @@ def build_inverter(image, kwargs, spec, eeprom_path):
     return emu, MiniInverterPlant(emu, spec, eeprom_path)
 
 
-__all__ = ["MiniPowerSpec", "MiniDcdcPlant", "MiniInverterPlant", "Ntc", "CELL_NTC", "BOARD_NTC", "tank_gain",
+__all__ = ["CompTrips", "MiniPowerSpec", "MiniDcdcPlant", "MiniInverterPlant", "Ntc", "CELL_NTC", "BOARD_NTC", "tank_gain",
            "converter_currents"]

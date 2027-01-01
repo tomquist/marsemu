@@ -315,9 +315,16 @@ register(Profile(
 register(Profile(
     "b2500-v3", "B2500 v2 hardware revision with app at 0x08007800 (HMA V222+, HMJ-x)",
     device_type="HMA-1", flash_kb=256, fc41d_power=("C", 15), setup=[seed_hma_record, seed_b2500_config]))
+def venus_bootloader(emu) -> None:
+    """The bootloader of the Venus C/E is in no image.  It leaves the clock of USART1 on: control 146 to 148 print
+    there without ever turning it on, and wait without an end for a flag that a port without a clock doesn't show."""
+    if emu.base != emu.machine.flash_base:
+        emu.machine.bus.get("RCC").left_on = {0x60: 1 << 14}            # APB2ENR.USART1EN
+
+
 register(Profile(
-    "venus", "Venus C/E (HMG-x) control board, STM32G474", soc="stm32g4", hz=170_000_000, sram_kb=96,
-    device_type="HMG-50", setup=[lambda emu: control_eeprom(emu)]))
+    "venus", "Venus C/E (HMG-x) control board, STM32G474", soc="stm32g4", hz=170_000_000, sram_kb=128,
+    device_type="HMG-50", setup=[venus_bootloader, lambda emu: control_eeprom(emu)]))
 register(Profile(
     "venus3", "Venus E 3.0 / A / D control board (VNSE3/VNSA/VNSD)", device_type="VNSE3-0", cpi=1,
     setup=[lambda emu: control_eeprom(emu)]))
@@ -401,7 +408,8 @@ def control_eeprom(emu) -> None:
     if i2c is None or 0x50 in i2c.devices:
         return
     path = os.path.join(emu.state_dir, "eeprom.bin") if emu.state_dir else None
-    i2c.devices[0x50] = dev = I2cEeprom(0x50, CONTROL_EEPROM_SIZE, 2, CONTROL_EEPROM_SIZE, path)
+    i2c.devices[0x50] = dev = I2cEeprom(0x50, CONTROL_EEPROM_SIZE, 2, CONTROL_EEPROM_SIZE, path,
+                                            emu.machine.clock)
     emu.persist.append(dev)
 
 

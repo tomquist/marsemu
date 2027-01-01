@@ -100,6 +100,7 @@ from typing import Callable, Dict, List, Optional
 from ..periph.n32g45x import UartDevice
 from .battery import LfpPack
 from .cosim import CoSim
+from .protection import TripFaults
 from .venus3 import PowerStage
 
 log = logging.getLogger(__name__)
@@ -644,7 +645,12 @@ class FirmwareDcdc(_FirmwareBoard):
             self.version = struct.unpack_from(">H", p, 36)[0]
 
 
-class MiniPower:
+#: the boards' comparators: name -> (board, pin, comparator)
+MINI_TRIPS = {"inverter_overcurrent": ("inverter", "PC1", 3), "inverter_bus_overvoltage": ("inverter", "PA3", 2),
+              "dcdc_bus_overvoltage": ("dcdc", "PC1", 3), "dcdc_pa1": ("dcdc", "PA1", 1)}
+
+
+class MiniPower(TripFaults):
     """Both boards with their firmware on one DC bus: starts them (each in
     its own process unless ``parallel`` is off), carries bytes and board
     states between them each slice, and applies the battery current."""
@@ -660,6 +666,7 @@ class MiniPower:
         self.inverter = FirmwareInverter(control, limits)
         self.dcdc = FirmwareDcdc(control, stage.ambient_c)
         self._grid = {}
+        self._trips: Dict[str, list] = {"inverter": [], "dcdc": []}
         self._mean = [0.0, 0.0]            # s, battery J since the last mean
 
         def image(x):
@@ -688,17 +695,28 @@ class MiniPower:
                 self._grid[name] = x
                 setattr(self.spec, name, x)
 
+    TRIPS = tuple(MINI_TRIPS)
+
+    def _trip(self, name: str, value: Optional[str]) -> None:
+        board, pin, _ = MINI_TRIPS[name]
+        self._trips[board].append((pin, value))
+
+    def _take_trips(self, board: str) -> list:
+        trips, self._trips[board] = self._trips[board], []
+        return trips
+
     def _dcdc_state(self) -> dict:
         p = self.pack
         return {"cells_v": p.cell_voltages[:2], "cell_temp_c": p.temp_c, "vbus": self.inv["vbus"],
                 "i_bat": self.inv["i_bat"], "discharge": self.inv["discharge"], "off_grid": self.inv["off_grid"],
-                "board_temp_c": self.dcdc.board_temp_c}
+                "board_temp_c": self.dcdc.board_temp_c, "trips": self._take_trips("dcdc")}
 
     def _inverter_state(self) -> dict:
         p = self.pack
         r = sum(c.r_ohm for c in p.cells)
         grid, self._grid = self._grid, {}
-        return {"converter": self.conv, "vbat": p.voltage - p.current_a * r, "rbat": r, "temp_c": self.inverter.temp_c, "grid": grid}
+        return {"converter": self.conv, "vbat": p.voltage - p.current_a * r, "rbat": r, "temp_c": self.inverter.temp_c, "grid": grid,
+                "trips": self._take_trips("inverter")}
 
     def step(self, now: float, dt: float) -> None:
         self.conv, self.inv = self.dcdc.mcu.report, self.inverter.mcu.report
@@ -724,11 +742,15 @@ class MiniPower:
 
     def status(self) -> dict:
         r = self.inv
+        rises = {"inverter": r.get("comp"), "dcdc": self.conv.get("comp")}
         return {"vbus": round(r["vbus"], 1), "relays": r["relays"], "off_grid": bool(r["off_grid"]),
                 "backup_w": round(r["p_load"], 1), "grid_w": round(r["p_grid"], 1),
                 "llc_khz": round(self.conv["hz"] / 1000, 1),
                 "llc_drive": [round(self.conv["bat"], 2), round(self.conv["bus"], 2)],
-                "faults": [f"{x:x}" for x in self.inverter.faults] + [f"{self.dcdc.faults:x}"]}
+                "faults": [f"{x:x}" for x in self.inverter.faults] + [f"{self.dcdc.faults:x}"],
+                # how often each comparator tripped
+                "protection": {name: rises[board][k - 1] if rises[board] else 0
+                               for name, (board, _, k) in MINI_TRIPS.items()}}
 
 
 class VenusMini:
@@ -751,6 +773,7 @@ class VenusMini:
                  limits: Optional[MiniLimits] = None, control_kwargs: Optional[dict] = None,
                  slice_s: Optional[float] = None, realtime: bool = False, micro=None, dcdc=None,
                  board_kwargs: Optional[dict] = None, **_ignored):
+        from .. import emulator
         from ..emulator import Emulator
         if (micro is None) != (dcdc is None):
             raise ValueError("the Mini's inverter and DC/DC firmware run together: give both images or neither")
@@ -782,8 +805,10 @@ class VenusMini:
         #: both boards' firmware on the power-stage model, or None with the protocol models
         self.power: Optional[MiniPower] = None
         if micro is not None:
-            self.power = MiniPower(self.control, self.sim, self.pack, micro, dcdc, stage=stage, limits=limits,
-                                   **(board_kwargs or {}))
+            boards = dict(board_kwargs or {})
+            for k in ("inverter_kwargs", "dcdc_kwargs"):        # as strict as the control board
+                boards[k] = emulator.board_kwargs(control_kwargs, boards.get(k), "aux-g4")
+            self.power = MiniPower(self.control, self.sim, self.pack, micro, dcdc, stage=stage, limits=limits, **boards)
             self.micro = self.inverter = self.power.inverter
             self.dcdc = self.power.dcdc
         else:

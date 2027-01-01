@@ -83,6 +83,7 @@ class _Board:
     def __init__(self, state_dir=None, soc="n32g45x"):
         from marsemu.core.machine import Machine
         from marsemu.periph import n32g45x, stm32
+        self.base = 0x08000000
         self.machine = Machine()
         if soc == "stm32g4":
             stm32.build_g4(self.machine, uid=bytes(12))
@@ -104,6 +105,7 @@ def test_venus_control_eeprom_keeps_a_whole_settings_block():
     for x in (0x03, 0x00) + tuple(block):
         ee.write(x)
     ee.stop()
+    b.machine.advance(0.005)                            # the part programs, the firmware waits
     ee.start(False)
     ee.write(0x03), ee.write(0x00)
     ee.start(True)
@@ -160,6 +162,7 @@ def test_venus_ce_settings_eeprom_on_the_stm32_i2c():
             i2c.write32(0x28, x)
         if read:
             out = [i2c.read32(0x24) for _ in range(n)]
+        b.machine.advance(0.005)                        # as the firmware waits for the part to program
         return out
     xfer(3, data=(0x00, 0x2B, 156))                     # one byte at 0x002B
     xfer(2, data=(0x00, 0x2B))

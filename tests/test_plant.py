@@ -310,6 +310,23 @@ def _bb_read(g, last):
     return v
 
 
+def test_a_serial_eeprom_answers_nobody_while_it_programs():
+    from types import SimpleNamespace
+    from marsemu.periph.n32g45x import I2cEeprom
+    clock = SimpleNamespace(seconds=1.0)
+    ee = I2cEeprom(0x50, 4096, 2, 32, clock=clock)
+    assert ee.start(False) and all(ee.write(b) for b in (0, 0x1F, 0x12, 0x34))
+    ee.stop()
+    assert ee.mem[0x1F] == 0x12 and ee.mem[0] == 0x34         # the write wraps in its page
+    clock.seconds += 0.003
+    assert not ee.start(False) and not ee.start(True) and ee.refused == 2
+    clock.seconds += 0.002                                    # the 5 ms the firmwares wait are enough
+    assert ee.start(False) and ee.write(0) and ee.write(0x1F)
+    assert ee.start(True) and ee.read() == 0x12
+    ee.stop()
+    assert ee.start(True)                                     # a read costs no time
+
+
 def test_bitbanged_i2c_eeprom():
     from marsemu.periph.i2c_gpio import GpioI2cBus
     from marsemu.periph.n32g45x import I2cEeprom

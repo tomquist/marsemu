@@ -60,7 +60,9 @@ Examples by task, with the options that do it. `CONTROL.bin`, `BMS.bin` and
   sensor (`--adc ADC1:3=1800`), answer cloud requests your way
   (`--http-rule 'getDeviceVersion=200:{...}'`). On a B2500, a low cell, a broken
   temperature sensor or a silent battery front end: `--fault 60:cell1=2000`
-  ([names](interfaces.md#faults-b2500)).
+  ([names](interfaces.md#faults-b2500)); or let the hardware protection of a Venus trip and see
+  whether its firmware resets it and starts again: `--fault 90:bus_overvoltage=trip`
+  ([names](interfaces.md#faults-venus)).
 * *Upgrade paths*: run an old image, then a new one on the same `--state-dir`,
   and see what survives in flash and EEPROM. A B2500 also takes a real update over
   Bluetooth (`--update NEW.bin`), with its own bootloader at work
@@ -82,7 +84,7 @@ Examples by task, with the options that do it. `CONTROL.bin`, `BMS.bin` and
 * *What does it use that marsemu does not model?* `--report-unmodelled` lists the
   registers and memory at exit, the first thing to look at when a new version
   misbehaves ([limits](internals.md#peripherals)).
-* *Does it rely on something the chip would not do?* On N32G45x boards marsemu refuses accesses to
+* *Does it rely on something the chip would not do?* marsemu refuses accesses to
   missing memory, peripherals without a clock, wrong baud rates and more, lists them and
   exits with 3 ([what it covers](internals.md#strict-mode)). `--lenient` turns that off, to see how far
   a firmware gets.

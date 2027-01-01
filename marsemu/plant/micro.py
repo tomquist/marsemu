@@ -55,14 +55,15 @@ LLC                    HRTIM timer B sets the switching period (``PERBR``, 4317 
                        two bridges; their compare 1-4 place the edges (0xFFFE = off)
 grid relays            PD15 and PD7, switched as a pair (both must be closed)
 backup relay           PD3
-fault latch reset      PB3 (pulse)
+fault latch reset      PB3 (high until PB1 reads 1)
 battery aux supply     PD2
 status LED             PA10
 EEPROM write protect   PC12 (low while writing)
 hardware protection    PB1: the protection latch's status, 1 = no fault (the
                        standby state checks it before every start); PC2/PE7 (grid
-                       over-current), PE10 (bus over-voltage), PA4/PA1 (battery
-                       over-current): rising edge = trip; held low here
+                       over-current), PE10 (bus over-voltage), PA4 (battery
+                       over-current): rising edge = trip.  Tripped by hand only,
+                       see :mod:`~marsemu.plant.protection`
 zero crossings         a comparator into TIM20 channel 1 (TISEL 3, 1 MHz, both
                        edges): the firmware measures the half-period
                        from it
@@ -94,6 +95,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
 from .cosim import EmulatorCanNode
+from .protection import TripFaults, TripLatch
 from .remote import RemoteMcu
 
 log = logging.getLogger(__name__)
@@ -137,8 +139,11 @@ RELAY_EPS = ("D", 3)                 # "off-grid relay"
 FAULT_RESET = ("B", 3)
 AUX_BAT = ("D", 2)
 LED = ("A", 10)
-#: hardware fault comparators' latched trip lines (EXTI, rising edge = trip): low = no trip
-FAULT_INPUTS = (("C", 2), ("E", 7), ("E", 10), ("A", 4), ("A", 1))
+#: the hardware protection's trip lines (EXTI, rising edge = trip).  The names are the
+#: firmware's own (IO_FAULT_IGRID_1, _IGRID_2, _VBUS, _IBAT_1).  PA1, its IBAT_2, is not
+#: here: the firmware makes it an analog input soon after the start, which has no edges
+FAULT_INPUTS = {"grid_overcurrent": ("C", 2), "grid_overcurrent2": ("E", 7), "bus_overvoltage": ("E", 10),
+                "battery_overcurrent": ("A", 4)}
 #: the hardware protection latch's status: 1 = no fault (0 makes the standby state log
 #: event 0x36 and pulse the latch reset PB3, CCM code at 0x10003600)
 FAULT_LATCH_OK = ("B", 1)
@@ -235,6 +240,7 @@ class Llc:
         self.f = 0.0
         self.gain = 0.0
         self.drive = (0.0, 0.0)        # (battery side, bus side) drive 0..1
+        self.enabled = True            # False: switched off by the protection latch
 
     def _bridge(self, key: str, per: int) -> float:
         """Drive of a timer's bridge: the share of each half period its two
@@ -267,7 +273,7 @@ class Llc:
         self.f = tick_hz / per if per else 0.0
         bat_key = self.spec.llc_battery_side
         bus_key = "C" if bat_key == "D" else "D"
-        out = h.outputs
+        out = h.outputs if self.enabled else 0
         on = {"C": bool(out & OUT_LLC_C), "D": bool(out & OUT_LLC_D)}
         bat = self._bridge(bat_key, per) if on[bat_key] else 0.0
         bus = self._bridge(bus_key, per) if on[bus_key] else 0.0
@@ -300,7 +306,7 @@ class Llc:
         return i_bus, (p_bat / vbat if vbat > 1 else 0.0)
 
 
-class MicroPlant:
+class MicroPlant(TripFaults):
     """The inverter board around the STM32G474 (see the module doc).
 
     ``pack`` is anything with ``voltage`` (the battery terminals); the charge
@@ -321,13 +327,14 @@ class MicroPlant:
         self.gpio = {p: bus.get(f"GPIO{p}") for p in "ABCDE"}
         self.adc = {n: bus.get(n) for n in ("ADC1", "ADC2", "ADC3", "ADC4", "ADC5")}
         self.zero_cross = bus.get("TIM20")
-        self.eeprom = I2cEeprom(EEPROM_ADDR, EEPROM_SIZE, 2, EEPROM_SIZE, eeprom_path)
+        self.eeprom = I2cEeprom(EEPROM_ADDR, EEPROM_SIZE, 2, EEPROM_SIZE, eeprom_path, m.clock)
         bus.get("I2C1").devices[EEPROM_ADDR] = self.eeprom
         if eeprom_path:
             emu.persist.append(self.eeprom)
-        for port, pin in FAULT_INPUTS:
-            self.gpio[port].set_input(pin, 0)
-        self.gpio[FAULT_LATCH_OK[0]].set_input(FAULT_LATCH_OK[1], 1)
+        self.gpio["A"].set_input(1, 0)
+        self.latch = TripLatch(bus, FAULT_INPUTS, FAULT_LATCH_OK, FAULT_RESET, self._latch_changed)
+        #: COMP3 is the zero-crossing detector, see _on_trigger
+        bus.get("COMP").elsewhere.add(3)
         self.llc = Llc(self.hrtim, self.spec)
         self.hrtim.units["B"].divider = llc_irq_divider
         # state
@@ -369,7 +376,16 @@ class MicroPlant:
         return bool(self._pin(RELAY_EPS))
 
     def bridge_on(self) -> bool:
-        return (self.hrtim.outputs & OUT_INV) == OUT_INV
+        return (self.hrtim.outputs & OUT_INV) == OUT_INV and not self.latch.latched
+
+    TRIPS = tuple(FAULT_INPUTS)
+
+    def _trip(self, name: str, value: Optional[str]) -> None:
+        self.latch.set(name, value)
+
+    def _latch_changed(self) -> None:
+        self.llc.enabled = not self.latch.latched
+        self.llc.update()
 
     def duty(self):
         """(positive, negative) duty of the bridge's legs (0..1)."""
@@ -533,7 +549,7 @@ class MicroPlant:
                 "grid_relays": [self._pin(RELAY_GRID2), self._pin(RELAY_GRID)], "eps_relay": self._pin(RELAY_EPS),
                 "bridge": self.bridge_on(), "duty": [round(dp, 3), round(dn, 3)],
                 "llc_khz": round(self.llc.f / 1000, 1), "llc_drive": [round(x, 2) for x in self.llc.drive],
-                "i_peak_a": round(abs(self.i), 2)}
+                "i_peak_a": round(abs(self.i), 2), "protection": self.latch.status()}
 
 
 # ------------------------------------------------------------------ on a CAN bus
@@ -547,10 +563,12 @@ class _MicroSync:
         self.plant = plant
 
     def apply(self, state) -> None:
-        v_bat, grid = state
+        v_bat, grid, trips = state
         self.plant.pack.voltage = v_bat
         if grid is not None:
             self.plant.set_grid(**grid)
+        for name, value in trips:
+            self.plant.override(name, value)
 
     def report(self):
         s, i = self.plant.take_battery()
@@ -572,7 +590,7 @@ def _build_micro(image, kwargs, v_bat, spec, llc_irq_divider, eeprom_path):
     return emu, _MicroSync(plant)
 
 
-class _MicroView:
+class _MicroView(TripFaults):
     """What the device models, the CLI and the dashboard read from the inverter
     board: the attributes of :class:`~marsemu.plant.venus3.VenusMicro`.  The
     control's commands, the BMS frames and the micro's own telemetry are decoded
@@ -609,6 +627,7 @@ class _MicroView:
         self._bat_s = 0.0
         self._bat_as = 0.0
         self._grid_dirty = True
+        self._trips: List[tuple] = []       # for the board's process
         self.board_status: dict = {}
 
     # -- inputs
@@ -624,6 +643,15 @@ class _MicroView:
         if eps_load_w is not None:
             s.eps_load_w = eps_load_w
         self._grid_dirty = True
+
+    TRIPS = MicroPlant.TRIPS
+
+    def _trip(self, name: str, value: Optional[str]) -> None:
+        self._trips.append((name, value))
+
+    def _trip_state(self) -> List[tuple]:
+        trips, self._trips = self._trips, []
+        return trips
 
     def _grid_state(self):
         if not self._grid_dirty:
@@ -743,7 +771,7 @@ class ProcessMicro(RemoteMcu, _MicroView):
         self._init_view(pack, spec)
         RemoteMcu.__init__(self, "micro", _build_micro,
                            (image, kwargs, float(pack.voltage), spec, llc_irq_divider, eeprom_path), "FDCAN1",
-                           state=lambda: (float(self.pack.voltage), self._grid_state()), keep_spacing=True)
+                           state=lambda: (float(self.pack.voltage), self._grid_state(), self._trip_state()), keep_spacing=True)
         self.name = "micro"
 
     def finish(self) -> None:
@@ -765,6 +793,9 @@ class LocalMicro(EmulatorCanNode, _MicroView):
         self.plant = MicroPlant(self.emu, pack, spec, llc_irq_divider=llc_irq_divider, eeprom_path=eeprom_path,
                                 io=board_io(image))
         EmulatorCanNode.__init__(self, self.emu, "FDCAN1", "micro")
+
+    def _trip(self, name: str, value: Optional[str]) -> None:
+        self.plant.override(name, value)
 
     #: shortest gap between two frames on the bus (an extended frame with 8 bytes at 500 kbit/s)
     FRAME_S = 260e-6

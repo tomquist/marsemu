@@ -199,9 +199,9 @@ class Network:
             return
 
         def run():
-            req = urllib.request.Request(url, data=body if method == "POST" else None, method=method,
-                                         headers=headers)
             try:
+                req = urllib.request.Request(url, data=body if method == "POST" else None, method=method,
+                                             headers=headers)
                 with urllib.request.urlopen(req, timeout=20) as r:
                     cb(r.status, r.read())
             except urllib.error.HTTPError as e:

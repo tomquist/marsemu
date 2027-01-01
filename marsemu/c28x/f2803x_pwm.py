@@ -42,7 +42,18 @@ class Epwm(C28xPeripheral):
         #: called at every turning point: fn(epwm, "zero"|"prd")
         self.boundary_listeners: List[Callable] = []
         self._ev = None
+        #: no time-base clock (strict mode: PCLKCR0/1)
+        self.stopped = False
         self._reset_state()
+
+    def stop_clock(self, stopped: bool) -> None:
+        """The time-base clock goes off or on: the counter stands still meanwhile."""
+        if stopped == self.stopped:
+            return
+        ctr, d = self.counter(), self.direction()
+        self.stopped = stopped
+        self._restart(ctr, d)
+        self._out_of_step()
 
     def _reset_state(self):
         self.prd = 0
@@ -80,7 +91,7 @@ class Epwm(C28xPeripheral):
         return (2 * hsp if hsp else 1) * (1 << clk)
 
     def mode(self) -> int:
-        return self.r(0x00) & 3
+        return FREEZE if self.stopped else self.r(0x00) & 3
 
     def counter(self) -> int:
         """TBCTR now."""
@@ -148,7 +159,10 @@ class Epwm(C28xPeripheral):
         if (regs.get(0x00, 0) >> 4) & 3 == 1:
             nxt = self.next_in_chain
             while nxt is not None:
-                if nxt.regs.get(0x00, 0) & 0x4 and nxt._sync_state != (self.period_cycles(), nxt._sync_key()):
+                # in step: for good only with a period that fits the master's and stays as it is
+                if nxt.regs.get(0x00, 0) & 0x4 and (
+                        self.prd_pend or nxt.prd_pend or self.period_cycles() % (nxt.period_cycles() or 1)
+                        or nxt._sync_state != (self.period_cycles(), nxt._sync_key())):
                     return True
                 if (nxt.regs.get(0x00, 0) >> 4) & 3 != 0:
                     break
@@ -261,6 +275,7 @@ class Epwm(C28xPeripheral):
         if dt <= 0:
             dt = 1 if mode != UPDOWN else 2 * prd
             kind = "zero" if kind == "prd" else "prd"
+        self._ev_kind = kind
         self._ev = self.m.clock.at(self.anchor_t + dt * div, lambda k=kind: self._boundary(k),
                                    f"{self.name}-{kind}")
 
@@ -287,8 +302,11 @@ class Epwm(C28xPeripheral):
 
     def sync_in(self) -> None:
         t = self.r(0x00)
-        if not t & 0x4:   # PHSEN
+        if not t & 0x4 or self.stopped:   # PHSEN
             return
+        if self._ev is not None and self._ev.when <= self.m.clock.cycles:
+            self._ev.cancel()       # its own turning point at the same time comes first
+            self._boundary(self._ev_kind)
         self._catch_up()
         phs = self.r(0x03)
         direction = 1
@@ -461,13 +479,42 @@ class Epwm(C28xPeripheral):
         """Something that needs turning points was set up while the counter
         ran without events: continue from where it is now."""
         if self._ev is None and self.mode() != FREEZE and self.prd and self._needs_events():
-            self._restart(self.counter(), self.direction())
+            self._anchor_now()
+            self._schedule()
+
+    def _anchor_now(self) -> None:
+        """Count from the current TBCLK tick on."""
+        ctr, d = self.counter(), self.direction()
+        now = self.m.clock.cycles
+        self.anchor_t = now - (now - self.anchor_t) % self._tbclk_div()
+        self.anchor_ctr, self.dir = ctr, d
+
+    def _out_of_step(self) -> None:
+        """This ePWM's phase changed: the sync pulses it gets and gives count again."""
+        self._sync_state = None
+        nxt = self.next_in_chain
+        while nxt is not None:
+            nxt._sync_state = None
+            if (nxt.r(0x00) >> 4) & 3 != 0:
+                break
+            nxt = nxt.next_in_chain
+        self._rearm()
+        up = self._master()
+        while up is not None:
+            up._rearm()
+            if (up.r(0x00) >> 4) & 3 != 0:
+                break
+            up = up._master()
 
     def write(self, off, v):
         self._catch_up()
+        if off in (0x05, 0x07, 0x09, 0x0A):
+            self._anchor_now()      # shadow loads wait for a turning point still to come
         self._write(off, v)
         if off in (0x05, 0x09, 0x0A, 0x19, 0x1A, 0x00, 0x07):
             self._rearm()
+        if off in (0x00, 0x03, 0x04, 0x05):
+            self._out_of_step()
 
     def _write(self, off, v):
         if off == 0x05:
@@ -475,11 +522,11 @@ class Epwm(C28xPeripheral):
                 self.prd = v
                 self._restart(min(self.counter(), v), self.direction())
             else:
-                if self.prd == 0 or self.mode() == FREEZE:
+                self.prd_shadow = v
+                self.prd_pend = self.prd != 0 and self.mode() != FREEZE
+                if not self.prd_pend:
                     self.prd = v
                     self._schedule()
-                self.prd_shadow = v
-                self.prd_pend = True
             return
         if off == 0x09:
             if self.r(0x07) & 0x10:   # SHDWAMODE = 1: immediate
@@ -501,14 +548,13 @@ class Epwm(C28xPeripheral):
             self._restart(v, self.direction())
             return
         if off == 0x00:
-            old = self.r(0x00)
             ctr = self.counter()
             d = self.direction()
             self.regs[0x00] = v & ~0x40
-            if v & 0x40:   # SWFSYNC
+            self._restart(ctr, d)
+            if v & 0x40 and not v & 0x30:   # SWFSYNC: only with SYNCOSEL 0, and passed on
                 self.sync_in()
-            if (old ^ v) & 0x1F83 or True:
-                self._restart(ctr, d)
+                self._sync_out()
             return
         if off == 0x1C:   # ETCLR
             self.etflg &= ~v
@@ -561,14 +607,17 @@ class Ecap(C28xPeripheral):
         self.ptr = 0
         self.flg = 0
 
+    def go_on(self, off):
+        self.start += off
+
     def tsctr(self) -> int:
-        return (self.m.clock.cycles - self.start) & 0xFFFFFFFF
+        return ((self._stop_t if self.stopped else self.m.clock.cycles) - self.start) & 0xFFFFFFFF
 
     def edge(self, rising: bool) -> None:
         """An edge on the capture input (ECAP1 pin).  Captured when it has the
         polarity the current capture stage waits for (CAPxPOL: 0 = rising)."""
         ctl2 = self.r(0x15)
-        if not ctl2 & 0x10 or ctl2 & 0x200:   # counter stopped, or APWM mode
+        if self.stopped or not ctl2 & 0x10 or ctl2 & 0x200:   # no clock, counter stopped, or APWM mode
             return
         ctl1 = self.r(0x14)
         evt = self.ptr + 1

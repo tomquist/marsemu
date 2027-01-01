@@ -107,6 +107,8 @@ class Fc41dConfig:
     echo: bool = False
     #: the version the module has updated itself to (AT+QWLANOTA); kept in the state directory
     updated: str = ""
+    #: whether the firmware it updated itself to takes signed packages only (None: told from the version)
+    signs: Optional[bool] = None
     #: the name the MCU has given it (AT+QBLENAME); kept in the state directory
     ble_name: str = "Quec_BT"
     #: BSSID reported by AT+QGETWIFISTATE (devices report it as wifi_mac)
@@ -263,6 +265,9 @@ class Fc41d(UartDevice):
         #: network and password in the module's flash
         self.stored: Optional[Tuple[str, str]] = \
             (self.cfg.stored or (self.cfg.ssid, self.cfg.password)) if self.cfg.wifi_provisioned else None
+        if self.stored and self.cfg.stored is None:
+            logging.getLogger("marsemu.setup").info("the Wi-Fi module knows the network %r already, as after the "
+                                                    "setup with the app", self.cfg.ssid)
         #: the access point is gone (:meth:`wifi_disconnect`)
         self.ap_down = False
         #: a phone waits for the device to advertise, and what it wants to write then
@@ -668,7 +673,8 @@ class Fc41d(UartDevice):
     #: module's own firmware (FC41D 202512040635) on the emulated BK7231N, not on a device
     SLOW_REPLIES = {"QMTPUB": 36.0, "QBLENAME": 56.0, "QIOPEN": 8.5, "QBLEADVSTART": 8.5, "QMTSUB": 7.5,
                     "QMTCONN": 6.5, "QISEND": 5.5, "QHTTPGET": 5.5, "QMTOPEN": 5.0, "QWSCAN": 1330.0,
-                    "QBLEDEINIT": 199.0, "QSTAAPINFODEF": 113.0, "QSTAAPINFO": 13.0, "QSOFTAP": 1450.0}
+                    "QBLEDEINIT": 199.0, "QSTAAPINFODEF": 113.0, "QSTAAPINFO": 13.0, "QSOFTAP": 1450.0,
+                    "a certificate in its flash": 97.0}         # stored or deleted
 
     @contextmanager
     def _answering(self, name: str):
@@ -700,6 +706,8 @@ class Fc41d(UartDevice):
 
     #: ms between two reports that the network is not there, as the module's own firmware sends them
     SCAN_MS = 6250.0
+    #: ms from the loss of the network until it is found if it is back, and from there to the report that it is not
+    FOUND_MS, NOT_FOUND_MS = 700.0, 720.0
 
     def _try_join(self, join: int) -> None:
         if join != self._join or self.wifi_up or not self.joining:
@@ -708,7 +716,9 @@ class Fc41d(UartDevice):
         if self.ap_down or ssid != self.cfg.ssid:
             if not self.ap_down:
                 log.warning("the module looks for the Wi-Fi network %r, but there is only %r (--ssid)", ssid, self.cfg.ssid)
-            self.urc("+QSTASTAT:SCAN_NO_AP", blank=False)
+            def looks() -> bool:
+                return bool(join == self._join and self.joining and not self.wifi_up)
+            self.later(self.NOT_FOUND_MS, lambda: looks() and self.urc("+QSTASTAT:SCAN_NO_AP", blank=False, valid=looks), "wifi")
             self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
         elif password != self.cfg.password:         # the module says nothing about that
             log.warning("the module has another password than the Wi-Fi network %r (--wifi-password)", ssid)
@@ -744,7 +754,7 @@ class Fc41d(UartDevice):
             self._leave()
             self._ap_lost = True
             join = self._join
-            self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
+            self.later(self.FOUND_MS, lambda: self._try_join(join), "wifi")
 
     def _leave(self) -> None:
         self.wifi_up = self.got_ip = self._ap_lost = False
@@ -752,6 +762,8 @@ class Fc41d(UartDevice):
         for sid in list(self.sockets):
             self.socket_closed(sid)
         for s in list(self.mqtt.values()):
+            if s.lost:                      # since an earlier time; its clock goes on
+                continue
             s.epoch += 1                    # what is under way ends without success
             if s.connected:
                 self.net.mqtt_close(s)
@@ -834,8 +846,10 @@ class Fc41d(UartDevice):
 
     @property
     def build(self) -> str:
-        """When the module's firmware was built: ``202409090159``."""
-        return self.cfg.version[-12:]
+        """When the module's firmware was built: ``202409090159``; empty, as if before all others, if its
+        version does not say."""
+        date = self.cfg.version[-12:]
+        return date if date.isdecimal() else ""
 
     def at_QWLANOTA(self, mode, args):
         url = unq(args[0])
@@ -852,7 +866,8 @@ class Fc41d(UartDevice):
         ones (``QLSECFOTA``), and says so; before, it takes whatever it gets and restarts, but its bootloader
         does not install a signed one."""
         from .firmware import UnsupportedModuleFirmware, image_version, load_image
-        signed, signs = data.startswith(b"QLSECFOTA"), self.build >= "202506"
+        signed = data.startswith(b"QLSECFOTA")
+        signs = self.build >= "202506" if self.cfg.signs is None else self.cfg.signs
         try:
             version = image_version(load_image(data)) if status == 200 and signed == signs else ""
         except UnsupportedModuleFirmware:
@@ -871,6 +886,7 @@ class Fc41d(UartDevice):
             if version:
                 log.info("the module updates itself to %s", version)
                 self.cfg.version = self.cfg.updated = version
+                self.cfg.signs = signed                     # the version need not say when it was built
             else:
                 log.warning("the module restarts without the update: it cannot be installed")
             self._reboot()
@@ -1205,7 +1221,8 @@ class Fc41d(UartDevice):
         op = int(args[1])
         if op == 0:
             self.certs.pop(kind, None)
-            self.ok()
+            with self._answering("a certificate in its flash"):
+                self.ok()
         elif op == 1:
             data = self.certs.get(kind)
             self.line(f'+QSSLCERT: "{kind}",{len(data or b"")}')
@@ -1214,7 +1231,8 @@ class Fc41d(UartDevice):
             self.ok()
         elif op == 2:
             n = int(args[2])
-            self.line("CONNECT", blank=True)
+            with self._answering("a certificate in its flash"):
+                self.line("CONNECT", blank=True)
 
             def got(data: bytes):
                 self.certs[kind] = data
@@ -1451,7 +1469,8 @@ class Fc41d(UartDevice):
             if s.lost and s.epoch == epoch:
                 s.connected = False
                 self.urc(f"+QMTCONN: {s.idx},1")
-                self.later(self.GIVE_UP_MS, lambda: s.lost and s.epoch == epoch and self._mqtt_drop(s, 2), "mqtt")
+                self.later(0.0 if self.got_ip else self.GIVE_UP_MS,
+                           lambda: s.lost and s.epoch == epoch and self._mqtt_drop(s, 2), "mqtt")
         self.later((heard + 2 * keepalive - now) * 1000.0, unanswered, "mqtt")
 
     #: ms the module tries to reach a broker that does not answer, before it gives up
@@ -1459,7 +1478,7 @@ class Fc41d(UartDevice):
 
     def _mqtt_end(self, s: MqttSession, command: str) -> None:
         """The MCU closes the connection."""
-        if s.lost:                          # the module says goodbye, and waits in vain
+        if s.lost and not self.got_ip:      # the module says goodbye, and waits in vain
             s.epoch += 1
             epoch = s.epoch
             self.later(self.GIVE_UP_MS, lambda: s.epoch == epoch and self._mqtt_ended(s, command), "mqtt")

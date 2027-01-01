@@ -20,7 +20,46 @@ def redact_wifi(text: str) -> str:
     return _WIFI_BLE.sub(r"\1<password>", text)
 
 
+def add_strict_options(p) -> None:
+    g = p.add_argument_group("strict mode", "Of every board whose firmware runs.")
+    s = g.add_mutually_exclusive_group()
+    s.add_argument("--strict", action="store_true", default=None,
+                   help="refuse what the chip refuses (accesses to missing memory, peripherals without a clock, wrong "
+                        "baud rates, ...), list it at exit and exit with 3: the default")
+    s.add_argument("--lenient", dest="strict", action="store_false",
+                   help="let the firmware get as far as possible instead: it may run here and fail on the device")
+    g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",
+                   help="strict mode: another random content of the RAM at power-on")
+
+
+def strict_options(args) -> dict:
+    """The keyword arguments of :class:`~marsemu.emulator.Emulator` for them."""
+    out: dict = {}
+    if args.strict is not None:
+        out["strict"] = args.strict
+    if args.strict_seed:
+        out["strict_seed"] = args.strict_seed
+    return out
+
+
+def strict_report(machine, sim=None) -> int:
+    """Print what strict mode found; returns the exit code: 3 if there is a violation.  With
+    ``sim`` (a closed :class:`~marsemu.plant.cosim.CoSim`) on any MCU of the device."""
+    all_ = sim.violations() if sim else findings(machine)
+    if not getattr(machine, "strict", False) and not all_:
+        return 0
+    found = [v for v in all_ if not v["note"]]
+    print("strict: would not work on the device:" if found else "strict: nothing found (this is no proof that it "
+          "works on a device)")
+    for v in found + [v for v in all_ if v["note"]]:
+        mcu = f"{v['mcu']}: " if v.get("mcu", "control") != "control" else ""
+        print(f"  {mcu}{'note' if v['note'] else v['kind']}: {v['text']}, first at t={v['t']:.3f}"
+              + (f" pc=0x{v['pc']:08x}" if v["pc"] is not None else "")
+              + (f", {v['count']} times" if v["count"] > 1 else ""), flush=True)
+    return 3 if found else 0
+
 def add_debug_options(p) -> None:
+    add_strict_options(p)
     g = p.add_argument_group("debugging", "Of the MCU that talks to the Wi-Fi module; the other boards of a "
                              "whole device (BMS, inverter, MPPT) are not covered.")
     g.add_argument("--device-type", help="factory device type to seed, e.g. HMA-1 or HMJ-2 (B2500 only; default: "
@@ -42,15 +81,6 @@ def add_debug_options(p) -> None:
                         "value, e.g. 0x20001234:2 (LEN default 4; Cortex-M images only)")
     g.add_argument("--report-unmodelled", action="store_true",
                    help="list at exit what the firmware used that is not modelled (also with -v; Cortex-M images only)")
-    s = g.add_mutually_exclusive_group()
-    s.add_argument("--strict", action="store_true", default=None,
-                   help="refuse what the chip refuses (accesses to missing memory, peripherals without a clock, wrong "
-                        "baud rates, ...), list it at exit and exit with 3: the default on N32G45x boards, and an "
-                        "error on others, which have no strict mode")
-    s.add_argument("--lenient", dest="strict", action="store_false",
-                   help="let the firmware get as far as possible instead: it may run here and fail on the device")
-    g.add_argument("--strict-seed", type=int, default=0, metavar="SEED",
-                   help="strict mode: another random content of the RAM at power-on")
     g.add_argument("--worn-flash", action="store_true",
                    help="programming and erasing the MCU's flash takes the datasheet's longest time, as after 10000 "
                         "erases, instead of the typical one (Cortex-M images only)")
@@ -72,11 +102,7 @@ def emulator_options(args) -> dict:
         out["lsi_hz"] = args.lsi_hz
     if args.worn_flash:
         out["worn_flash"] = True
-    if args.strict is not None:
-        out["strict"] = args.strict
-    if args.strict_seed:
-        out["strict_seed"] = args.strict_seed
-    return out
+    return {**out, **strict_options(args)}
 
 
 class EventPrinter:
@@ -212,8 +238,7 @@ class DebugTools:
         GdbServer(self.emu, self.args.gdb, sim=sim).serve()
 
     def finish(self, sim=None) -> int:
-        """Write and print the results; returns the exit code: 3 if strict mode found something.  With
-        ``sim`` (a closed :class:`~marsemu.plant.cosim.CoSim`) on any MCU of the device."""
+        """Write and print the results; returns the exit code of :func:`strict_report`."""
         if self.coverage:
             self.coverage.save(self.args.coverage)
         if self.tracer:
@@ -227,15 +252,4 @@ class DebugTools:
             print("not modelled, but used by the firmware:" if lines else "nothing unmodelled was used")
             for line in lines:
                 print("  " + line, flush=True)
-        all_ = sim.violations() if sim else findings(self.emu.machine)
-        if not getattr(self.emu.machine, "strict", False) and not all_:
-            return 0
-        found = [v for v in all_ if not v["note"]]
-        print("strict: would not work on the device:" if found else "strict: nothing found (this is no proof that it "
-              "works on a device)")
-        for v in found + [v for v in all_ if v["note"]]:
-            mcu = f"{v['mcu']}: " if v.get("mcu", "control") != "control" else ""
-            print(f"  {mcu}{'note' if v['note'] else v['kind']}: {v['text']}, first at t={v['t']:.3f}"
-                  + (f" pc=0x{v['pc']:08x}" if v["pc"] is not None else "")
-                  + (f", {v['count']} times" if v["count"] > 1 else ""), flush=True)
-        return 3 if found else 0
+        return strict_report(self.emu.machine, sim)

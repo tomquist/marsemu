@@ -436,6 +436,21 @@ def test_the_module_updates_itself(build, package, answer, version, monkeypatch)
     assert (f.ble_name == "X") == (answer == b"ERROR")
 
 
+def test_a_signed_build_without_a_date_takes_the_next_one(monkeypatch):
+    from marsemu.fc41d import firmware
+    versions = ["FC41D.bin_custom", "FC41D.bin_202601010000"]
+    monkeypatch.setattr(firmware, "load_image", lambda data: data)
+    monkeypatch.setattr(firmware, "image_version", lambda image: versions.pop(0))
+    m, f, u = module(version="FC41D.bin_202512040635")
+    m.fc41d_test = f
+    f.net.add_http_rule("module", 200, b"QLSECFOTA" * 2000)
+    for version in list(versions):
+        f.wifi_up = f.got_ip = True
+        f.on_tx(b"AT+QWLANOTA=http://h/module.rbl\r\n")
+        m.advance(8)
+        assert f.cfg.version == f.cfg.updated == version
+
+
 def test_an_updated_module_stays_updated(tmp_path):
     import struct
     from marsemu.emulator import Emulator
@@ -967,6 +982,55 @@ def test_only_the_network_that_is_there_can_be_joined():
     assert not f.wifi_up
 
 
+def test_a_second_loss_does_not_hide_the_dead_connection():
+    """As measured with the module's own firmware 202409090159: the ping decides, however often the network goes."""
+    for losses in (1, 2, 3):
+        m, f, u = module(version="FC41DAAR18A04M02_HM.bin_202409090159")
+        m.fc41d_test = f
+        f.stored = ("EmuNet", "emulator")
+        f.power_on()
+        m.advance(5)
+        _ask(m, u, b'AT+QMTCFG="keepalive",0,20', b"OK")
+        _ask(m, u, b'AT+QMTOPEN=0,"broker",8883', b"+QMTOPEN: 0,0")
+        _ask(m, u, b'AT+QMTCONN=0,"client"', b"+QMTCONN: 0,0,0")
+        for _ in range(losses):
+            f.wifi_disconnect()
+            u.rx.clear()
+            m.advance(2)
+            assert u.rx.count(b"SCAN_NO_AP") == 1
+            f.wifi_restore()
+            m.advance(8)
+            assert f.got_ip and b"+QMT" not in u.rx
+        if losses == 2:                     # closing it is as quick as ever
+            _ask(m, u, b"AT+QMTCLOSE=0", b"+QMTCLOSE: 0,0", 0.1)
+            continue
+        u.rx.clear()
+        m.advance(41 - 10 * losses)
+        assert u.rx.endswith(b"\r\n+QMTCONN: 0,1\r\n\r\n+QMTSTAT: 0,2\r\n")       # at once: the network is there
+        _ask(m, u, b'AT+QMTOPEN=0,"broker",8883', b"+QMTOPEN: 0,0")
+
+
+def test_a_version_without_a_date_is_not_taken_for_a_new_one():
+    for version, build in (("FC41DTEST_HM.bin", ""), ("FC41DAAR18A04M02_HM.bin_202409090159", "202409090159")):
+        _, f, _ = module(version=version)
+        assert f.build == build and f.build < "202506"
+
+
+def test_an_update_that_makes_no_sense_is_answered():
+    import time
+    m, f, u = module()
+    m.fc41d_test = f
+    f.got_ip = True
+    f.net.http_mode = "real"
+    f.on_tx(b"AT+QWLANOTA=nowhere\r\n")
+    end = time.time() + 5
+    while b"ERROR" not in u.rx and time.time() < end:
+        time.sleep(0.01)
+        m.advance(0.1)
+    assert b"ERROR" in u.rx
+    _ask(m, u, b"AT", b"OK")
+
+
 def test_the_network_comes_back():
     m, f, u = module(wifi_connect_ms=100, boot_ms=10)
     f.power_on()
@@ -982,6 +1046,34 @@ def test_the_network_comes_back():
         f.wifi_restore()
         m.advance(8)
         assert f.got_ip
+
+
+def test_no_scan_report_after_the_mcu_stopped_looking():
+    m, f, u = module(wifi_connect_ms=100, boot_ms=10)
+    f.cfg.reply_ms = Fc41dConfig.reply_ms
+    f.power_on()
+    m.advance(5)
+    f.urc = lambda text, *a, real=f.urc, **k: (real(text, *a, **k), "SCAN_NO_AP" in text and f.on_tx(b"AT+QSTASTOP\r\n"))
+    f.wifi_disconnect()
+    m.advance(20)
+    assert b"OK" in u.rx and b"SCAN_NO_AP" not in u.rx
+
+
+def test_a_certificate_takes_the_module_as_long_as_its_flash():
+    """About 97 ms to delete one or to get ready for one, as the module's own firmware takes: an
+    MCU that is answered sooner sends its next certificate at another moment."""
+    m, f, u = module()
+    f.cfg.reply_ms = Fc41dConfig.reply_ms
+    for command, answer in ((b'AT+QSSLCERT="CA",0', b"OK"), (b'AT+QSSLCERT="CA",2,5', b"CONNECT")):
+        u.rx.clear()
+        f.on_tx(command + b"\r\n")
+        m.advance(0.090)
+        assert answer not in u.rx
+        m.advance(0.015)
+        assert answer in u.rx
+    f.on_tx(b"abcde")
+    m.advance(0.01)
+    assert f.certs["CA"] == b"abcde" and u.rx.endswith(b"abcdeOK\r\n")
 
 
 def test_a_phone_waits_until_the_device_advertises():

@@ -62,6 +62,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from .node import BatteryNode
+from .protection import TripFaults, TripLatch
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +76,12 @@ IBAT_PER_COUNT = 0.06
 REF = 2048
 TWO_PI = 2 * math.pi
 SQRT2 = math.sqrt(2)
+#: the hardware protection's trip lines (EXTI, rising edge = trip).  The images do not
+#: name them; the names come from the error bits the firmware sets for them, which are
+#: the Venus D's (docs/venusd-micro.md).  Those do not have PE10's (0x04)
+FAULT_INPUTS = {"grid_overcurrent": ("E", 7), "battery_overcurrent": ("E", 8), "pe10": ("E", 10),
+                "bus_overvoltage": ("E", 11)}
+FAULT_LATCH_OK, FAULT_RESET = ("E", 12), ("B", 3)
 #: HRTIM inverter compare offset around the duty (CMP1 = c + 680, CMP2 = c - 680)
 CMP_OFFSET = 680
 
@@ -98,7 +105,7 @@ class PowerStageSpec:
     variant: int = 0
 
 
-class PowerStage:
+class PowerStage(TripFaults):
     """The analog side of a Venus C/E control board (see the module doc)."""
 
     def __init__(self, emu, pack, spec: Optional[PowerStageSpec] = None, llc_irq_divider: int = 30,
@@ -127,12 +134,9 @@ class PowerStage:
         self._vbat = self.node.voltage
         self._ibat = 0.0
         self.llc_irq_divider = llc_irq_divider
-        # fault inputs (hardware trip latches on PE7/8/10/11): inactive
-        ge = self.gpio["E"]
-        for pin in (7, 8, 10, 11):
-            ge.set_input(pin, 0)
-        # PE12: the hardware protection latch's status (1 = no fault; PB3 resets it)
-        ge.set_input(12, 1)
+        self.latch = TripLatch(m.bus, FAULT_INPUTS, FAULT_LATCH_OK, FAULT_RESET)
+        # COMP3 is the zero-crossing detector, see _on_trigger
+        m.bus.get("COMP").elsewhere.add(3)
         # PD2: board variant strap, read once at boot
         self.gpio["D"].set_input(2, 1 if self.spec.variant else 0)
         self._gain_i = I_GRID_PER_COUNT if self.spec.variant else I_GRID_PER_COUNT_V0
@@ -159,12 +163,17 @@ class PowerStage:
     def bypass_closed(self) -> bool:
         return bool(self.gpio["A"].pin_out(12))
 
+    TRIPS = tuple(FAULT_INPUTS)
+
+    def _trip(self, name: str, value: Optional[str]) -> None:
+        self.latch.set(name, value)
+
     def bridge_on(self) -> bool:
-        return (self.hrtim.outputs & 0xF) == 0xF
+        return (self.hrtim.outputs & 0xF) == 0xF and not self.latch.latched
 
     def llc_on(self) -> bool:
         u = self.hrtim.units
-        if not self.hrtim.outputs & 0xF30:
+        if not self.hrtim.outputs & 0xF30 or self.latch.latched:
             return False
         return u["E"].compare(1) != 0xFFFF or u["C"].compare(1) != 0xFFFF
 
@@ -212,7 +221,7 @@ class PowerStage:
         # bridge and inductor
         vbus = self.vbus
         i = self.i
-        bridge = (hrtim.outputs & 0xF) == 0xF and vbus > 1.0
+        bridge = (hrtim.outputs & 0xF) == 0xF and vbus > 1.0 and not self.latch.latched
         if bridge:
             a = units["A"]
             per = a.period_ticks()
@@ -277,7 +286,8 @@ class PowerStage:
     def status(self) -> dict:
         return {"ac_w": round(self.p_ac_avg, 1), "bat_w": round(self.p_bat_avg, 1), "vbus": round(self.vbus, 1),
                 "relay": self.relay_closed(), "bridge": self.bridge_on(), "llc": self.llc_on(),
-                "bypass": self.bypass_closed(), "i_peak_a": round(abs(self.i), 2)}
+                "bypass": self.bypass_closed(), "i_peak_a": round(abs(self.i), 2),
+                "protection": self.latch.status()}
 
 
 class VenusCE:
@@ -383,7 +393,7 @@ class VenusCE:
             "grid_relay": st["relay"], "inverter": st["bridge"], "llc": st["llc"],
             "soc": round(self.pack.soc * 100, 2), "pack_v": round(self.pack.voltage, 2),
             "bus_v": round(self.stage.node.voltage, 2), "i_a": round(self.pack.current_a, 2), "temp_c": round(self.pack.temp_c, 1), "mos": self.mos(),
-            "limits": [2500, -2500], **self.sim.battery_status(), **self.sim.health(),
+            "limits": [2500, -2500], "protection": st["protection"], **self.sim.battery_status(), **self.sim.health(),
         }
 
 

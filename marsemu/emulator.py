@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import struct
 from dataclasses import replace
 from typing import Callable, Dict, List, Optional
 
@@ -80,10 +81,10 @@ def write_whole(path: str, data: bytes) -> None:
     os.replace(path + ".tmp", path)
 
 
-def board_kwargs(control: Optional[dict], own: Optional[dict]) -> dict:
-    """The options of a device's further N32G45x board: its own ones, and as strict as the control board."""
+def board_kwargs(control: Optional[dict], own: Optional[dict], profile: str = "aux") -> dict:
+    """The options of a device's further board (``profile``): its own ones, and as strict as the control board."""
     shared = {k: v for k, v in (control or {}).items() if k in ("strict", "strict_seed")}
-    return {"profile": "aux", **shared, **(own or {})}
+    return {"profile": profile, **shared, **(own or {})}
 
 
 class Emulator:
@@ -118,20 +119,20 @@ class Emulator:
         p = self.profile
         #: device type the board is "factory programmed" as (e.g. HMA-1)
         self.device_type = device_type
-        #: refuse what the chip refuses (see core.strict): the default where it is known, the N32G45x
+        #: refuse what the chip refuses (see core.strict, c28x.strict): the default where it is known
+        from .core.strict import CLOCK_MAPS, NotSupported
+        known = p.soc == "f2803x" or p.soc in CLOCK_MAPS
         if strict is None:
-            strict = p.soc == "n32g45x"
-        if strict and p.soc != "n32g45x":
-            from .core.strict import NotSupported
-            raise NotSupported(f"strict mode is for the N32G45x boards, not {p.name} ({p.soc})")
+            strict = known
+        if strict and not known:
+            raise NotSupported(f"there is no strict mode for {p.name} ({p.soc})")
         if p.soc == "f2803x":
-            self._init_c28x(network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip)
+            self._init_c28x(network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip,
+                            strict, strict_seed)
             return
         self.machine = m = Machine(hz=p.hz, flash_size=p.flash_kb * 1024,
                                    sram_size=(p.sram_kb if strict else max(p.sram_kb, 256)) * 1024,
                                    cpi=cpi or p.cpi)
-        if lsi_hz is not None:
-            m.lsi_hz = lsi_hz
         self.state_dir = state_dir
         #: of the run before in this state_dir: the image file it started from, and the chip's id
         self._record = self._read_record()
@@ -145,11 +146,13 @@ class Emulator:
             stm32.build_f0(m, uid=self.uid, flash_kb=p.flash_kb)
         else:
             n32g45x.build(m, uid=self.uid, flash_kb=p.flash_kb, sram_kb=p.sram_kb)
-            m.bus.get("RCC").hse_hz = p.hse_hz
+        m.bus.get("RCC").hse_hz = p.hse_hz
+        if lsi_hz is not None:
+            m.lsi_hz = lsi_hz
         m.bus.get("FLASH").worn = worn_flash
         if strict:
             from .core.strict import enable
-            if not p.name.startswith("venus3"):         # the only boards with external RAM
+            if p.soc == "n32g45x" and not p.name.startswith("venus3"):          # the only boards with external RAM
                 m.uc.mem_unmap(n32g45x.EXT_RAM_BASE, n32g45x.EXT_RAM_SIZE)
                 m.ext_ram = None
             enable(m, strict_seed)
@@ -226,7 +229,8 @@ class Emulator:
             self.fc41d.power_from_gpio(m.bus.get("GPIO" + port), pin)
         log.info("profile %s: %s", p.name, p.description)
 
-    def _init_c28x(self, network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip):
+    def _init_c28x(self, network, fc41d, state_dir, uid, watchdog, fc41d_uart, external_module, idle_skip,
+                   strict=False, strict_seed=0):
         """A TI C2000 device (F2803x): interpreted C28x core + CLA, the SoC
         peripherals, the FC41D on its SCI and an EEPROM on I2C."""
         from .c28x import f2803x
@@ -244,6 +248,9 @@ class Emulator:
             else:
                 from .c28x.f2803x_native import accelerate_peripherals
                 accelerate_peripherals(m)
+        if strict:
+            from .c28x.strict import enable
+            enable(m, strict_seed)
         self.uid = uid or hashlib.sha1(image).digest()[:12]
         self.state_dir = state_dir
         self.persist: List = []
@@ -271,7 +278,7 @@ class Emulator:
         self._fc41d_uart = uart
         # settings EEPROM (24C32 at 0x50)
         path = os.path.join(state_dir, "eeprom.bin") if state_dir else None
-        self.eeprom = I2cEeprom(0x50, 4096, 2, 32, path)
+        self.eeprom = I2cEeprom(0x50, 4096, 2, 32, path, m.clock)
         m.get("I2CA").devices[0x50] = self.eeprom
         self.persist.append(self.eeprom)
         m.sysctrl.wd_enabled = watchdog
@@ -441,6 +448,10 @@ class Emulator:
         m.load_flash(self.image, self.base - m.flash_base)
         if self.base != m.flash_base:
             log.info("application image linked at 0x%08x (no bootloader in file)", self.base)
+            if self.profile.soc == "stm32g4" and m.r32(m.flash_base) == 0xFFFFFFFF:
+                # Where the bootloader is, there is at least its vector table.  The Venus D's Micro 116 prints a string
+                # from a null pointer at each start: that ends there after a few bytes, and not in erased flash.
+                m.load_flash(struct.pack("<2I", m.sram_base + self.profile.sram_kb * 1024, m.r32(self.base + 4)))
 
     def _read_module_state(self, config: Fc41dConfig) -> bool:
         """Returns whether the device is new: nobody has set it up yet."""
@@ -453,6 +464,7 @@ class Emulator:
             wifi = st.get("ssid"), st.get("password", "")
             if st.get("module"):
                 config.version = config.updated = st["module"]
+                config.signs = st.get("module_signs")
             config.ble_name = st.get("ble_name", config.ble_name)
             # (older versions, whose files have no "new", saved the default network without being told to)
             if wifi[0] is not None and ("new" in st or wifi != (Fc41dConfig.ssid, Fc41dConfig.password)):
@@ -478,7 +490,7 @@ class Emulator:
                 wifi = self.fc41d.cfg.stored    # set by the MCU
                 self._write_json(mod_path, {"certs": {k: v.hex() for k, v in self.fc41d.certs.items()},
                                             **({"ssid": wifi[0], "password": wifi[1]} if wifi else {}),
-                                            **({"module": self.fc41d.cfg.updated} if self.fc41d.cfg.updated else {}),
+                                            **({"module": self.fc41d.cfg.updated, "module_signs": self.fc41d.cfg.signs} if self.fc41d.cfg.updated else {}),
                                             "ble_name": self.fc41d.cfg.ble_name,
                                             "new": self.wifi_setup.pending})
                 if keeps and self._record != record:

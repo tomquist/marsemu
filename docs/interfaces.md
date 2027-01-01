@@ -266,7 +266,8 @@ The whole-device commands serve the house on `--http-port` (8090):
 * `GET /events` → the control MCU's last 200 resets, faults, lock-ups and first
   accesses to unmapped memory, with time, `pc`, `lr`, `sp` and, for a fault,
   `cfsr` and `r0`-`r3`
-* `POST /fault` (B2500) with `{"cell1": 2000, "afe": "nack"}` makes sensors and
+* `POST /fault` with `{"cell1": 2000, "afe": "nack"}` (B2500) or
+  `{"bus_overvoltage": "trip"}` (Venus, [names](#faults)) makes sensors and
   parts fail, `null` ends a fault, from the next slice (0.02 s or less) on; the answer
   lists the faults that are then in force, `GET /status` those that are now
 
@@ -285,11 +286,14 @@ nothing. `cells_mv` are the cells of the pack model; `afe` (`bstatus` = BSTATUS1
 checksum) and `adc` (counts by signal) are what the firmware can read, and
 `adc_layout` says on which channel; `board` is the board that decides this ([boards](devices.md)).
 
-### Faults (B2500)
+### Faults
 
-The same names work in `POST /fault`, as `--fault T:NAME=VALUE` (from T virtual
+On a B2500 sensors and parts can fail ([names](#faults-b2500)); on a Venus the hardware
+protection of the inverter board can trip ([names](#faults-venus)). The names work in `POST /fault`, as `--fault T:NAME=VALUE` (from T virtual
 seconds on; `NAME=clear` ends it), as `plant.override(name, value)` from Python
-and as `{"op": "fault", "name": …, "value": …}` in the dashboard's API:
+and as `{"op": "fault", "name": …, "value": …}` in the dashboard's API. Those of another device or a wrong value are refused.
+
+### Faults (B2500)
 
 | Name | Value |
 |---|---|
@@ -310,6 +314,30 @@ A sensor fault changes what the firmware and the front end's own protections
 read, not the battery: `status()` keeps showing the real pack, and `faults` what
 is in force. For a cell that really is weak or empty change the model instead
 (`plant.pack.cells[2].soc`, `.r_ohm`, `plant.pack.temp_c`, `plant.heatsink_c`).
+
+### Faults (Venus)
+
+The values are `trip` (once), `hold` (the condition lasts) and `clear` (it ends):
+
+| Device | Names |
+|---|---|
+| Venus D, E 3.0 with `--micro` | `grid_overcurrent`, `grid_overcurrent2`, `bus_overvoltage`, `battery_overcurrent` |
+| Venus C/E | `grid_overcurrent`, `battery_overcurrent`, `bus_overvoltage`, `pe10` (a pin whose meaning is not known) |
+| Venus E Mini with `--micro` and `--dcdc` | `inverter_overcurrent`, `inverter_bus_overvoltage`, `dcdc_bus_overvoltage`, `dcdc_pa1` (not known either) |
+
+```bash
+marsemu venusce CONTROL.bin BMS.bin --fault 90:bus_overvoltage=trip
+```
+
+On the Venus D, E 3.0 and C/E a trip switches the power stage off in hardware and stays
+latched until the firmware resets it, which it does 60 s later (in standby about 1 s), also after `clear`. `status()["protection"]` lists what is
+latched (`tripped`) and counts trips and resets. The board's thresholds are not known, so
+there a trip only comes from here. The Mini has no latch: comparators in its MCUs count
+crossings of thresholds that the firmware sets, also those of the modelled bus voltage and bridge
+current; `trip` gives 20 ms of them, one per switching period, `status()["protection"]` the
+number so far. The protections that run in software are not part of this. The models
+of the inverter boards (without their firmware) have no such protection. Details:
+[Venus D and E 3.0](venusd-micro.md#hardware-protection), [Venus E Mini](venusmini-boards.md#hardware-protection).
 
 ## Modbus (Home Assistant and other clients)
 

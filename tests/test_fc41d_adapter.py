@@ -31,6 +31,7 @@ def image(name=b"FC41DTEST_HM.bin", size=0x11000):
 def test_images_are_told_apart(tmp_path):
     assert image_version(image()) == "FC41DTEST_HM.bin_202502031405"
     assert image_version(b"nothing") == ""
+    assert image_version(image().replace(b"Feb  3", b"Feb 31")) == "FC41DTEST_HM.bin"             # no such day
     assert load_image(make_rbl(image())) == image()
     # an ESPHome build says which firmware it stands in for
     assert image_version(image(b"LibreTiny v1\0FC41DX_HM.bin_202409090159")) == "FC41DX_HM.bin_202409090159"
