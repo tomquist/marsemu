@@ -436,6 +436,21 @@ def test_the_module_updates_itself(build, package, answer, version, monkeypatch)
     assert (f.ble_name == "X") == (answer == b"ERROR")
 
 
+def test_a_signed_build_without_a_date_takes_the_next_one(monkeypatch):
+    from marsemu.fc41d import firmware
+    versions = ["FC41D.bin_custom", "FC41D.bin_202601010000"]
+    monkeypatch.setattr(firmware, "load_image", lambda data: data)
+    monkeypatch.setattr(firmware, "image_version", lambda image: versions.pop(0))
+    m, f, u = module(version="FC41D.bin_202512040635")
+    m.fc41d_test = f
+    f.net.add_http_rule("module", 200, b"QLSECFOTA" * 2000)
+    for version in list(versions):
+        f.wifi_up = f.got_ip = True
+        f.on_tx(b"AT+QWLANOTA=http://h/module.rbl\r\n")
+        m.advance(8)
+        assert f.cfg.version == f.cfg.updated == version
+
+
 def test_an_updated_module_stays_updated(tmp_path):
     import struct
     from marsemu.emulator import Emulator
@@ -1031,6 +1046,17 @@ def test_the_network_comes_back():
         f.wifi_restore()
         m.advance(8)
         assert f.got_ip
+
+
+def test_no_scan_report_after_the_mcu_stopped_looking():
+    m, f, u = module(wifi_connect_ms=100, boot_ms=10)
+    f.cfg.reply_ms = Fc41dConfig.reply_ms
+    f.power_on()
+    m.advance(5)
+    f.urc = lambda text, *a, real=f.urc, **k: (real(text, *a, **k), "SCAN_NO_AP" in text and f.on_tx(b"AT+QSTASTOP\r\n"))
+    f.wifi_disconnect()
+    m.advance(20)
+    assert b"OK" in u.rx and b"SCAN_NO_AP" not in u.rx
 
 
 def test_a_phone_waits_until_the_device_advertises():

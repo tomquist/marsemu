@@ -116,6 +116,8 @@ class TripLatch:
             self._held.discard(name)
         if value:
             if name in self.latched:                    # the line is up already: no edge
+                if self._reset:
+                    self._clear()
                 return
             self.trips += 1
             self.latched.append(name)

@@ -107,6 +107,8 @@ class Fc41dConfig:
     echo: bool = False
     #: the version the module has updated itself to (AT+QWLANOTA); kept in the state directory
     updated: str = ""
+    #: whether the firmware it updated itself to takes signed packages only (None: told from the version)
+    signs: Optional[bool] = None
     #: the name the MCU has given it (AT+QBLENAME); kept in the state directory
     ble_name: str = "Quec_BT"
     #: BSSID reported by AT+QGETWIFISTATE (devices report it as wifi_mac)
@@ -713,8 +715,9 @@ class Fc41d(UartDevice):
         if self.ap_down or ssid != self.cfg.ssid:
             if not self.ap_down:
                 log.warning("the module looks for the Wi-Fi network %r, but there is only %r (--ssid)", ssid, self.cfg.ssid)
-            self.later(self.NOT_FOUND_MS, lambda: join == self._join and self.joining and not self.wifi_up and
-                       self.urc("+QSTASTAT:SCAN_NO_AP", blank=False), "wifi")
+            def looks() -> bool:
+                return bool(join == self._join and self.joining and not self.wifi_up)
+            self.later(self.NOT_FOUND_MS, lambda: looks() and self.urc("+QSTASTAT:SCAN_NO_AP", blank=False, valid=looks), "wifi")
             self.later(self.SCAN_MS, lambda: self._try_join(join), "wifi")
         elif password != self.cfg.password:         # the module says nothing about that
             log.warning("the module has another password than the Wi-Fi network %r (--wifi-password)", ssid)
@@ -862,7 +865,8 @@ class Fc41d(UartDevice):
         ones (``QLSECFOTA``), and says so; before, it takes whatever it gets and restarts, but its bootloader
         does not install a signed one."""
         from .firmware import UnsupportedModuleFirmware, image_version, load_image
-        signed, signs = data.startswith(b"QLSECFOTA"), self.build >= "202506"
+        signed = data.startswith(b"QLSECFOTA")
+        signs = self.build >= "202506" if self.cfg.signs is None else self.cfg.signs
         try:
             version = image_version(load_image(data)) if status == 200 and signed == signs else ""
         except UnsupportedModuleFirmware:
@@ -881,6 +885,7 @@ class Fc41d(UartDevice):
             if version:
                 log.info("the module updates itself to %s", version)
                 self.cfg.version = self.cfg.updated = version
+                self.cfg.signs = signed                     # the version need not say when it was built
             else:
                 log.warning("the module restarts without the update: it cannot be installed")
             self._reboot()

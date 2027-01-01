@@ -221,6 +221,16 @@ def test_a_condition_that_lasts_outlives_the_reset():
     assert plant.latch.latched == []
 
 
+@pytest.mark.parametrize("make", [_d, _ce])
+def test_a_condition_that_becomes_a_pulse_during_the_reset_is_over(make):
+    m, plant = make()
+    _reset_line(m, 1)
+    plant.override("bus_overvoltage", "hold")
+    assert plant.latch.latched
+    plant.override("bus_overvoltage", "trip")
+    assert not plant.latch.latched
+
+
 def test_a_trip_during_the_reset_is_an_edge_only():
     m, plant = _d()
     c = m.bus.get("GPIOC")

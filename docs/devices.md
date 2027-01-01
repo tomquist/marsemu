@@ -177,7 +177,7 @@ its phase with its own 2 kW charge or discharge test and covers the house
 (within the 50-70 W its controller leaves on the grid). The hardware protection is
 the Venus D's on other pins (PE7, PE8, PE10, PE11, status PE12, reset PB3): it trips
 on request ([faults](interfaces.md#faults-venus)) and stays latched until the firmware
-resets it 60 s later. PE7 and PE8 share an interrupt, as do PE10 and PE11, and the
+resets it 60 s later, if the condition is over by then. PE7 and PE8 share an interrupt, as do PE10 and PE11, and the
 firmware switches it off until it has dealt with a trip: of two at a time it reports one
 only with the next trip. The plant's
 inductance, bus capacitance and LLC ratio are estimates. It runs at about a
@@ -249,8 +249,8 @@ they share the DC bus. The DC/DC starts the bus from the battery; the
 inverter tests its relays and is on the grid after about 25 s. This runs at
 0.1 to 0.2× real time. `v.power.set_grid(present=False, load_w=200)` is a power
 cut with 200 W on the backup socket. Where the board models come from and what
-is estimated: [`venusmini-boards.md`](venusmini-boards.md). The comparators in both MCUs
-watch bus voltage and bridge current, and can be made to trip ([faults](interfaces.md#faults-venus)).
+is estimated: [`venusmini-boards.md`](venusmini-boards.md). Comparators in both MCUs
+watch the bus voltage, one in the inverter the bridge current, too, and can be made to trip ([faults](interfaces.md#faults-venus)).
 
 With the protocol models:
 
