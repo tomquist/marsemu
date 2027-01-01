@@ -136,8 +136,9 @@ Comparators outside the MCU keep a trip in a latch (**code** and
   kind and switches that interrupt off; it does **not** stop the PWM.
 * PB1 is low while the latch is set.  The control loop's interrupt (28 kHz in the D,
   30 kHz in the E 3.0) finds that and stops the converters, within 0.07 ms in seven trials.
-  The firmware reports the kind and 0x10 (hardware protection) in the second error
-  word: 0x01 bus over-voltage, 0x02 grid over-current, 0x08 battery over-current.
+  The same interrupt, not the 1 kHz task, records the kind and 0x10 (hardware protection)
+  for the second error word, 0.02 ms after the trip in a trace of Micro 116: 0x01 bus
+  over-voltage, 0x02 grid over-current, 0x08 battery over-current.
   The control loop's interrupt goes before the pins' one: a trip that comes while it runs
   is found before the kind is noted, and reported as 0x10 alone.
 * PB3 high resets the latch.  The firmware holds it high while it starts, and in
