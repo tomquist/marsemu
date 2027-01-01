@@ -93,13 +93,15 @@ class Epwm(C28xPeripheral):
     def mode(self) -> int:
         return FREEZE if self.stopped else self.r(0x00) & 3
 
-    def counter(self) -> int:
-        """TBCTR now."""
-        self._catch_up()
+    def counter(self, now: Optional[int] = None) -> int:
+        """TBCTR (at cycle ``now``)."""
+        if now is None:
+            now = self.m.clock.cycles
+        self._catch_up(now)
         mode = self.mode()
         if mode == FREEZE:
             return self.anchor_ctr
-        ticks = (self.m.clock.cycles - self.anchor_t) // self._tbclk_div()
+        ticks = (now - self.anchor_t) // self._tbclk_div()
         prd = self.prd
         c = self.anchor_ctr
         if mode == UP:
@@ -140,8 +142,8 @@ class Epwm(C28xPeripheral):
         pc = self.period_cycles()
         return self.m.clock.hz / pc if pc and self.mode() != FREEZE else 0.0
 
-    def _restart(self, ctr: int, direction: int) -> None:
-        self.anchor_t = self.m.clock.cycles
+    def _restart(self, ctr: int, direction: int, now: Optional[int] = None) -> None:
+        self.anchor_t = self.m.clock.cycles if now is None else now
         self.anchor_ctr = ctr
         self.dir = direction
         self._schedule()
@@ -199,12 +201,13 @@ class Epwm(C28xPeripheral):
             kind = "zero" if kind == "prd" else "prd"
         return self.anchor_t + dt * self._tbclk_div(), kind
 
-    def _catch_up(self) -> None:
+    def _catch_up(self, now: Optional[int] = None) -> None:
         """Apply the shadow loads of the turning points that went by while
         no events ran."""
         if self._ev is not None or not (self.cmpa_pend or self.cmpb_pend or self.prd_pend):
             return
-        now = self.m.clock.cycles
+        if now is None:
+            now = self.m.clock.cycles
         for _ in range(8):
             t, kind = self._next_turn()
             if t is None or t > now:
@@ -276,49 +279,54 @@ class Epwm(C28xPeripheral):
             dt = 1 if mode != UPDOWN else 2 * prd
             kind = "zero" if kind == "prd" else "prd"
         self._ev_kind = kind
-        self._ev = self.m.clock.at(self.anchor_t + dt * div, lambda k=kind: self._boundary(k),
+        self._ev_t = self.anchor_t + dt * div
+        self._ev = self.m.clock.at(self._ev_t, lambda k=kind, t=self._ev_t: self._boundary(k, t),
                                    f"{self.name}-{kind}")
 
-    def _boundary(self, kind: str) -> None:
+    def _boundary(self, kind: str, t: int) -> None:
+        """The counter turned at ``t``.  The CPU may have been inside an
+        instruction then: the next turn is counted from ``t``, not from now."""
         self._ev = None
-        self._turn(self.m.clock.cycles, kind)
+        self._turn(t, kind)
         zero = kind == "zero"
         self._event_trigger(kind)
         if zero:
             sel = (self.r(0x00) >> 4) & 3
             if sel == 1:
-                self._sync_out()
+                self._sync_out(t)
         for fn in self.boundary_listeners:
             fn(self, kind)
         self._schedule()
 
-    def _sync_out(self) -> None:
+    def _sync_out(self, now: int) -> None:
         nxt = self.next_in_chain
         while nxt is not None:
-            nxt.sync_in()
+            nxt.sync_in(now)
             if (nxt.r(0x00) >> 4) & 3 != 0:   # not pass-through: the chain stops here
                 break
             nxt = nxt.next_in_chain
 
-    def sync_in(self) -> None:
+    def sync_in(self, now: Optional[int] = None) -> None:
+        if now is None:
+            now = self.m.clock.cycles
         t = self.r(0x00)
         if not t & 0x4 or self.stopped:   # PHSEN
             return
-        if self._ev is not None and self._ev.when <= self.m.clock.cycles:
+        if self._ev is not None and self._ev_t <= now:
             self._ev.cancel()       # its own turning point at the same time comes first
-            self._boundary(self._ev_kind)
-        self._catch_up()
+            self._boundary(self._ev_kind, self._ev_t)
+        self._catch_up(now)
         phs = self.r(0x03)
         direction = 1
         if self.mode() == UPDOWN:
             direction = 1 if t & 0x2000 else -1   # PHSDIR: 1 = count up after sync
-        ctr, was = min(phs, self.prd) if self.prd else phs, self.counter()
-        self._restart(ctr, direction)
+        ctr, was = min(phs, self.prd) if self.prd else phs, self.counter(now)
+        self._restart(ctr, direction, now)
         if self.prd and self.mode() != FREEZE and ctr in (0, self.prd) and ctr != was:
             # the counter is at zero (or TBPRD), however it got there: shadow loads, interrupt, SOC
             if self._ev is not None:
                 self._ev.cancel()
-            self._boundary("zero" if ctr == 0 else "prd")
+            self._boundary("zero" if ctr == 0 else "prd", now)
         master = self._master()
         self._sync_state = (master.period_cycles() if master else 0, self._sync_key())
 
@@ -560,7 +568,7 @@ class Epwm(C28xPeripheral):
             self._restart(ctr, d)
             if v & 0x40 and not v & 0x30:   # SWFSYNC: only with SYNCOSEL 0, and passed on
                 self.sync_in()
-                self._sync_out()
+                self._sync_out(self.m.clock.cycles)
             return
         if off == 0x1C:   # ETCLR
             self.etflg &= ~v

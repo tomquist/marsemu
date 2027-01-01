@@ -7,8 +7,10 @@ peripheral interrupt (ADCINTx, ePWMx, CPU timer 0) or a software force
 (``MIFRC`` or the CPU's ``IACK``), run to ``MSTOP`` and then raise
 CLA1_INTx (PIE 11.x).
 
-A task here runs to completion when it starts; its memory effects appear at
-once and its end-of-task interrupt after the cycles it took.  The pipeline
+Every instruction takes one cycle (TRM 10.5); the first is fetched three cycles
+after the trigger (table 10-3).  Here a task runs ahead of the clock as long as
+it only computes and uses its own RAM, and waits for its time before every access
+the CPU or a peripheral could see (message RAM, registers).  The pipeline
 effects that matter to compiled code are modelled: the three instructions
 after ``MBCNDD``/``MCCNDD``/``MRCNDD`` always execute, those branches decide
 on the flags as they were four instructions earlier, and loads of MAR0/MAR1
@@ -27,6 +29,14 @@ from .machine import C28xPeripheral
 log = logging.getLogger("emu.cla")
 
 PROG_BASE = 0x9000
+#: cycles from the trigger to the D2 phase of the first instruction: interrupt received, two of startup,
+#: F1, F2, D1 (TRM table 10-3).  A task that is pending when MSTOP is in D2 starts as if triggered
+#: then (two cycles of arbitration, then F1: table 10-19).
+START = 6
+#: the CLA's own RAM begins here; below, others see its accesses
+PRIVATE = 0x8800
+#: how far a task may compute ahead of the clock
+AHEAD = 10000
 _F = struct.Struct("<f")
 _I = struct.Struct("<I")
 FLT_MAX_BITS = 0x7F7FFFFF
@@ -104,7 +114,7 @@ def _sat_int(x: float, lo: int, hi: int, rnd: bool) -> int:
 
 
 class ClaInsn:
-    __slots__ = ("fn", "text", "kind", "target", "cond")
+    __slots__ = ("fn", "text", "kind", "target", "cond", "mem")
 
     def __init__(self, fn, text, kind=None, target=0, cond=None):
         self.fn = fn
@@ -112,6 +122,7 @@ class ClaInsn:
         self.kind = kind          # None, "br", "call", "ret", "stop"
         self.target = target
         self.cond = cond
+        self.mem: Optional[Callable] = None     # where its memory operand is
 
 
 class Cla(C28xPeripheral):
@@ -123,7 +134,6 @@ class Cla(C28xPeripheral):
                  0x2E: "MSTF", 0x2F: "MSTF_H", 0x30: "MR0", 0x31: "MR0_H", 0x34: "MR1", 0x35: "MR1_H", 0x38: "MR2",
                  0x39: "MR2_H", 0x3C: "MR3", 0x3D: "MR3_H"}
     protected = True
-    MAX_STEPS = 200000
 
     def __init__(self, m, name, base, size):
         super().__init__(m, name, base, size)
@@ -141,7 +151,13 @@ class Cla(C28xPeripheral):
         self.running: Optional[int] = None
         self.task_counts = [0] * 9
         self.task_cycles = [0] * 9
+        #: the longest run of each task, and how often it was triggered while still pending (MIOVF)
+        self.task_longest = [0] * 9
+        self.overruns = [0] * 9
         self._end_ev = None
+        self._go: Optional[object] = None       # the running task, a generator
+        self._t0 = 0                            # when its first instruction is in D2
+        self._n = 0                             # its instructions, once it has come to MSTOP
         self.faults = 0
         #: compile tasks to Python (see cla_jit); False = always interpret
         self.jit = True
@@ -165,6 +181,12 @@ class Cla(C28xPeripheral):
         self._in_core = False
         self.mifr = self.miovf = self.mier = self.mirun = 0
         self.running = None
+        self._drop()
+
+    def _drop(self) -> None:
+        """The running task is gone."""
+        self.running = None
+        self._go = None
         if self._end_ev:
             self._end_ev.cancel()
         self._end_ev = None
@@ -175,7 +197,8 @@ class Cla(C28xPeripheral):
 
     def go_on(self, off):
         if self._end_ev:
-            self._end_ev = self.m.clock.at(self._end_ev.when + off, self._task_end, "cla-end")
+            self._t0 += off
+            self._end_ev = self.m.clock.at(self._end_ev.when + off, self._advance, "cla")
 
     # ------------------------------------------------------------- triggers
     def peripheral_irq(self, source: str, n: int) -> None:
@@ -197,6 +220,8 @@ class Cla(C28xPeripheral):
             return
         ov = self.mifr & bits
         self.miovf |= ov
+        for i in range(8):
+            self.overruns[i + 1] += ov >> i & 1
         self.mifr |= bits & 0xFF
         self._dispatch()
 
@@ -219,36 +244,61 @@ class Cla(C28xPeripheral):
         self._illegal = None
         if guard is not None and not self.r(0x11) & 1:      # PROGE = 0: no program to fetch
             self.faults += 1
-            self._illegal, cycles = PROG_BASE + (self.r(task - 1) & 0xFFF), 0
-        else:
-            cpu = self.m.cpu
+            self._halt(PROG_BASE + (self.r(task - 1) & 0xFFF))
+            return
+        self._t0 = self.m.clock.cycles + START
+        self._go = self._run_task(task)
+        self._n = 0
+        self._end_ev = self.m.clock.at(self._t0, self._advance, "cla")
+
+    def _advance(self) -> None:
+        """Run the task as far as its time has come."""
+        self._end_ev = None
+        now = self.m.clock.cycles - self._t0
+        cpu = self.m.cpu
+        while not self._n:
             w32, cpu.w32, cpu.in_cla = cpu.w32, 0, 1
+            go = self._go
             try:
-                cycles = self._run_task(task)
+                at = next(go)
+            except StopIteration as e:
+                self._n = e.value
+                break
             finally:
                 cpu.w32, cpu.in_cla = w32, 0
-        self.task_counts[task] += 1
-        if guard is not None and self._illegal is not None:
-            # it halts there, with MIRUN set, until it is reset; the PIE gets the task's interrupt (TRM 10.4.4)
-            guard.cla_illegal(self._illegal, task)
-            self.m.pie.raise_irq(11, task)
+            if self._go is not go:          # its own write stopped it
+                return
+            if at > now:
+                self._end_ev = self.m.clock.at(self._t0 + at, self._advance, "cla")
+                return
+        if self._n - 1 > now:
+            self._end_ev = self.m.clock.at(self._t0 + self._n - 1, self._advance, "cla")
             return
-        self.task_cycles[task] += cycles
-        pie = self.m.pie
-        if not (pie.ier[11] >> (task - 1)) & 1 and not self.mifr & self.mier:
-            # nobody waits for the end-of-task interrupt: the task is done at once
-            self._task_end()
+        self._go = None
+        if self.m.guard is not None and self._illegal is not None:
+            self._halt(self._illegal)
             return
-        self._end_ev = self.m.clock.after(max(1, cycles + 4), self._task_end, "cla-end")
+        self._task_end()
+
+    def _halt(self, pc: int) -> None:
+        """It halts there, with MIRUN set, until it is reset; the PIE gets the task's interrupt (TRM 10.4.4)."""
+        self.task_counts[self.running] += 1
+        self.m.guard.cla_illegal(pc, self.running)
+        self.m.pie.raise_irq(11, self.running)
 
     def _task_end(self) -> None:
-        self._end_ev = None
-        task = self.running
+        """MSTOP is in D2: MIRUN goes off and the PIE gets the interrupt (TRM table 10-19)."""
+        task, n = self.running, self._n
+        self.task_counts[task] += 1
+        self.task_cycles[task] += n
+        self.task_longest[task] = max(self.task_longest[task], n)
         self.running = None
         self.mirun = 0
-        if task:
-            self.m.pie.raise_irq(11, task)
+        self.m.pie.raise_irq(11, task)
         self._dispatch()
+
+    def clear_longest(self) -> None:
+        self.task_longest = [0] * 9
 
     # ------------------------------------------------------------ registers
     def read(self, off):
@@ -298,10 +348,7 @@ class Cla(C28xPeripheral):
         if off == 0x10:   # MCTL
             if v & 1 or v & 2:   # HARDRESET / SOFTRESET
                 self.mier = self.mirun = 0
-                self.running = None         # either reset stops the task
-                if self._end_ev:
-                    self._end_ev.cancel()
-                    self._end_ev = None
+                self._drop()                # either reset stops the task
                 if v & 1:
                     self.reset()
                     if self.m.guard is not None:
@@ -355,8 +402,10 @@ class Cla(C28xPeripheral):
         g = self.m.guard
         return self.m.cpu if g is None else g.bus
 
-    def _run_task(self, task: int) -> int:
-        """Run a task to MSTOP; returns the cycles it took."""
+    def _run_task(self, task: int):
+        """A generator that runs a task to MSTOP and returns the number of its
+        instructions.  Before an access others can see it yields the number of
+        instructions before this one: that many cycles after the first it goes on."""
         entry = PROG_BASE + (self.r(task - 1) & 0xFFF)
         core = getattr(self.m.cpu, "_core", None)
         if core is not None and self.native:
@@ -366,12 +415,15 @@ class Cla(C28xPeripheral):
                                 [self.nf, self.zf, self.tf, self.luf, self.lvf, self.rndf32, self.meallow],
                                 self.mrpc)
                 self._in_core = True
-            steps, unknown = _c28x.cla_run(core, entry)
-            if unknown >= 0:
+            state, n, pc = _c28x.cla_run(core, self.m.clock.cycles - self._t0, entry)
+            while not state:
+                yield n
+                state, n, pc = _c28x.cla_run(core, self.m.clock.cycles - self._t0)
+            if state == 2:
                 self.faults += 1
-                self._illegal = unknown
-                log.error("CLA: unknown instruction at 0x%04x", unknown)
-            return steps
+                self._illegal = pc
+                log.error("CLA: unknown instruction at 0x%04x", pc)
+            return n
         if self.jit:
             fn = self._compiled.get(entry)
             if fn is None:
@@ -384,11 +436,11 @@ class Cla(C28xPeripheral):
                 self._compiled[entry] = fn
             if fn:
                 self._fallback_pc = None
-                cyc = fn(self, self.bus)
+                cyc = yield from fn(self, self.bus)
                 if self._fallback_pc is None:
                     return cyc
-                return cyc + self._interpret(self._fallback_pc)
-        return self._interpret(entry)
+                return (yield from self._interpret(self._fallback_pc, cyc))
+        return (yield from self._interpret(entry))
 
     def sync_from_core(self) -> None:
         """Bring the registers kept in the native core back into this object."""
@@ -400,7 +452,7 @@ class Cla(C28xPeripheral):
             self.mrpc = mrpc
             self._in_core = False
 
-    def _interpret(self, pc: int) -> int:
+    def _interpret(self, pc: int, steps: int = 0):
         self.sync_from_core()
         cpu = self.bus
         strict = self.m.guard is not None
@@ -408,9 +460,9 @@ class Cla(C28xPeripheral):
         hist = [self.flags()] * 4
         pending_mar: List[list] = []
         branch = None       # [remaining slots, target]
-        steps = 0
         cache = self.cache
-        while steps < self.MAX_STEPS:
+        ahead = steps + AHEAD
+        while True:
             steps += 1
             if pending_mar:
                 for p in list(pending_mar):
@@ -425,6 +477,9 @@ class Cla(C28xPeripheral):
             ins = cache.get(pc)
             if ins is None:
                 ins = self._decode(pc)
+            if ins.mem is not None and ins.mem(self) < PRIVATE or steps > ahead:
+                yield steps - 1
+                ahead = steps + AHEAD
             hist.append(self.flags())
             del hist[0]
             self.mpc = (pc - PROG_BASE) & 0xFFF
@@ -459,9 +514,6 @@ class Cla(C28xPeripheral):
                     branch = None
                     continue
             pc += 2
-        self.faults += 1
-        log.error("CLA task %s ran away (no MSTOP after %d instructions)", self.running, steps)
-        return steps
 
     def flags(self):
         return (self.nf, self.zf, self.tf, self.luf, self.lvf)
@@ -474,11 +526,22 @@ class Cla(C28xPeripheral):
         lsw = cpu.mem[pc]
         msw = cpu.mem[pc + 1]
         ins = decode(msw, lsw, pc)
+        if msw < 0x7750:        # a memory operand
+            ins.mem = operand(msw & 0xF, lsw)
         self.cache[pc] = ins
         return ins
 
 
 # ---------------------------------------------------------------- decoder
+def operand(mode: int, lsw: int) -> Callable:
+    """Where a memory operand is (without the post-increment of its address register)."""
+    if mode in (1, 2):
+        return lambda c: c.mar[mode - 1]
+    if mode in (5, 6):
+        return lambda c: (c.mar[mode - 5] + lsw) & 0xFFFF
+    return lambda c: lsw
+
+
 def _mem(mode: int, lsw: int, size: int):
     """(address function with post-increment, text) for a 4-bit address mode."""
     if mode == 0:

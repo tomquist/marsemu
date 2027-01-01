@@ -360,7 +360,8 @@ emulator of its own:
   hardware's context save and IRET.
 * **CLA** (`c28x/cla.py`): the floating-point coprocessor's task interpreter
   with its pipeline: three delay slots after a branch, flags taken from four
-  instructions back, MAR loads that land three instructions late.
+  instructions back, MAR loads that land three instructions late. A task takes
+  time and runs next to the CPU ([below](#execution-times-of-the-c2000)).
 * **Native accelerator** (`c28x/_c28x.c`, optional): the same instructions
   and the CLA in C, built by `pip install` when a compiler is there. The
   Python decoder stays the source of truth; the C core runs what it decoded and
@@ -406,7 +407,7 @@ emulator of its own:
   those words alone. The only difference is that the next event is then
   taken at its exact cycle rather than at the next instruction boundary, so
   the comparisons with the Python models run with `MARSEMU_NO_SPIN_SKIP=1`.
-  The MPPT firmware executes about 40% fewer instructions this way.
+  The MPPT firmware is busy most of the time and gains at most some 13 % of it.
 * **Event timing**: an event scheduled while the CPU runs a slice (an ADC
   conversion a register write forces, a UART byte) ends the slice at its
   time, so it is not taken late.
@@ -414,6 +415,58 @@ emulator of its own:
 `machine.py` runs it all on the same event clock as the Cortex-M machines;
 delay loops the firmware spins in (`RPT #n || NOP` with a counter) are slept
 through.
+
+### Execution times of the C2000
+
+Both cores, Python and C, count the same cycles; the numbers are in `c28x/timing.py`.
+
+* *Instructions* take the cycles of SPRU430F, chapter 6: most 1, `B` and `SB` 7 taken and 4 not, `BF`, `SBF`, `LB`,
+  `LCR` and `LRETR` 4, `LRET`, `IRET` and `TRAP` 8, a repeated instruction N+1 or N+2. An interrupt costs 9 cycles from
+  the vector fetch to the first instruction of the handler (SPRUI10A 1.6).
+* *Pipeline* (SPRU430F 4.3 and 4.4): an address register, DP or SP that an instruction writes late is not there for the
+  addressing of the next three cycles; a word just written cannot be read for three cycles; a 32-bit instruction at an
+  odd address after a jump needs a second fetch.
+* *Flash* (SPRUI10A 1.1.3) has the wait states the firmware sets in FBANKWAIT and FOTPWAIT, 15 and 31 after a reset. With
+  ENPIPE, 64 bits at a time are fetched ahead; data reads from flash have no prefetch and hold it up. Code in RAM does
+  not wait.
+* *Peripheral frames* (SPRS584, table 7-7): a read from frames 1, 2 and 3 waits 2 cycles, a second write in a row to
+  frame 1 waits 1, and a read after a write to a peripheral waits for the write (SPRUI10A 1.5.4).
+* *CLA* (SPRUI10A 10.5): one cycle per instruction, the first one 6 cycles after the trigger; the next pending task
+  starts 6 cycles after the last one's `MSTOP`. What a task reads from and writes to the message RAMs and peripherals
+  happens at its own cycle, in between it computes ahead. The CPU reads the CLA's registers MR0 to MR3 as they are then,
+  which while a task runs can be a few instructions ahead.
+* *Delay loops* that are slept through take as long as one turn of them measures. TI's `DSP28x_usDelay` runs as it is:
+  5 cycles per turn, as its source says.
+
+What the manuals leave open, and what marsemu does:
+
+* how far the flash prefetch runs ahead: four blocks of 64 bits, two in its buffers and two in the instruction queue;
+* who goes first when a data read and a prefetch want the flash at once: the fetch under way ends, then the data read;
+* in which phase `MOVL loc,XARn` and its kind read the register: no wait;
+* how long an interrupt takes to be recognised, before the 9 cycles: nothing is added. Interrupts are taken between
+  instructions, and an event of a peripheral that falls into an instruction is seen after it.
+
+Not modelled: wait states of the CLA, CPU and CLA waiting for each other at a shared memory, and the slow clock between
+reset and the setup of the PLL (marsemu runs at 60 MHz from the start).
+
+`machine.load()` says how busy the chip is since `machine.load_clear()`: per interrupt handler and CLA task how often it
+ran, its cycles without the handlers that interrupted it, and the longest from entry to return; the share of the time
+the handlers and the CLA take; and overruns: an interrupt raised while the last one still waited in the PIE, a conversion
+that ended with its ADCINT flag still set, a CLA task triggered while pending.
+
+The shipped firmwares with the plant models at work (400 + 300 W of PV on the MPPT boards, 300 + 250 W on the HMI); one
+PWM period of their control loops is 1200 cycles:
+
+| firmware | cycles per instruction | ADCINT2 handler | CLA task 2 | CPU in handlers | CLA busy |
+|---|---|---|---|---|---|
+| HMI 132 | 2.0 | 625 | 870, at most 980 | 68 % | 73 % |
+| MPPT 104 | 2.0 | 911 | 650 | 80 % | 54 % |
+| MPPT 1025 | 2.1 | 920 | 614 | 81 % | 51 % |
+| MPPT 213 | 2.1 | 888 | 667 | 78 % | 56 % |
+| MPPT 217 | 2.1 | 918 | 631 | 81 % | 53 % |
+
+Each ran its control loop in every period. The one overrun left is on the HMI, where now and then a byte on SCI-A
+arrives while the interrupt of the one before still waits.
 
 ### Strict mode of the C2000
 
@@ -434,7 +487,8 @@ native accelerator:
   watchdog reset. HMI 132 shows a difference then: it never sets the start time of the timeout for messages from the
   FC41D (32 bits at 0x886C), and with most values there, though not with 0, it drops the first MQTT message after
   power-on and answers from the second on. Whether a device does this is not known: its SRAM could come up otherwise, or
-  a bootloader clear it.
+  a bootloader clear it. It also stops answering altogether when a message arrives within some 20 ms of the first one it
+  publishes itself after connecting. Why is not known, nor whether a device does it.
 * *stack*: a stack pointer that left the RAM. A stack that runs into other variables is not seen.
 * *flash*: a plain store (only TI's flash API programs it, which is not modelled), and fewer wait states than 60 MHz
   needs (2 for the flash, 3 for the OTP).

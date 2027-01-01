@@ -295,97 +295,123 @@ static PyObject *cla_state(PyObject *self, PyObject *args) {
                          s->luf, s->lvf, s->rndf32, s->meallow, (unsigned long)s->mrpc);
 }
 
-/* run a task from entry to MSTOP at the core's current time; 0, or -1 on an error */
-static int cla_exec_(Core *c, uint32_t entry, long *steps_out, long *unknown_out);
+#define CLA_START 6         /* see cla.py */
+#define CLA_PRIVATE 0x8800u
+#define CLA_AHEAD 10000
+
+/* the flags packed (a branch decides on the oldest of the last four) */
+#define CLA_FL(s) ((uint8_t)((s)->nf | (s)->zf << 1 | (s)->tf << 2 | (s)->luf << 3 | (s)->lvf << 4))
+
+static void cla_begin(Core *c, uint32_t entry) {
+    ClaRun *x = &c->run;
+    memset(x, 0, sizeof *x);
+    x->pc = entry;
+    x->fl = CLA_FL(&c->cla);
+    x->hist = x->fl * 0x01010101u;
+}
+
+/* Run the task up to the instructions of cycle ``now`` (0: the first one): others can see an access only from
+   its time on; what only computes runs ahead.  0: it waits for cycle run.steps; 1: MSTOP was the last of
+   run.steps instructions; 2: unknown instruction at run.pc; -1: error */
+static int cla_exec_(Core *c, int64_t now) {
+    Cla *s = &c->cla;
+    ClaRun *x = &c->run;
+    /* (apart, not a copy of *x: a task is resumed a hundred times) */
+    uint32_t pc = x->pc, hist = x->hist;
+    uint8_t fl = x->fl;
+    int64_t steps = x->steps, ahead = (now > steps ? now : steps) + CLA_AHEAD;
+    int ret;
+    for (;;) {
+        uint32_t lsw = c->mem[pc & M22], msw = c->mem[(pc + 1) & M22];
+        for (int i = 0; i < x->npend; i++) {
+            if (x->pend_n[i] <= 1) {
+                s->mar[x->pend_r[i]] = x->pend_v[i];
+                x->npend--;
+                x->pend_n[i] = x->pend_n[x->npend]; x->pend_v[i] = x->pend_v[x->npend]; x->pend_r[i] = x->pend_r[x->npend];
+                i--;
+            }
+        }
+        if (msw == 0x7FA0 && !x->npend && !x->br_left && steps < ahead && pc <= 0x9FFF) {
+            /* MNOP (the padding of the pipeline: much of a task) only passes time */
+            steps++; pc += 2; hist = hist << 8 | fl;
+            continue;
+        }
+        if (steps > now) {
+            int wait = steps > ahead || msw == 0x7F80 || (c->attr && pc > 0x9FFF);
+            if (msw < 0x7750) {
+                int mode = msw & 0xF;
+                uint32_t a = mode == 1 || mode == 2 ? s->mar[mode - 1]
+                             : mode == 5 || mode == 6 ? (s->mar[mode - 5] + lsw) & 0xFFFF : lsw;
+                wait |= a < CLA_PRIVATE;
+            }
+            if (wait) { ret = 0; break; }
+        }
+        steps++;
+        if (c->attr && pc > 0x9FFF) { ret = 2; break; }      /* past the program RAM */
+        for (int i = 0; i < x->npend; i++) x->pend_n[i]--;
+        hist = hist << 8 | fl;
+        uint32_t old = hist >> 24;
+        int mreg = -1; uint32_t mval = 0;
+        int r = 0;
+        if (msw != 0x7FA0) {
+            r = cla_step(c, s, pc, msw, lsw, &mreg, &mval);
+            if (c->err) { ret = -1; break; }
+            fl = CLA_FL(s);
+        }
+        if (r == -1) { ret = 2; break; }
+        if (mreg >= 0 && x->npend < 2) { x->pend_r[x->npend] = mreg; x->pend_v[x->npend] = mval; x->pend_n[x->npend] = 3; x->npend++; }
+        if (r == 1) {
+            for (int i = 0; i < x->npend; i++) s->mar[x->pend_r[i]] = x->pend_v[i];
+            ret = 1;
+            break;
+        }
+        if (r == 2) {
+            int cnd = msw & 0xF;
+            if (cla_cond(cnd, old & 1, old >> 1 & 1, old >> 2 & 1, old >> 3 & 1, old >> 4 & 1)) {
+                if ((msw & 0xFFF0) == 0x79A0) x->br_tgt = 0x9000 + s->mrpc;
+                else {
+                    int32_t off = (int16_t)lsw;
+                    x->br_tgt = (uint32_t)(((int32_t)pc + off - 0x9000) & 0xFFF) + 0x9000;
+                    if ((msw & 0xFFF0) == 0x7990) s->mrpc = (pc + 8 - 0x9000) & 0xFFF;
+                }
+                x->br_left = 4;
+            }
+        }
+        if (x->br_left && --x->br_left == 0) { pc = x->br_tgt; continue; }
+        pc += 2;
+    }
+    x->pc = pc; x->hist = hist; x->fl = fl; x->steps = steps;
+    return ret;
+}
 
 /* the CLA's reads and writes are never part of a CPU loop's pass */
-static int cla_exec(Core *c, uint32_t entry, long *steps_out, long *unknown_out) {
+static int cla_exec(Core *c, int64_t now) {
     int was = c->spin ? c->spin->event : 0, w32 = c->w32;
     if (c->spin) c->spin->event = 1;
     c->in_cla = 1;
-    c->w32 = 0;            /* (the CPU's access that started the task may have been a 32-bit one) */
-    int r = cla_exec_(c, entry, steps_out, unknown_out);
+    c->w32 = 0;            /* (the CPU's access meanwhile may be a 32-bit one) */
+    int r = cla_exec_(c, now);
     c->in_cla = 0;
     c->w32 = w32;
     if (c->spin) c->spin->event = was;
     return r;
 }
 
-static int cla_exec_(Core *c, uint32_t entry, long *steps_out, long *unknown_out) {
-    Cla *sp = &c->cla;
-#define s (*sp)
-    uint32_t pc = entry;
-    /* the flags of the last four instructions, packed (a branch decides on the oldest) */
-#define CLA_FL ((uint8_t)(s.nf | s.zf << 1 | s.tf << 2 | s.luf << 3 | s.lvf << 4))
-    uint8_t hist[4], fl = CLA_FL;      /* fl: the flags now (MNOP leaves them) */
-    for (int i = 0; i < 4; i++) hist[i] = fl;
-    int hp = 0;
-    int pend_n[2] = {0, 0}; uint32_t pend_v[2] = {0, 0}; int pend_r[2] = {-1, -1}; int npend = 0;
-    int br_left = 0; uint32_t br_tgt = 0;
-    long steps = 0, unknown = -1;
-    while (steps < 200000) {
-        steps++;
-        if (c->attr && pc > 0x9FFF) { unknown = (long)pc; break; }      /* past the program RAM */
-        for (int i = 0; i < npend; i++) {
-            if (--pend_n[i] <= 0) {
-                s.mar[pend_r[i]] = pend_v[i];
-                pend_n[i] = pend_n[npend - 1]; pend_v[i] = pend_v[npend - 1]; pend_r[i] = pend_r[npend - 1];
-                npend--; i--;
-            }
-        }
-        uint32_t lsw = c->mem[pc & M22], msw = c->mem[(pc + 1) & M22];
-        hist[hp] = fl;
-        hp = (hp + 1) & 3;
-        uint8_t old = hist[hp];
-        int mreg = -1; uint32_t mval = 0;
-        int r = 0;
-        if (msw != 0x7FA0) {           /* MNOP (the pipeline padding: much of a task) does nothing */
-            r = cla_step(c, sp, pc, msw, lsw, &mreg, &mval);
-            if (c->err) return -1;
-            fl = CLA_FL;
-        }
-        if (r == -1) { unknown = (long)pc; break; }
-        if (mreg >= 0 && npend < 2) { pend_r[npend] = mreg; pend_v[npend] = mval; pend_n[npend] = 3; npend++; }
-        if (r == 1) {
-            for (int i = 0; i < npend; i++) s.mar[pend_r[i]] = pend_v[i];
-            break;
-        }
-        if (r == 2) {
-            int cnd = msw & 0xF;
-            if (cla_cond(cnd, old & 1, old >> 1 & 1, old >> 2 & 1, old >> 3 & 1, old >> 4 & 1)) {
-                if ((msw & 0xFFF0) == 0x79A0) br_tgt = 0x9000 + s.mrpc;
-                else {
-                    int32_t off = (int16_t)lsw;
-                    br_tgt = (uint32_t)(((int32_t)pc + off - 0x9000) & 0xFFF) + 0x9000;
-                    if ((msw & 0xFFF0) == 0x7990) s.mrpc = (pc + 8 - 0x9000) & 0xFFF;
-                }
-                br_left = 4;
-            }
-        }
-        if (br_left) {
-            if (--br_left == 0) { pc = br_tgt; continue; }
-        }
-        pc += 2;
-    }
-#undef CLA_FL
-#undef s
-    *steps_out = steps;
-    *unknown_out = unknown;
-    return 0;
-}
-
-/* cla_run(core, entry) -> (steps, unknown_pc or -1); the CLA registers live in the core */
+/* cla_run(core, now[, entry]) -> (state, instructions, pc): begin a task (entry) or go on with it, see cla_exec_;
+   the CLA registers live in the core */
 static PyObject *cla_run(PyObject *self, PyObject *args) {
     PyObject *core;
-    unsigned long entry;
-    if (!PyArg_ParseTuple(args, "O!k", &CoreType, &core, &entry)) return NULL;
+    long long now;
+    unsigned long entry = 0;
+    if (!PyArg_ParseTuple(args, "O!L|k", &CoreType, &core, &now, &entry)) return NULL;
     Core *c = (Core *)core;
     c->err = 0;
     PyObject *cv = PyObject_GetAttr(c->clock, s_cycles);
     if (!cv) return NULL;
     c->cycles = PyLong_AsLongLong(cv);
     Py_DECREF(cv);
-    long steps = 0, unknown = -1;
-    if (cla_exec(c, (uint32_t)entry, &steps, &unknown) < 0) return NULL;
-    return Py_BuildValue("ll", steps, unknown);
+    if (entry) cla_begin(c, (uint32_t)entry);
+    int r = cla_exec(c, now);
+    if (r < 0) return NULL;
+    return Py_BuildValue("iLk", r, (long long)c->run.steps, (unsigned long)c->run.pc);
 }

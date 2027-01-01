@@ -5,7 +5,7 @@ enum {
     OP_EP_TRIP, OP_EP_RESET, OP_EP_COUNTER, OP_EP_DIRECTION, OP_EP_PERIOD, OP_EP_FLAGS, OP_ADC_READ,
     OP_ADC_WRITE, OP_ADC_RESET, OP_ADC_TRIGGER, OP_ADC_TEMP, OP_CLA_READ, OP_CLA_WRITE, OP_CLA_FORCE,
     OP_CLA_IACK, OP_CLA_IRQ, OP_CLA_RESET, OP_TRACE, OP_PIE_RESET, OP_PIE_CLEAR,
-    OP_EP_STOP, OP_ADC_STOP, OP_CLA_STOP
+    OP_EP_STOP, OP_ADC_STOP, OP_CLA_STOP, OP_CLA_LONGEST
 };
 
 static int fp_sync_in(Core *c) {
@@ -88,10 +88,10 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
     case OP_PIE_READ: r = pie_read(c, (uint32_t)a); break;
     case OP_PIE_WRITE: pie_write(c, (uint32_t)a, (uint32_t)b & M16); break;
     case OP_PIE_RESET: {
-        uint64_t counts[13][9];
-        memcpy(counts, f->pie.counts, sizeof counts);
+        NPie was = f->pie;
         memset(&f->pie, 0, sizeof f->pie);
-        memcpy(f->pie.counts, counts, sizeof counts);
+        memcpy(f->pie.counts, was.counts, sizeof was.counts);
+        memcpy(f->pie.overruns, was.overruns, sizeof was.overruns);
         break;
     }
     case OP_EP_READ: r = ep_read(c, EP(c, k), (uint32_t)b); break;
@@ -123,6 +123,7 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
     }
     case OP_ADC_STOP: adc_stop(c, (int)a); break;
     case OP_CLA_STOP: cla_stop(c, (int)a); break;
+    case OP_CLA_LONGEST: memset(f->cla.task_longest, 0, sizeof f->cla.task_longest); break;
     case OP_ADC_READ: r = adc_read(c, (uint32_t)a); break;
     case OP_ADC_WRITE: if (adc_write(c, (uint32_t)a, (uint32_t)b & M16) < 0) goto fail; break;
     case OP_ADC_RESET: adc_reset(c); fp_recalc(c); break;
@@ -135,15 +136,14 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
     case OP_CLA_IRQ: cla_peripheral_irq(c, (int)a, (int)b); break;
     case OP_CLA_RESET: {
         NCla *x = &f->cla;
-        uint64_t tc[9], ty[9], faults = x->faults;
-        int stopped = x->stopped;
-        memcpy(tc, x->task_counts, sizeof tc);
-        memcpy(ty, x->task_cycles, sizeof ty);
+        NCla was = *x;
         memset(x, 0, sizeof *x);
-        memcpy(x->task_counts, tc, sizeof tc);
-        memcpy(x->task_cycles, ty, sizeof ty);
-        x->faults = faults;
-        x->stopped = stopped;
+        memcpy(x->task_counts, was.task_counts, sizeof was.task_counts);
+        memcpy(x->task_cycles, was.task_cycles, sizeof was.task_cycles);
+        memcpy(x->task_longest, was.task_longest, sizeof was.task_longest);
+        memcpy(x->overruns, was.overruns, sizeof was.overruns);
+        x->faults = was.faults;
+        x->stopped = was.stopped;
         x->end_t = FP_NONE_T;
         x->last_unknown = -1;
         memset(&c->cla, 0, sizeof c->cla);
@@ -266,6 +266,19 @@ static PyObject *u16_list(const uint16_t *v, int n) {
     return l;
 }
 
+static PyObject *pie_counts(uint64_t n[13][9]) {
+    PyObject *d = PyDict_New();
+    if (!d) return NULL;
+    for (int g = 1; g <= 12; g++)
+        for (int y = 1; y <= 8; y++)
+            if (n[g][y]) {
+                PyObject *key = Py_BuildValue("(ii)", g, y), *v = PyLong_FromUnsignedLongLong(n[g][y]);
+                PyDict_SetItem(d, key, v);
+                Py_DECREF(key); Py_DECREF(v);
+            }
+    return d;
+}
+
 /* fp_state(core, what, k=0) -> dict: "pie", "ep" (ePWMk), "adc", "cla", "counts" */
 static PyObject *fp_state(PyObject *self, PyObject *args) {
     PyObject *core;
@@ -276,17 +289,10 @@ static PyObject *fp_state(PyObject *self, PyObject *args) {
     Fp *f = c->fp;
     if (!f) { PyErr_SetString(PyExc_RuntimeError, "native peripherals not enabled"); return NULL; }
     if (!strcmp(what, "pie")) {
-        PyObject *counts = PyDict_New();
-        for (int g = 1; g <= 12; g++)
-            for (int y = 1; y <= 8; y++)
-                if (f->pie.counts[g][y]) {
-                    PyObject *key = Py_BuildValue("(ii)", g, y), *v = PyLong_FromUnsignedLongLong(f->pie.counts[g][y]);
-                    PyDict_SetItem(counts, key, v);
-                    Py_DECREF(key); Py_DECREF(v);
-                }
+        PyObject *counts = pie_counts(f->pie.counts), *over = pie_counts(f->pie.overruns);
         PyObject *ier = u32_list(f->pie.ier, 13), *ifr = u32_list(f->pie.ifr, 13);
-        PyObject *d = Py_BuildValue("{sNsNsksksN}", "ier", ier, "ifr", ifr, "ack", (unsigned long)f->pie.ack,
-                                    "ctrl", (unsigned long)f->pie.ctrl, "counts", counts);
+        PyObject *d = Py_BuildValue("{sNsNsksksNsN}", "ier", ier, "ifr", ifr, "ack", (unsigned long)f->pie.ack,
+                                    "ctrl", (unsigned long)f->pie.ctrl, "counts", counts, "overruns", over);
         return d;
     }
     if (!strcmp(what, "ep")) {
@@ -306,17 +312,19 @@ static PyObject *fp_state(PyObject *self, PyObject *args) {
     }
     if (!strcmp(what, "adc")) {
         NAdc *d = &f->adc;
-        return Py_BuildValue("{sNsksksksisKsLsksN}", "result", u16_list(d->result, 16),
+        return Py_BuildValue("{sNsksksksisKsLsksNsN}", "result", u16_list(d->result, 16),
                              "pending", (unsigned long)d->pending, "intflg", (unsigned long)d->intflg,
                              "intovf", (unsigned long)d->intovf, "rr", d->rr,
                              "conversions", (unsigned long long)d->conversions, "busy_until", (long long)d->busy_until,
-                             "temp_raw", (unsigned long)d->temp_raw, "socctl", u16_list(d->socctl, 16));
+                             "temp_raw", (unsigned long)d->temp_raw, "socctl", u16_list(d->socctl, 16),
+                             "overruns", u64_list(d->overruns, 10));
     }
     if (!strcmp(what, "cla")) {
         NCla *a = &f->cla;
-        return Py_BuildValue("{sksksksksisNsNsKsLsN}", "mifr", (unsigned long)a->mifr, "miovf", (unsigned long)a->miovf,
+        return Py_BuildValue("{sksksksksisNsNsNsNsKsLsN}", "mifr", (unsigned long)a->mifr, "miovf", (unsigned long)a->miovf,
                              "mier", (unsigned long)a->mier, "mirun", (unsigned long)a->mirun, "running", a->running,
                              "task_counts", u64_list(a->task_counts, 9), "task_cycles", u64_list(a->task_cycles, 9),
+                             "task_longest", u64_list(a->task_longest, 9), "overruns", u64_list(a->overruns, 9),
                              "faults", (unsigned long long)a->faults, "last_unknown", (long long)a->last_unknown,
                              "regs", u16_list(a->regs, 0x80));
     }

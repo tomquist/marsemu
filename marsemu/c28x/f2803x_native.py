@@ -26,7 +26,7 @@ from .machine import C28xMachine, C28xPeripheral
 (OP_POLL, OP_NEXT, OP_PIE_RAISE, OP_PIE_READ, OP_PIE_WRITE, OP_EP_READ, OP_EP_WRITE, OP_EP_DUTY, OP_EP_TRIP,
  OP_EP_RESET, OP_EP_COUNTER, OP_EP_DIRECTION, OP_EP_PERIOD, OP_EP_FLAGS, OP_ADC_READ, OP_ADC_WRITE, OP_ADC_RESET,
  OP_ADC_TRIGGER, OP_ADC_TEMP, OP_CLA_READ, OP_CLA_WRITE, OP_CLA_FORCE, OP_CLA_IACK, OP_CLA_IRQ, OP_CLA_RESET,
- OP_TRACE, OP_PIE_RESET, OP_PIE_CLEAR, OP_EP_STOP, OP_ADC_STOP, OP_CLA_STOP) = range(1, 32)
+ OP_TRACE, OP_PIE_RESET, OP_PIE_CLEAR, OP_EP_STOP, OP_ADC_STOP, OP_CLA_STOP, OP_CLA_LONGEST) = range(1, 33)
 FP_PIE, FP_ADC, FP_CLA, FP_EPWM = 1, 2, 3, 4
 #: "no event" as the core reports it
 NONE_T = (1 << 63) - 1
@@ -72,6 +72,7 @@ class NativePie(f2803x_sys.Pie):
     ack = property(lambda self: self._st()["ack"])
     ctrl = property(lambda self: self._st()["ctrl"])
     counts = property(lambda self: self._st()["counts"])
+    overruns = property(lambda self: self._st()["overruns"])
 
     def reset(self):
         C28xPeripheral.reset(self)
@@ -184,6 +185,7 @@ class NativeAdc(f2803x_adc.Adc):
     conversions = property(lambda self: self._st()["conversions"])
     busy_until = property(lambda self: self._st()["busy_until"])
     socctl = property(lambda self: self._st()["socctl"])
+    overruns = property(lambda self: self._st()["overruns"])
 
     @property
     def source(self):
@@ -252,6 +254,8 @@ class NativeCla(Cla):
     running = property(lambda self: self._st()["running"] or None)
     task_counts = property(lambda self: self._st()["task_counts"])
     task_cycles = property(lambda self: self._st()["task_cycles"])
+    task_longest = property(lambda self: self._st()["task_longest"])
+    overruns = property(lambda self: self._st()["overruns"])
     faults = property(lambda self: self._st()["faults"])
 
     def reset(self):
@@ -273,6 +277,9 @@ class NativeCla(Cla):
 
     def force(self, bits: int) -> None:
         _fp().fp(self._core, OP_CLA_FORCE, bits)
+
+    def clear_longest(self) -> None:
+        _fp().fp(self._core, OP_CLA_LONGEST)
 
     def iack(self, value: int) -> None:
         _fp().fp(self._core, OP_CLA_IACK, value)
@@ -357,7 +364,7 @@ def accelerate_peripherals(m: C28xMachine) -> bool:
     fpm.fp_enable(core, routes)
     owner = _Owner(m)
     pie.__class__ = NativePie
-    for n in ("ier", "ifr", "ack", "ctrl", "counts"):
+    for n in ("ier", "ifr", "ack", "ctrl", "counts", "overruns"):
         pie.__dict__.pop(n, None)
     for k in range(1, 8):
         e = m.epwm[k]
@@ -374,14 +381,15 @@ def accelerate_peripherals(m: C28xMachine) -> bool:
     if adc._ev is not None:
         adc._ev.cancel()
     adc.__class__ = NativeAdc
-    for n in ("result", "pending", "intflg", "intovf", "rr", "conversions", "busy_until", "socctl", "temp_raw"):
+    for n in ("result", "pending", "intflg", "intovf", "rr", "conversions", "busy_until", "socctl", "temp_raw", "overruns"):
         adc.__dict__.pop(n, None)
     adc._core = core
     adc._owner = owner
     adc._source = src
     adc.int_listeners = _NotifyList(adc.int_listeners, owner.callbacks)
     cla.__class__ = NativeCla
-    for n in ("mifr", "miovf", "mier", "mirun", "running", "task_counts", "task_cycles", "faults"):
+    for n in ("mifr", "miovf", "mier", "mirun", "running", "task_counts", "task_cycles", "task_longest", "overruns",
+              "faults"):
         cla.__dict__.pop(n, None)
     cla._core = core
     pie._core = core
