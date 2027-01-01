@@ -385,6 +385,8 @@ class Nvic(Peripheral):
         elif a == 0xE000ED38:
             self.bfar = v
         elif a == 0xE000ED88:
+            if self.m0:
+                return
             self.cpacr = v & 0x00F00000                 # CP10 and CP11: the FPU
             self.arm_guard()
         elif a == 0xE000EF34:

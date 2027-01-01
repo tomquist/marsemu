@@ -17,10 +17,11 @@ import os
 from collections import deque
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from unicorn import UcError
+from unicorn import UC_ERR_READ_UNMAPPED, UcError
 
 from ..core.bus import Peripheral, UnknownPeripheral
 from ..core.machine import ALL_REGS
+from ..core.strict import CLOCK_MAPS
 
 log = logging.getLogger("emu.periph")
 
@@ -1079,7 +1080,10 @@ class Usart(Base):
             return False
         # the firmware may rely on the bootloader for more than the clock: nobody knows how that leaves the port
         rcc = self.m.bus.peripherals.get("RCC")
-        left = bool(getattr(rcc, "left_on", None)) and self.O_CR1 not in self.regs
+        left = False
+        if getattr(rcc, "left_on", None) and self.O_CR1 not in self.regs:
+            reg, bit = CLOCK_MAPS[rcc.PART].clocks[self.name]
+            left = bool(rcc.left_on.get(reg, 0) >> bit & 1)
         self.m.violation("uart", self.name + " tx", f"{self.name} sends " + (
             "without having set it up: that is up to the bootloader" if left else "with its transmitter off"), note=left)
         return True
@@ -1389,6 +1393,13 @@ class DmaChannel:
             return not self._bad_memory(addr)
         return True
 
+    def _read(self, addr: int, n: int) -> bytes:
+        """``n`` bytes of memory; UcError where the DMA reaches none."""
+        m = self.dma.m
+        if m.strict and m.is_ram(addr, n) and not m.is_ram(addr, n, dma=True):
+            raise UcError(UC_ERR_READ_UNMAPPED)
+        return m.read(addr, n)
+
     def _complete(self) -> None:
         """All items are transferred (not circular): on the N32 that also disables the channel."""
         self._waiting = False
@@ -1446,7 +1457,7 @@ class DmaChannel:
         size, step = self.msize(), self.msize() if self.cfg() & 0x80 else 0
         addr = self.maddr + self.pos * step
         try:
-            v = int.from_bytes(self.dma.m.read(addr, size), "little")
+            v = int.from_bytes(self._read(addr, size), "little")
         except UcError:
             if self._bad_memory(addr):
                 return None
@@ -1601,7 +1612,7 @@ class DmaChannel:
         else:
             k = n if inc else 1
             try:
-                items = struct.unpack(_PACK[size] % k, m.read(src, k * size))
+                items = struct.unpack(_PACK[size] % k, self._read(src, k * size))
             except UcError:
                 if self._bad_memory(src):
                     return
@@ -1679,9 +1690,9 @@ class DmaChannel:
         step = size if cfg & 0x80 else 0
         try:
             if step == 1:
-                data = self.dma.m.read(self.maddr + first, end - first)
+                data = self._read(self.maddr + first, end - first)
             else:
-                data = bytes(self.dma.m.read(self.maddr + i * step, 1)[0] for i in range(first, end))
+                data = bytes(self._read(self.maddr + i * step, 1)[0] for i in range(first, end))
         except UcError:
             if self._bad_memory(self.maddr):
                 return

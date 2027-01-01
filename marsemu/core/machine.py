@@ -234,8 +234,9 @@ class Machine:
     def is_ram(self, addr: int, size: int, dma: bool = False) -> bool:
         """Whether ``size`` bytes from ``addr`` are RAM that the board has (``dma``: and the DMA reaches)."""
         alias = self.sram_alias if self.alias_dma or not dma else None
-        return any(b <= addr and addr + size <= b + n
-                   for b, n in ((self.sram_base, self.sram_size), self.ext_ram or (0, 0), alias or (0, 0)))
+        zero = self.sram_size if self._at_zero_sram else 0
+        return any(b <= addr and addr + size <= b + n for b, n in (
+            (self.sram_base, self.sram_size), self.ext_ram or (0, 0), alias or (0, 0), (0, zero)))
 
     def violations(self) -> List[dict]:
         """What strict mode found (see :mod:`marsemu.core.strict`), oldest first: dicts with
@@ -270,6 +271,8 @@ class Machine:
         else:
             self.uc.mem_map_ptr(0, self.flash_size, UC_PROT_READ | UC_PROT_EXEC, ctypes.addressof(self.flash))
             self.nvic.vtor = self.boot_vtor
+        if self.guard:
+            self.guard.move(2, *((0, self.sram_size, self.sram) if sram else (0, self.flash_size, self.flash)))
 
     def load_flash(self, image: bytes, offset: int = 0) -> None:
         self._vectors.clear()
@@ -1214,6 +1217,7 @@ class Machine:
                 if self._early and self._early_pc and self.rr(PC) == self._early_pc[0]:
                     self._step_over_store(*self._early_pc)
                 self._early_pc = None
+                self._remap_zero()
                 if self._stop or self._reset_req or self._sleeping or self._locked:
                     return True
                 if self._skip:

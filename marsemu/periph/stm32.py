@@ -465,6 +465,7 @@ class FlashG4(Stm32Flash, n32.FlashChecks):
     def _check_store(self, off, size, value):
         if not self.m.strict:
             return super()._check_store(off, size, value)
+        # LOCK only protects CR: with PG left on, stores still program (RM0440, 3.3.5 and 3.3.7)
         cr, first = self.regs.get(self.CR, 0), self._first
         if not cr & self.PG:
             if not self._null_store(off, self.PGSERR):
@@ -1119,7 +1120,7 @@ class AdcV2(Base):
             self.regs[0x0C] = 1 << 31                   # JQDIS
         #: strict mode: when the voltage regulator is up (None: it is off), and whether it was calibrated
         self._supplied: Optional[int] = 0 if self.f0 else None
-        self._calibrated = False
+        self._calibrated, self._cal_end = False, 0
         for ev in (getattr(self, "_cal_ev", None), getattr(self, "_ready_ev", None)):
             if ev:
                 ev.cancel()
@@ -1171,6 +1172,10 @@ class AdcV2(Base):
             if why:
                 self._refuse(what, f"{what} {why}")
                 v &= ~bit
+            elif bit == 1 and self._calibrated and now < self._cal_end + 4 * m.clock.hz / hz:
+                # the calibration clears ADEN again; ST's HAL knows, and sets it until ADRDY is there
+                self._refuse("early", "enabled within 4 clocks of its calibration's end: it stays off", note=True)
+                v &= ~bit
             elif bit == 1:
                 if not self._calibrated:
                     self._refuse("uncalibrated", "enabled without a calibration: its results have an offset", note=True)
@@ -1187,7 +1192,7 @@ class AdcV2(Base):
         return v
 
     def _cal_done(self) -> None:
-        self._cal_ev, self._calibrated = None, True
+        self._cal_ev, self._calibrated, self._cal_end = None, True, self.m.now()
         self.regs[0x08] = self.regs.get(0x08, 0) & ~(1 << 31)
 
     def _ready(self) -> None:

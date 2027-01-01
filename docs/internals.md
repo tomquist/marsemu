@@ -50,7 +50,7 @@ uC/OS-III (Venus E Mini) and bare-metal loops run unmodified. Details that matte
   counter, looks at every instruction before it runs. One hook in place of two keeps the run time about
   where it was (strict mode takes a few percent more). It is optional like the C2000 accelerator: without it the two CCR
   traps and these checks of strict mode are missing (strict mode warns). Only code in the flash and the SRAM
-  at its main address is checked, not in external RAM or CCM RAM. Unicorn cannot stop inside an IT block: a fault there
+  at its main address, and what is at address 0, is checked, not in external RAM or CCM RAM. Unicorn cannot stop inside an IT block: a fault there
   is prepared by the hook, which keeps the registers, sends the block's loads and stores to an address without memory
   and takes the effect from its `MSR`s, and is taken with the registers put back, as if the block had stopped at the
   instruction. An access that a system register refuses to unprivileged code is taken back the same way.
@@ -328,7 +328,8 @@ ports and SPI follow the rules above; different are:
 * *dma*: a channel gets the requests that DMAMUX (G4) or the fixed table with `SYSCFG_CFGR1` (F0) lead to it. All but
   its enable and interrupt bits stays as it is while it is on. A serial block or ADC served at the pace of a timer is a note.
 * *adc*: the G4's needs its voltage regulator for 20 µs, then a clock of at most 60 MHz (F0: 14 MHz); it is ready, and its
-  calibration ends, after the datasheet's times. Enabled without a calibration is a note.
+  calibration ends, after the datasheet's times. Enabled without a calibration is a note,
+  and so is an enable within 4 clocks of its end, which the chip drops: ST's HAL tries again until the ADC is ready.
   Listed is a change of the sequence or sample times during conversions.
 * *I2C*: a start needs `PE`; `TIMINGR` is fixed while it is on and must not make more than 1 MHz.
 * *SPI*: data written while it is off or a slave wait in the transmit FIFO (a note), and leave once `SPE` and `MSTR` are set;

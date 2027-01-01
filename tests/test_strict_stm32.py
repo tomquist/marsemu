@@ -90,6 +90,61 @@ def test_the_sram_at_address_0_brings_its_vectors():
     assert m.nvic.vtor == m.boot_vtor and m.r32(0) == 0x20003000
 
 
+def remapped(code=SPIN, r0=0, r1=0):
+    """An F0 with a copy of its vectors in the SRAM, and the SysTick's there at 0x08000340."""
+    m = chip("f0", code, r0, r1)
+    clocks(m, 0x18)
+    m.load_flash(SPIN, 0x340)
+    m.write(0x20000000, m.read(0x08000000, 0x40))
+    m.w32(0x2000003C, 0x08000341)
+    return m
+
+
+def test_the_sram_at_address_0_is_ram():
+    m = remapped()
+    for on in (3, 0):
+        m.bus.write(0x40010000, on)
+        assert m.is_ram(0x3000, 0x20) is bool(on) and m.is_ram(0x20003000, 0x20)
+        assert not m.is_ram(0x4000, 4)
+
+
+def test_the_instructions_at_address_0_are_checked_where_they_are():
+    from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R0
+    for on, sram, flash in ((3, b"\x00\xbf", LDR), (3, LDR, b"\x00\xbf"), (0, b"\x00\xbf", LDR)):
+        m = remapped()
+        m.write(0x20000400, sram + SPIN)
+        m.load_flash(flash + SPIN, 0x400)
+        m.bus.write(0x40010000, 3)
+        m.bus.write(0x40010000, on)
+        m.rw(UC_ARM_REG_R0, 2)
+        m.rw(UC_ARM_REG_PC, 0x401)
+        m.run(cycles=50)
+        assert bool(m.fault) is ((sram if on else flash) == LDR)
+
+
+def test_an_interrupt_that_waits_takes_the_new_vectors():
+    from unicorn.arm_const import UC_ARM_REG_PRIMASK
+    code = with_regs(STR + b"\x62\xb6")                         # CFGR1 = 3; cpsie i
+    for waits in (True, False):
+        m = remapped(code, r0=0x40010000, r1=3)
+        m.install_unmask_exits(m.flash_bytes(), m.flash_base)
+        m.rw(UC_ARM_REG_PRIMASK, 1)
+        if waits:
+            m.nvic.set_pending(15)
+        m.run(cycles=100)
+        if not waits:
+            m.nvic.set_pending(15)
+            m.run(cycles=100)
+        assert m.pc == 0x08000340
+
+
+def test_a_cortex_m0_has_no_fpu_to_turn_on():
+    for soc in ("f0", "g4"):
+        m = chip(soc, with_regs(STR + b"\x00\xee\x10\x0a"), r0=0xE000ED88, r1=0xF << 20)       # vmov s0, r0
+        m.run(seconds=0.001)
+        assert bool(m.fault) is (soc == "f0") and m.bus.read(0xE000ED88) == (0 if soc == "f0" else 0xF << 20)
+
+
 # -- clocks and resets
 @pytest.mark.parametrize("soc, name, addr, en, bit", [
     ("g4", "USART1", 0x40013800, 0x60, 14), ("g4", "GPIOB", 0x48000404, 0x4C, 1), ("f0", "USART2", 0x40004408, 0x1C, 17),
@@ -334,6 +389,24 @@ def test_a_dma_channel_keeps_its_set_up_while_it_is_on():
     assert m.bus.read(0x4002000C) == 0 and "while the channel is on" in texts(m)[0]
 
 
+@pytest.mark.parametrize("ccm, ok", [(0x10000000, False), (0x20018000, True)])
+@pytest.mark.parametrize("to_uart", [True, False])
+def test_the_dma_reads_the_ccm_only_behind_the_sram(ccm, ok, to_uart):
+    m = g4()
+    m.w32(ccm, 0x44434241)
+    w = m.bus.write
+    w(0x4000440C, 1476)
+    w(0x40004408, 1 << 7)
+    w(0x40004400, 0xD)
+    w(0x40020800, 27)                                           # USART2_TX
+    w(0x40020010, 0x40004428 if to_uart else ccm)
+    w(0x40020014, ccm if to_uart else 0x20000000)
+    w(0x4002000C, 4)
+    w(0x40020008, 0x91 if to_uart else 0x40C1)
+    m.run(seconds=0.002)
+    assert bool(m.bus.read(0x40020000) & 8) is not ok and len(texts(m)) == (not ok)     # TEIF
+
+
 # -- ADC
 ADC1, CR = 0x50000000, 0x50000008
 
@@ -352,6 +425,25 @@ def test_an_adc_starts_in_the_order_of_the_manual():
     assert not m.bus.read(ADC1) & 1
     m.run(cycles=200)
     assert m.bus.read(ADC1) & 1 and texts(m, True) == []
+
+
+def test_an_adc_stays_off_if_it_is_enabled_right_after_its_calibration():
+    for cycles in (8, 16):                                      # 4 clocks of HCLK / 4
+        m = g4()
+        m.bus.write(0x50000308, 3 << 16)
+        m.bus.write(CR, 0)
+        m.bus.write(CR, 1 << 28)
+        m.run(cycles=170 * 21)
+        m.bus.write(CR, 1 << 31 | 1 << 28)
+        while m.bus.read(CR) >> 31:
+            m.run(cycles=1)
+        m.run(cycles=cycles)
+        m.bus.write(CR, 1 << 28 | 1)
+        assert m.bus.read(CR) & 1 == (cycles == 16) == (texts(m, True) == []) and texts(m) == []
+        m.run(cycles=8)
+        m.bus.write(CR, 1 << 28 | 1)                            # as the HAL: again until it is ready
+        m.run(cycles=200)
+        assert m.bus.read(ADC1) & 1
 
 
 @pytest.mark.parametrize("ccr, cr, text", [
@@ -612,6 +704,14 @@ def test_the_bootloader_of_the_venus_ce_leaves_usart1_on():
     m = emu.machine
     assert m.bus.read(RCC + 0x60) == 1 << 14 and [v["note"] for v in m.violations()] == [True]
     assert m.r32(0x08000000) == 0x20020000 and m.r32(0x08000004) == 0x08002A01
+
+
+def test_the_bootloader_excuses_only_the_port_it_leaves_on():
+    m = g4()
+    m.bus.get("RCC").left_on = {0x60: 1 << 14}
+    for tdr in (0x40013828, 0x40004428):                        # USART1, USART2
+        m.bus.write(tdr, 0x41)
+    assert [(v["text"].split()[0], v["note"]) for v in m.violations()] == [("USART1", True), ("USART2", False)]
 
 
 def test_a_power_board_is_as_strict_as_the_control_board():
