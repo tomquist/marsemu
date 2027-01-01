@@ -378,6 +378,8 @@ flowchart LR
   `mpptshow`, `dshow`, `powershow`, `canshow`, `prtshow` and more. The whole
   device runs it in a child process; on its own (`marsemu run`, or
   `Emulator` from Python) `--serve-uart LINA:PORT` reaches it.
+* **Strict mode**: on by default ([what it covers](internals.md#strict-mode-of-the-c2000)), also
+  in a whole Venus D or Jupiter C Plus, where its findings are listed under `mppt`.
 
 With 400 W and 300 W strings (open circuit 48 V, maximum at 39 V) the Venus
 D's MPPT starts within a few seconds of the control's first PV limit and
@@ -652,7 +654,8 @@ The HMI-1/2/5/6/9/350/500 run one TI TMS320F28035 that does everything, the
 power stage included: a C28x CPU at 60 MHz and its CLA, a floating-point
 coprocessor that runs the 50 kHz current loop. marsemu emulates both (`c28x`
 package: the CPU, the CLA, the F2803x peripherals and a native accelerator,
-see [internals](internals.md)) and models the board around them at the pins:
+see [internals](internals.md)) and models the board around them at the pins. What the chip refuses is
+refused here too ([strict mode](internals.md#strict-mode-of-the-c2000)):
 
 * **Grid**: 230 V 50 Hz (`--grid-v`, `--grid-hz`) on the differential ADC pair
   A6/B6, and its zero crossings on ECAP1, which the firmware times for

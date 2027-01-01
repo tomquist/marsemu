@@ -44,6 +44,11 @@ class C28x:
         self.code_hooks: Dict[int, Callable] = {}
         #: IACK #16bit: fn(value) (starts CLA tasks)
         self.iack_hook: Optional[Callable[[int], None]] = None
+        #: (first word, end, distance): memory seen at a second address
+        self.mirrors: tuple = ()
+        #: strict mode: whether there is code to fetch at an address; an illegal instruction: fn(pc, word)
+        self.fetchable: Optional[Callable[[int], bool]] = None
+        self.on_illegal: Optional[Callable[[int, int], None]] = None
         self.trace: Optional[Callable[[int, str], None]] = None
         self.insn_count = 0
         self._io_list: Optional[list] = None
@@ -82,6 +87,9 @@ class C28x:
         self.rpt_last = True
         self.bio = 0
         self.idle_wait = False
+        #: the CLA is the one that reads and writes; a half of a 32-bit access
+        self.in_cla = 0
+        self.w32 = 0
         self.halted: Optional[str] = None
         #: a fast-forwarded delay loop: the CPU waits at ``wait_pc`` for
         #: ``wait_left`` cycles (interrupts still run meanwhile)
@@ -160,7 +168,10 @@ class C28x:
             p = self.io[a >> 6]
             if hasattr(p, "read32"):
                 return p.read32(a) & M32
-            return (p.read16(a) & M16) | ((p.read16(a + 1) & M16) << 16)
+            self.w32 = 1
+            v = (p.read16(a) & M16) | ((p.read16(a + 1) & M16) << 16)
+            self.w32 = 0
+            return v
         m = self.mem
         return m[a] | (m[a + 1] << 16)
 
@@ -176,8 +187,10 @@ class C28x:
             if hasattr(p, "write32"):
                 p.write32(a, v & M32)
             else:
+                self.w32 = 1
                 p.write16(a, v & M16)
                 p.write16(a + 1, (v >> 16) & M16)
+                self.w32 = 0
         else:
             self.wr16(a, v & M16)
             self.wr16(a + 1, (v >> 16) & M16)
@@ -204,7 +217,13 @@ class C28x:
 
     # ----------------------------------------------------------------- decode
     def decode(self, pc: int) -> Insn:
-        w1 = self.mem[pc]
+        for lo, hi, dist in self.mirrors:
+            if lo <= pc < hi:           # goes on at the first address
+                def to_first(c, at=pc - dist):
+                    c.pc = at
+                ins = self.icache[pc] = Insn(pc, 1, to_first, f"(the memory at 0x{pc - dist:06x})", flow="mirror")
+                return ins
+        w1 = self.mem[pc] if self.fetchable is None or self.fetchable(pc) else 0
         w2 = self.mem[(pc + 1) & M22]
         m = match(w1, w2)
         if m is None or (w1 in (0x0000, 0xFFFF)):
@@ -212,11 +231,12 @@ class C28x:
         else:
             k, f, size, syn = m
             text = render(k, f, syn, pc, size)
+            flow = None
             try:
                 fn = build(k, f, pc, size)
             except Unimplemented as e:
-                fn = self._unimpl_fn(pc, text, str(e))
-            ins = Insn(pc, size, fn, text, repeatable=k in REPEATABLE, key=k)
+                fn, flow = self._unimpl_fn(pc, text, str(e)), "unimpl"
+            ins = Insn(pc, size, fn, text, flow, repeatable=k in REPEATABLE, key=k)
         hook = self.code_hooks.get(pc)
         if hook is not None:
             inner = ins.fn
@@ -243,15 +263,19 @@ class C28x:
 
     def _illegal_fn(self, pc, w):
         def fn(c):
-            log.error("illegal instruction 0x%04x at 0x%06x", w, pc)
             c.pc = pc
+            if self.on_illegal is not None:     # strict mode: the trap, as on the chip
+                self.on_illegal(pc, w)
+                c.enter(V_ILLEGAL, pc + 1)
+                return
+            log.error("illegal instruction 0x%04x at 0x%06x", w, pc)
             c.trap(V_ILLEGAL, pc + 1, False)
         return fn
 
     def _unimpl_fn(self, pc, text, why):
         def fn(c):
             c.pc = pc
-            raise CpuFault(f"unimplemented instruction at 0x{pc:06x}: {text} ({why})")
+            raise CpuFault(f"instruction not implemented by marsemu at 0x{pc:06x}: {text} ({why})")
         return fn
 
     def disasm(self, addr: int):
@@ -399,7 +423,7 @@ class C28x:
 REGISTERS = ("acc", "p", "xt", "pc", "rpc", "sp", "dp", "sxm", "ovm", "tc", "c", "z", "n", "v", "pm", "ovc",
              "intm", "dbgm", "page0", "vmap", "spa", "loop", "eallow", "idlestat", "amode", "objmode", "m0m1map",
              "xf", "arp", "ier", "ifr", "dbgier", "dbgstat", "rptc", "rpt_pending", "rpt_i", "rpt_last", "bio",
-             "idle_wait", "wait_pc", "wait_left", "insn_count")
+             "idle_wait", "wait_pc", "wait_left", "insn_count", "in_cla", "w32")
 _BOOLS = ("rpt_pending", "rpt_last", "idle_wait")
 
 
@@ -500,7 +524,9 @@ class AcceleratedC28x(C28x):
         w2 = self.mem[(pc + 1) & M22]
         m = match(w1, w2)
         flags = 0
-        if m is None or w1 in (0x0000, 0xFFFF):
+        if ins.flow in ("mirror", "unimpl"):
+            return (-1, ins.size, 0, 0, 0, 0, 0, 0, 0, 0, 8)
+        if ins.flow == "trap" or m is None:
             return (-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4)
         k, f, size, _ = m
         if ins.repeatable:

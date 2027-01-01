@@ -186,6 +186,46 @@ def test_rpt_add_accumulates():
     assert c.acc == 40 and c.xar[4] == 0x8804
 
 
+@pytest.mark.parametrize("op,xar2", [(0x5624, 100), (0x565A, 104), (0x5620, 96), (0x5677, 112), (0x5630, 88)])
+def test_norm_modifies_the_register_arp_points_to(op, xar2):
+    def setup(m):
+        m.cpu.acc, m.cpu.arp = 0x04000000, 2
+        m.cpu.xar[0], m.cpu.xar[2] = 0xFFFF0003, 100
+    c = run([0xF607, op], setup=setup)              # RPT #7 || NORM ACC,*...
+    assert c.acc == 0x40000000 and c.tc == 1 and c.z == 0 and c.xar[2] == xar2
+
+
+@pytest.mark.parametrize("op", [0x5624, 0x565A, 0xFF7A])
+def test_norm_of_zero_is_done(op):
+    c = run([0x0200, op])                           # MOVB ACC,#0 ; NORM
+    assert (c.tc, c.z, c.acc, c.xar[2]) == (1, 1, 0, 0)
+
+
+@pytest.mark.parametrize("op,xar2,arp", [
+    (0x560C, 5, 2), (0x560A, 6, 2), (0x560B, 4, 2), (0x560E, 8, 2), (0x560F, 2, 2),
+    (0x3E33, 5, 3), (0x3E3B, 6, 3), (0x3E43, 4, 3), (0x3E4B, 8, 3), (0x3E53, 2, 3)])
+@pytest.mark.parametrize("low", [0, 5])
+def test_xbanz(op, xar2, arp, low):
+    """It tests the low half before it changes the register.  (0x3F8000 is the RAM at 0x8000 again.)"""
+    def setup(m):
+        m.cpu.arp, m.cpu.xar[0], m.cpu.xar[2] = 2, 3, 0x10000 | low
+    c = run([op, 0x8003, 0x9A07], setup=setup)      # XBANZ over MOVB AL,#7
+    assert c.acc == (0 if low else 7)
+    assert c.xar[2] == 0x10000 + low + xar2 - 5 and c.arp == arp
+
+
+def test_the_c2xlp_calls_save_16_bits():
+    # XCALL 0x3F8006,*,ARP3 ; XB 0x3F8008,*,ARP5 ; NOP ; NOP ; MOVB AL,#9 ; XRETC UNC
+    sp = []
+
+    def setup(m):
+        m.cpu.mem[0x400:0x402] = __import__("array").array("H", (7, 7))
+        sp.append(m.cpu.sp)
+    c = run([0x3E6B, 0x8006, 0x3E75, 0x8008, 0x7700, 0x7700, 0x9A09, 0x56FF], setup=setup)
+    assert c.acc == 9 and c.arp == 5 and c.sp == sp[0]
+    assert list(c.mem[0x400:0x402]) == [0x8002, 7]
+
+
 def test_movb_byte_addressing():
     def setup(m):
         m.cpu.xar[4] = 0x8800

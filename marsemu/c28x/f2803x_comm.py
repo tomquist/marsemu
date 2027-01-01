@@ -64,7 +64,7 @@ class _Uart(C28xPeripheral):
             return
         b = self.rx_q.popleft()
         self.rx_total += 1
-        if self.rx_enabled():
+        if self.rx_enabled() and not self.stopped:
             if len(self.rx_fifo) >= self.rx_capacity():
                 self.overruns += 1
                 self.on_overrun()

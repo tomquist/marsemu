@@ -128,6 +128,8 @@ class Cla(C28xPeripheral):
     def __init__(self, m, name, base, size):
         super().__init__(m, name, base, size)
         self.cache: Dict[int, ClaInsn] = {}
+        #: strict mode: where an illegal opcode stopped the task
+        self._illegal: Optional[int] = None
         self.mr = [0, 0, 0, 0]
         self.mar = [0, 0]
         self.nf = self.zf = self.tf = self.luf = self.lvf = 0
@@ -159,11 +161,21 @@ class Cla(C28xPeripheral):
         self.mr = [0, 0, 0, 0]
         self.mar = [0, 0]
         self.nf = self.zf = self.tf = self.luf = self.lvf = 0
+        self.rndf32 = self.meallow = self.mrpc = self.mpc = 0
+        self._in_core = False
         self.mifr = self.miovf = self.mier = self.mirun = 0
         self.running = None
         if self._end_ev:
             self._end_ev.cancel()
         self._end_ev = None
+
+    def hold(self):
+        if self._end_ev:
+            self._end_ev.cancel()
+
+    def go_on(self, off):
+        if self._end_ev:
+            self._end_ev = self.m.clock.at(self._end_ev.when + off, self._task_end, "cla-end")
 
     # ------------------------------------------------------------- triggers
     def peripheral_irq(self, source: str, n: int) -> None:
@@ -181,6 +193,8 @@ class Cla(C28xPeripheral):
             self.force(1 << (n - 1))
 
     def force(self, bits: int) -> None:
+        if self.stopped:
+            return
         ov = self.mifr & bits
         self.miovf |= ov
         self.mifr |= bits & 0xFF
@@ -201,8 +215,24 @@ class Cla(C28xPeripheral):
         self.mifr &= ~bit
         self.mirun = bit
         self.running = task
-        cycles = self._run_task(task)
+        guard = self.m.guard
+        self._illegal = None
+        if guard is not None and not self.r(0x11) & 1:      # PROGE = 0: no program to fetch
+            self.faults += 1
+            self._illegal, cycles = PROG_BASE + (self.r(task - 1) & 0xFFF), 0
+        else:
+            cpu = self.m.cpu
+            w32, cpu.w32, cpu.in_cla = cpu.w32, 0, 1
+            try:
+                cycles = self._run_task(task)
+            finally:
+                cpu.w32, cpu.in_cla = w32, 0
         self.task_counts[task] += 1
+        if guard is not None and self._illegal is not None:
+            # it halts there, with MIRUN set, until it is reset; the PIE gets the task's interrupt (TRM 10.4.4)
+            guard.cla_illegal(self._illegal, task)
+            self.m.pie.raise_irq(11, task)
+            return
         self.task_cycles[task] += cycles
         pie = self.m.pie
         if not (pie.ier[11] >> (task - 1)) & 1 and not self.mifr & self.mier:
@@ -267,9 +297,16 @@ class Cla(C28xPeripheral):
             return
         if off == 0x10:   # MCTL
             if v & 1 or v & 2:   # HARDRESET / SOFTRESET
-                self.mier = 0
+                self.mier = self.mirun = 0
+                self.running = None         # either reset stops the task
+                if self._end_ev:
+                    self._end_ev.cancel()
+                    self._end_ev = None
                 if v & 1:
-                    self.mifr = self.miovf = 0
+                    self.reset()
+                    if self.m.guard is not None:
+                        self.m.guard.memcfg(0)
+                    return
             self.regs[0x10] = v & 0x4
             return
         if off == 0x11:
@@ -278,6 +315,8 @@ class Cla(C28xPeripheral):
         if off < 8:
             v &= 0xFFF
         super().write(off, v)
+        if off == 0x11 and self.m.guard is not None:
+            self.m.guard.memcfg(v)
 
     def mstf(self) -> int:
         return (self.lvf | self.luf << 1 | self.nf << 2 | self.zf << 3 | self.tf << 6 | self.rndf32 << 9
@@ -285,7 +324,7 @@ class Cla(C28xPeripheral):
 
     def set_mstf(self, v: int) -> None:
         self.lvf, self.luf, self.nf, self.zf = v & 1, v >> 1 & 1, v >> 2 & 1, v >> 3 & 1
-        self.tf, self.rndf32, self.meallow = v >> 6 & 1, v >> 9 & 1, v >> 11 & 1
+        self.tf, self.rndf32 = v >> 6 & 1, v >> 9 & 1       # (MEALLOW stays as it is)
         self.mrpc = (v >> 12) & 0xFFF
 
     # ------------------------------------------------------------ execution
@@ -296,19 +335,25 @@ class Cla(C28xPeripheral):
 
     def _ldf(self, a):
         a &= 0xFFFE
-        cpu = self.m.cpu
+        cpu = self.bus
         return b2f(cpu.rd16(a) | (cpu.rd16(a + 1) << 16))
 
     def _ldi(self, a):
         a &= 0xFFFE
-        cpu = self.m.cpu
+        cpu = self.bus
         return cpu.rd16(a) | (cpu.rd16(a + 1) << 16)
 
     def _st32(self, a, v):
         a &= 0xFFFE
-        cpu = self.m.cpu
+        cpu = self.bus
         cpu.wr16(a, v & 0xFFFF)
         cpu.wr16(a + 1, (v >> 16) & 0xFFFF)
+
+    @property
+    def bus(self):
+        """What the CLA's memory accesses go through: the CPU's memory map, or its own one in strict mode."""
+        g = self.m.guard
+        return self.m.cpu if g is None else g.bus
 
     def _run_task(self, task: int) -> int:
         """Run a task to MSTOP; returns the cycles it took."""
@@ -318,11 +363,13 @@ class Cla(C28xPeripheral):
             from . import _c28x
             if not self._in_core:
                 _c28x.cla_state(core, [tobits_(v) for v in self.mr], list(self.mar),
-                                [self.nf, self.zf, self.tf, self.luf, self.lvf, self.rndf32], self.mrpc)
+                                [self.nf, self.zf, self.tf, self.luf, self.lvf, self.rndf32, self.meallow],
+                                self.mrpc)
                 self._in_core = True
             steps, unknown = _c28x.cla_run(core, entry)
             if unknown >= 0:
                 self.faults += 1
+                self._illegal = unknown
                 log.error("CLA: unknown instruction at 0x%04x", unknown)
             return steps
         if self.jit:
@@ -330,14 +377,14 @@ class Cla(C28xPeripheral):
             if fn is None:
                 from .cla_jit import Compiler, Unsupported
                 try:
-                    fn = Compiler(self.m.cpu).compile(entry)
+                    fn = Compiler(self.bus).compile(entry)
                 except Unsupported as e:
                     log.warning("CLA task at 0x%04x is interpreted: %s", entry, e)
                     fn = False
                 self._compiled[entry] = fn
             if fn:
                 self._fallback_pc = None
-                cyc = fn(self, self.m.cpu)
+                cyc = fn(self, self.bus)
                 if self._fallback_pc is None:
                     return cyc
                 return cyc + self._interpret(self._fallback_pc)
@@ -349,13 +396,14 @@ class Cla(C28xPeripheral):
             from . import _c28x
             mr, mar, fl, mrpc = _c28x.cla_state(self.m.cpu._core)
             self.mr, self.mar = mr, mar
-            self.nf, self.zf, self.tf, self.luf, self.lvf, self.rndf32 = fl
+            self.nf, self.zf, self.tf, self.luf, self.lvf, self.rndf32, self.meallow = fl
             self.mrpc = mrpc
             self._in_core = False
 
     def _interpret(self, pc: int) -> int:
         self.sync_from_core()
-        cpu = self.m.cpu
+        cpu = self.bus
+        strict = self.m.guard is not None
         self.mr = [tobits_(v) for v in self.mr]
         hist = [self.flags()] * 4
         pending_mar: List[list] = []
@@ -370,6 +418,10 @@ class Cla(C28xPeripheral):
                     if p[0] <= 0:
                         self.mar[p[1]] = p[2]
                         pending_mar.remove(p)
+            if strict and pc > 0x9FFF:      # past the program RAM
+                self.faults += 1
+                self._illegal = pc
+                return steps
             ins = cache.get(pc)
             if ins is None:
                 ins = self._decode(pc)
@@ -378,6 +430,8 @@ class Cla(C28xPeripheral):
             self.mpc = (pc - PROG_BASE) & 0xFFF
             if ins.kind is None:
                 r = ins.fn(self, cpu)
+                if strict and self._illegal is not None:
+                    return steps
                 if r is not None:       # a MAR load: takes effect three instructions later
                     pending_mar.append([3, r[0], r[1]])
             elif ins.kind == "stop":
@@ -406,7 +460,7 @@ class Cla(C28xPeripheral):
                     continue
             pc += 2
         self.faults += 1
-        log.error("CLA task %d ran away (no MSTOP after %d instructions)", task, steps)
+        log.error("CLA task %s ran away (no MSTOP after %d instructions)", self.running, steps)
         return steps
 
     def flags(self):
@@ -690,6 +744,7 @@ def decode(msw: int, lsw: int, pc: int) -> ClaInsn:   # noqa: C901
 def _bad(msw, lsw, pc):
     def fn(c, cpu):
         c.faults += 1
+        c._illegal = pc
         log.error("CLA: unknown instruction 0x%04x%04x at 0x%04x", msw, lsw, pc)
     return fn
 

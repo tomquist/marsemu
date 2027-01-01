@@ -391,7 +391,7 @@ static int exec1(Core *c, Entry *e, uint32_t at) {
     case K_RPT_IMM: c->rptc = C; c->rpt_pending = 1; break;
     case K_RPT_LOC: c->rptc = rdl16(c, L); c->rpt_pending = 1; break;
     case K_NORM_XARN: case K_NORM_ACC_IND: { uint32_t x = c->acc;
-        if (x == 0) c->tc = 0;
+        if (x == 0) c->tc = 1;
         else if ((x >> 31) == ((x >> 30) & 1)) { c->acc = x << 1; c->tc = 0;
             if (e->key == K_NORM_XARN) c->xar[e->n] += e->B ? 1 : (uint32_t)-1; }
         else c->tc = 1;

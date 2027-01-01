@@ -245,9 +245,11 @@ class VenusD(VenusBoard):
                 self.sim.close()
                 raise
         if mppt is not None:
+            from ..emulator import board_kwargs
             from .mppt import firmware_mppt
             self.mppt = firmware_mppt(self.sim, self.bus, mppt, self.terminals, pv, parallel=self.parallel,
-                                      kwargs=mppt_kwargs)
+                                      kwargs=board_kwargs(kw.get("control_kwargs"),
+                                                          {"profile": "mppt", **(mppt_kwargs or {})}))
         else:
             self.mppt = self.bus.attach(MpptNode(self.sim, self.terminals, pv))
         self.dc_sources.append(self.mppt)

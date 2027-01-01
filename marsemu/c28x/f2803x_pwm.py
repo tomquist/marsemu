@@ -42,7 +42,17 @@ class Epwm(C28xPeripheral):
         #: called at every turning point: fn(epwm, "zero"|"prd")
         self.boundary_listeners: List[Callable] = []
         self._ev = None
+        #: no time-base clock (strict mode: PCLKCR0/1)
+        self.stopped = False
         self._reset_state()
+
+    def stop_clock(self, stopped: bool) -> None:
+        """The time-base clock goes off or on: the counter stands still meanwhile."""
+        if stopped == self.stopped:
+            return
+        ctr, d = self.counter(), self.direction()
+        self.stopped = stopped
+        self._restart(ctr, d)
 
     def _reset_state(self):
         self.prd = 0
@@ -80,7 +90,7 @@ class Epwm(C28xPeripheral):
         return (2 * hsp if hsp else 1) * (1 << clk)
 
     def mode(self) -> int:
-        return self.r(0x00) & 3
+        return FREEZE if self.stopped else self.r(0x00) & 3
 
     def counter(self) -> int:
         """TBCTR now."""
@@ -561,14 +571,17 @@ class Ecap(C28xPeripheral):
         self.ptr = 0
         self.flg = 0
 
+    def go_on(self, off):
+        self.start += off
+
     def tsctr(self) -> int:
-        return (self.m.clock.cycles - self.start) & 0xFFFFFFFF
+        return ((self._stop_t if self.stopped else self.m.clock.cycles) - self.start) & 0xFFFFFFFF
 
     def edge(self, rising: bool) -> None:
         """An edge on the capture input (ECAP1 pin).  Captured when it has the
         polarity the current capture stage waits for (CAPxPOL: 0 = rising)."""
         ctl2 = self.r(0x15)
-        if not ctl2 & 0x10 or ctl2 & 0x200:   # counter stopped, or APWM mode
+        if self.stopped or not ctl2 & 0x10 or ctl2 & 0x200:   # no clock, counter stopped, or APWM mode
             return
         ctl1 = self.r(0x14)
         evt = self.ptr + 1

@@ -80,6 +80,39 @@ BLOCKS = [
 ]
 
 
+class _Mirror:
+    """RAM at its second address."""
+
+    def __init__(self, cpu, distance: int):
+        self.cpu = cpu
+        self.distance = distance
+
+    def read16(self, a):
+        return self.cpu.mem[a - self.distance]
+
+    peek16 = read16
+
+    def write16(self, a, v):
+        self.cpu.wr16(a - self.distance, v)
+
+
+#: the boot ROM's handler of illegal instructions (where it is there is not documented)
+ITRAP_ISR = 0x3FF000
+
+
+def _boot_vectors(mem) -> None:
+    """The boot ROM's vector table, used until the firmware turns the PIE on:
+    each vector points to a branch in M0 (TRM table 2-1), the one of the
+    illegal instruction trap to a handler that turns the watchdog on and
+    waits for it (TRM 2.2.5)."""
+    for k in range(1, 32):
+        mem[0x3FFFC0 + 2 * k] = 0x40 + 2 * k
+    mem[0x3FFFC0 + 2 * 19] = ITRAP_ISR & 0xFFFF
+    mem[0x3FFFC1 + 2 * 19] = ITRAP_ISR >> 16
+    # EALLOW; MOVW DP,#0x1C0; MOV @0x29,#0x28 (WDCR); EDIS; SB $,UNC
+    mem[ITRAP_ISR:ITRAP_ISR + 7] = array("H", (0x7622, 0x761F, 0x01C0, 0x2829, 0x0028, 0x761A, 0x6F00))
+
+
 def build(m: C28xMachine, models: Optional[Dict[str, type]] = None) -> None:
     """Map memory and attach a peripheral (model or plain register file) for every block."""
     cpu = m.cpu
@@ -88,6 +121,8 @@ def build(m: C28xMachine, models: Optional[Dict[str, type]] = None) -> None:
     cpu.map(0x0D00, 0x0E00, RAM)        # PIE vector table
     cpu.map(0x1480, 0x1580, RAM)        # CLA message RAMs
     cpu.map(0x8000, 0xA000, RAM)        # L0-L3
+    cpu.map(0x3F8000, 0x3F8800, IO, _Mirror(cpu, 0x3F0000))      # L0 again
+    cpu.mirrors = ((0x3F8000, 0x3F8800, 0x3F0000),)
     cpu.map(FLASH_BASE, FLASH_END, ROM)
     cpu.map(OTP_BASE, OTP_END, ROM)
     cpu.map(BOOT_ROM, BOOT_ROM_END, ROM)
@@ -95,13 +130,15 @@ def build(m: C28xMachine, models: Optional[Dict[str, type]] = None) -> None:
     m.flash_size = FLASH_END - FLASH_BASE
     cpu.mem[FLASH_BASE:FLASH_END] = array("H", b"\xff\xff" * (FLASH_END - FLASH_BASE))
     # TI's Device_cal() in OTP trims the oscillators and the ADC; the trims
-    # change nothing here, so the routine just returns
-    cpu.mem[DEVICE_CAL:DEVICE_CAL + 3] = array("H", (0x7622, 0x761A, 0x0006))   # EALLOW; EDIS; LRETR
+    # change nothing here, so the routine just returns.  It leaves EALLOW as
+    # it is: the TRM's example sets it before the call and needs it after it
+    cpu.mem[DEVICE_CAL:DEVICE_CAL + 3] = array("H", (0x7700, 0x7700, 0x0006))   # NOP; NOP; LRETR
     # TI's OTP getters (DSP2803x_TempSensorConv.c / _OscComp.c): MOV @AL,#value; LRETR
     for addr, value in OTP_GETTERS.items():
         cpu.mem[addr:addr + 3] = array("H", (0x28A9, value & 0xFFFF, 0x0006))
     from . import iqmath
     iqmath.install(cpu.mem)
+    _boot_vectors(cpu.mem)
     from . import f2803x_sys as sysp
     from . import f2803x_adc as adcp
     from . import f2803x_comm as comm
@@ -109,7 +146,8 @@ def build(m: C28xMachine, models: Optional[Dict[str, type]] = None) -> None:
     from .f2803x_can import ECan
     from . import f2803x_pwm as pwm
     m.gpio = sysp.GpioPorts(m)
-    std = {"SYSCTRL": sysp.SysCtrl, "PIE": sysp.Pie, "CPUTIMER": sysp.CpuTimers, "GPIOCTRL": sysp.GpioCtrl,
+    std = {"SYSCTRL": sysp.SysCtrl, "FLASH": sysp.Flash, "PIE": sysp.Pie, "CPUTIMER": sysp.CpuTimers,
+           "GPIOCTRL": sysp.GpioCtrl,
            "GPIODAT": sysp.GpioData, "ADC": adcp.Adc, "ADCRESULT": adcp.AdcResult, "COMP1": adcp.Comparator,
            "COMP2": adcp.Comparator, "COMP3": adcp.Comparator, "SCIA": comm.Sci, "LINA": comm.Lin,
            "I2CA": comm.I2c, "CLA1": Cla, "ECAP1": pwm.Ecap,

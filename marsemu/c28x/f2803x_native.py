@@ -26,7 +26,7 @@ from .machine import C28xMachine, C28xPeripheral
 (OP_POLL, OP_NEXT, OP_PIE_RAISE, OP_PIE_READ, OP_PIE_WRITE, OP_EP_READ, OP_EP_WRITE, OP_EP_DUTY, OP_EP_TRIP,
  OP_EP_RESET, OP_EP_COUNTER, OP_EP_DIRECTION, OP_EP_PERIOD, OP_EP_FLAGS, OP_ADC_READ, OP_ADC_WRITE, OP_ADC_RESET,
  OP_ADC_TRIGGER, OP_ADC_TEMP, OP_CLA_READ, OP_CLA_WRITE, OP_CLA_FORCE, OP_CLA_IACK, OP_CLA_IRQ, OP_CLA_RESET,
- OP_TRACE, OP_PIE_RESET, OP_PIE_CLEAR) = range(1, 29)
+ OP_TRACE, OP_PIE_RESET, OP_PIE_CLEAR, OP_EP_STOP, OP_ADC_STOP, OP_CLA_STOP) = range(1, 32)
 FP_PIE, FP_ADC, FP_CLA, FP_EPWM = 1, 2, 3, 4
 #: "no event" as the core reports it
 NONE_T = (1 << 63) - 1
@@ -129,7 +129,11 @@ class NativeEpwm(f2803x_pwm.Epwm):
         pass
 
     def mode(self):
-        return self.r(0x00) & 3
+        return f2803x_pwm.FREEZE if self.stopped else self.r(0x00) & 3
+
+    def stop_clock(self, stopped: bool) -> None:
+        self.stopped = stopped
+        _fp().fp(self._core, OP_EP_STOP, self.index, int(stopped))
 
     def counter(self):
         return _fp().fp(self._core, OP_EP_COUNTER, self.index)
@@ -216,6 +220,10 @@ class NativeAdc(f2803x_adc.Adc):
         C28xPeripheral.reset(self)
         _fp().fp(self._core, OP_ADC_RESET)
 
+    def stop_clock(self, stopped: bool) -> None:
+        self.stopped = stopped
+        _fp().fp(self._core, OP_ADC_STOP, int(stopped))
+
     def trigger(self, src: int) -> None:
         _fp().fp(self._core, OP_ADC_TRIGGER, src)
 
@@ -253,11 +261,15 @@ class NativeCla(Cla):
         _fp().fp(self._core, OP_CLA_RESET)
         self._in_core = True
 
+    def stop_clock(self, stopped: bool) -> None:
+        self.stopped = stopped
+        _fp().fp(self._core, OP_CLA_STOP, int(stopped))
+
     def sync_from_core(self) -> None:
         mr, mar, fl, mrpc = _fp().cla_state(self._core)
         self.__dict__.update(mr=mr, mar=mar, mrpc=mrpc)
         (self.__dict__["nf"], self.__dict__["zf"], self.__dict__["tf"], self.__dict__["luf"], self.__dict__["lvf"],
-         self.__dict__["rndf32"]) = fl
+         self.__dict__["rndf32"], self.__dict__["meallow"]) = fl
 
     def force(self, bits: int) -> None:
         _fp().fp(self._core, OP_CLA_FORCE, bits)

@@ -339,7 +339,8 @@ class Jupiter:
             # the C Plus's MPPT board with its firmware (JPLS-8H 213/217), see plant/mppt.py
             from .mppt import firmware_mppt
             self.mppt = firmware_mppt(self.sim, self.bus, mppt, self.node, pv, parallel=parallel,
-                                      kwargs=mppt_kwargs)
+                                      kwargs=board_kwargs(control_kwargs,
+                                                          {"profile": "mppt", **(mppt_kwargs or {})}))
         else:
             self.mppt = self.bus.attach(JupiterMppt(self.sim, self.node, pv, version=206))
         self.bms = self.bms_emu = self.front = None

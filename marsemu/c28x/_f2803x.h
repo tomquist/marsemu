@@ -46,6 +46,7 @@ typedef struct {
     int64_t sync_mprd, sync_prd;
     uint32_t sync_phs, sync_ctl;
     int py_boundary, py_tz;     /* Python listeners to call */
+    int stopped;                /* no time-base clock (strict mode: PCLKCR0/1) */
 } NEpwm;
 
 typedef struct {
@@ -65,6 +66,9 @@ typedef struct {
     int neoc;
     uint64_t conversions;
     uint32_t temp_raw;
+    int stopped;                /* no clock (strict mode: PCLKCR0), since stop_t */
+    int64_t stop_t;
+    int64_t power_t;            /* when the analog circuits were powered up */
     int maps_valid;
     uint32_t trig_map[32];      /* TRIGSEL -> SOCs */
     uint16_t eoc_ints[16];      /* EOC i -> ADCINTn bits (bit n) */
@@ -85,6 +89,8 @@ typedef struct {
     int64_t end_t;
     uint64_t faults;
     int64_t last_unknown;
+    int stopped;                /* no clock (strict mode: PCLKCR3), since stop_t */
+    int64_t stop_t;
 } NCla;
 
 struct Fp {
@@ -109,9 +115,11 @@ static void fp_recalc(Core *c) {
     Fp *f = c->fp;
     int64_t n = FP_NONE_T;
     for (int k = 1; k <= 7; k++) if (f->ep[k].ev_t < n) n = f->ep[k].ev_t;
-    if (f->adc.conv_t < n) n = f->adc.conv_t;
-    for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < n) n = f->adc.eoc[i].t;
-    if (f->cla.end_t < n) n = f->cla.end_t;
+    if (!f->adc.stopped) {
+        if (f->adc.conv_t < n) n = f->adc.conv_t;
+        for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < n) n = f->adc.eoc[i].t;
+    }
+    if (!f->cla.stopped && f->cla.end_t < n) n = f->cla.end_t;
     f->next = n;
 }
 
@@ -135,6 +143,9 @@ static void pie_raise(Core *c, int g, int i) {
     pie_update(c, g);
 }
 
+/* a vector: in strict mode the CPU does not reach this RAM like other RAM */
+static inline uint32_t pie_ram(Core *c, uint32_t a) { return c->mem[a] | ((uint32_t)c->mem[a + 1] << 16); }
+
 static uint32_t pie_vector(Core *c, int k) {
     NPie *p = &c->fp->pie;
     if (!(p->ctrl & 1)) return rd32(c, 0x3FFFC0 + 2 * k);
@@ -146,11 +157,12 @@ static uint32_t pie_vector(Core *c, int k) {
             p->counts[k][y]++;
             uint32_t a = 0xD40 + ((k - 1) * 8 + y - 1) * 2;
             p->ctrl = (p->ctrl & 1) | (a & 0xFFFE);
-            return rd32(c, a);
+            return pie_ram(c, a);
         }
-        return rd32(c, 0xD40 + (k - 1) * 16);
+        if (c->attr) strict_cb(c, ST_VECTOR, k, 0, 0);
+        return pie_ram(c, 0xD40 + (uint32_t)(k - 1) * 16);
     }
-    return rd32(c, 0xD00 + 2 * k);
+    return pie_ram(c, 0xD00 + 2 * (uint32_t)k);
 }
 
 static uint32_t pie_read(Core *c, uint32_t off) {
@@ -172,6 +184,8 @@ static void pie_write(Core *c, uint32_t off, uint32_t v) {
     }
     uint32_t g = off / 2;
     if (g >= 1 && g <= 12) {
+        uint32_t old = off % 2 == 0 ? p->ier[g] : p->ifr[g];
+        if (c->attr && (old & ~v)) strict_cb(c, ST_PIE, (long)off, (long)old, (long)v);
         if (off % 2 == 0) p->ier[g] = v & 0xFF; else p->ifr[g] = v & 0xFF;
         pie_update(c, (int)g);
         return;
@@ -185,10 +199,21 @@ static void cla_dispatch(Core *c);
 
 static void cla_force(Core *c, uint32_t bits) {
     NCla *a = &c->fp->cla;
+    if (a->stopped) return;
     uint32_t ov = a->mifr & bits;
     a->miovf |= ov;
     a->mifr |= bits & 0xFF;
     cla_dispatch(c);
+}
+
+/* its clock goes off or on: it stands still meanwhile */
+static void cla_stop(Core *c, int stopped) {
+    NCla *a = &c->fp->cla;
+    if (a->stopped == stopped) return;
+    a->stopped = stopped;
+    if (stopped) a->stop_t = c->cycles;
+    else if (a->end_t != FP_NONE_T) a->end_t += c->cycles - a->stop_t;
+    fp_recalc(c);
 }
 
 static void cla_iack(Core *c, uint32_t v) {
@@ -231,8 +256,18 @@ static void cla_dispatch(Core *c) {
     a->running = task;
     long steps = 0, unknown = -1;
     uint32_t entry = 0x9000 + (a->regs[task - 1] & 0xFFF);
-    if (cla_exec(c, entry, &steps, &unknown) < 0) return;
-    if (unknown >= 0) { a->faults++; a->last_unknown = unknown; }
+    if (c->attr && !(a->regs[0x11] & 1)) unknown = (long)entry;       /* PROGE = 0: no program to fetch */
+    else if (cla_exec(c, entry, &steps, &unknown) < 0) return;
+    if (unknown >= 0) {
+        a->faults++; a->last_unknown = unknown;
+        if (c->attr) {
+            /* it halts there, with MIRUN set, until it is reset; the PIE gets the task's interrupt */
+            a->task_counts[task]++;
+            strict_cb(c, ST_CLA_ILLEGAL, unknown, task, 0);
+            pie_raise(c, 11, task);
+            return;
+        }
+    }
     a->task_counts[task]++;
     a->task_cycles[task] += (uint64_t)steps;
     if (!((c->fp->pie.ier[11] >> (task - 1)) & 1) && !(a->mifr & a->mier)) {
@@ -253,7 +288,7 @@ static uint32_t cla_read(Core *c, uint32_t off) {
     if (off == 0x28) return 0;
     if (off == 0x2A || off == 0x2B) return s->mar[off - 0x2A] & M16;
     if (off == 0x2E || off == 0x2F) {
-        uint32_t v = (uint32_t)(s->lvf | s->luf << 1 | s->nf << 2 | s->zf << 3 | s->tf << 6 | s->rndf32 << 9)
+        uint32_t v = (uint32_t)(s->lvf | s->luf << 1 | s->nf << 2 | s->zf << 3 | s->tf << 6 | s->rndf32 << 9 | s->meallow << 11)
                      | ((s->mrpc & 0xFFF) << 12);
         return off & 1 ? v >> 16 : v & M16;
     }
@@ -272,12 +307,25 @@ static void cla_write(Core *c, uint32_t off, uint32_t v) {
     if (off == 0x24) { a->miovf &= ~v; return; }
     if (off == 0x25) { a->mier = v & 0xFF; cla_dispatch(c); return; }
     if (off == 0x10) {
-        if (v & 3) { a->mier = 0; if (v & 1) a->mifr = a->miovf = 0; }
+        if (v & 3) {               /* either reset stops the task */
+            a->mier = a->mirun = 0;
+            a->running = 0;
+            a->end_t = FP_NONE_T;
+            fp_recalc(c);
+        }
+        if (v & 1) {
+            a->mifr = a->miovf = 0;
+            memset(a->regs, 0, sizeof a->regs);
+            memset(&c->cla, 0, sizeof c->cla);
+            if (c->attr) strict_cb(c, ST_MMEMCFG, 0, 0, 0);
+            return;
+        }
         a->regs[0x10] = v & 0x4;
         return;
     }
     if (off < 8) v &= 0xFFF;
     if (off < 0x80) a->regs[off] = (uint16_t)v;
+    if (off == 0x11 && c->attr) strict_cb(c, ST_MMEMCFG, (long)v, 0, 0);
 }
 
 /* ===================================================================== ADC */
@@ -324,6 +372,7 @@ static int adc_trigger(Core *c, int src) {
 
 static int adc_flag(Core *c, uint32_t bits) {
     NAdc *d = &c->fp->adc;
+    if (d->stopped) return 0;
     d->pending |= bits;
     if (d->conv_t == FP_NONE_T) {
         if (d->busy_until <= c->cycles) adc_convert(c);
@@ -332,9 +381,40 @@ static int adc_flag(Core *c, uint32_t bits) {
     return c->err ? -1 : 0;
 }
 
+/* its clock goes off or on: it stands still meanwhile */
+static void adc_stop(Core *c, int stopped) {
+    NAdc *d = &c->fp->adc;
+    if (d->stopped == stopped) return;
+    d->stopped = stopped;
+    if (stopped) d->stop_t = c->cycles;
+    else {
+        int64_t off = c->cycles - d->stop_t;
+        d->busy_until += off;
+        if (d->conv_t != FP_NONE_T) d->conv_t += off;
+        for (int i = 0; i < d->neoc; i++) d->eoc[i].t += off;
+    }
+    fp_recalc(c);
+}
+
+/* ACQPS values the TRM calls invalid (table 8-19): 0-5, 10h-14h, 1Dh-21h, 2Ah-2Eh, 37h-3Bh */
+#define ADC_BAD_ACQPS 0x0F807C03E01F003FULL
+
+/* strict mode: can the ADC convert at all? */
+static int adc_strict(Core *c) {
+    NAdc *d = &c->fp->adc;
+    if (!(d->regs[0] & 0x4000)) { strict_cb(c, ST_ADC, 0, 0, 0); return 0; }
+    if ((d->regs[0] & 0xE0) != 0xE0) strict_cb(c, ST_ADC, 1, d->regs[0], 0);
+    else if (c->cycles - d->power_t < c->ms) strict_cb(c, ST_ADC, 2, 0, 0);
+    for (int i = 0; i < 16; i++)
+        if ((d->pending >> i) & 1 && (ADC_BAD_ACQPS >> (d->socctl[i] & 0x3F)) & 1)
+            strict_cb(c, ST_ADC, 3, i, d->socctl[i] & 0x3F);
+    return 1;
+}
+
 static void adc_convert(Core *c) {
     NAdc *d = &c->fp->adc;
     d->conv_t = FP_NONE_T;
+    if (c->attr && !adc_strict(c)) return;
     int64_t t = 0;
     int div = (d->regs[1] & 1) ? 2 : 1;
     uint32_t ctl1 = d->regs[0];
@@ -455,7 +535,7 @@ static int adc_eoc(Core *c, NEoc *e) {
 
 static uint32_t adc_read(Core *c, uint32_t off) {
     NAdc *d = &c->fp->adc;
-    if (off == 0x0) return (d->regs[0] & 0x40FF) | 0x4000;
+    if (off == 0x0) return (d->regs[0] & 0x40FF) | (c->attr ? 0 : 0x4000);
     if (off == 0x4) return d->intflg;
     if (off == 0x6) return d->intovf;
     if (off == 0x18) return d->pending;
@@ -474,15 +554,19 @@ static void adc_reset(Core *c) {
     memset(d->socctl, 0, sizeof d->socctl);
     d->pending = d->intflg = d->intovf = 0;
     d->rr = 15;
-    d->regs[0x0] = 0x4000;
+    d->regs[0x0] = c->attr ? 0 : 0x4000;
     d->regs[0x4F] = 0x0003;
     d->conv_t = FP_NONE_T;
+    d->busy_until = 0;
+    d->neoc = 0;
+    d->stop_t = c->cycles;
 }
 
 static int adc_write(Core *c, uint32_t off, uint32_t v) {
     NAdc *d = &c->fp->adc;
     if (off == 0x0) {
         if (v & 0x8000) { adc_reset(c); fp_recalc(c); return 0; }
+        if ((v & 0xE0) == 0xE0 && (d->regs[0] & 0xE0) != 0xE0) d->power_t = c->cycles;
         d->regs[0] = (uint16_t)(v & 0x40FF);
         return 0;
     }
@@ -506,7 +590,7 @@ static int ep_div(NEpwm *e) {
     return (int)((hsp ? 2 * hsp : 1) * (1u << clk));
 }
 
-static inline int ep_mode(NEpwm *e) { return e->regs[0x00] & 3; }
+static inline int ep_mode(NEpwm *e) { return e->stopped ? EP_FREEZE : e->regs[0x00] & 3; }
 
 static int64_t ep_period_cycles(NEpwm *e) {
     int div = ep_div(e);
@@ -856,9 +940,9 @@ static int ep_write(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
 }
 
 static void ep_reset(Core *c, NEpwm *e) {
-    int idx = e->idx, pb = e->py_boundary, pt = e->py_tz;
+    int idx = e->idx, st = e->stopped, pb = e->py_boundary, pt = e->py_tz;
     memset(e, 0, sizeof *e);
-    e->idx = idx; e->py_boundary = pb; e->py_tz = pt;
+    e->idx = idx; e->stopped = st; e->py_boundary = pb; e->py_tz = pt;
     e->anchor_t = c->cycles;
     e->dir = 1;
     e->ev_t = FP_NONE_T;
@@ -869,6 +953,7 @@ static void ep_reset(Core *c, NEpwm *e) {
 static int fp_io_read(Core *c, uint32_t a, uint32_t *out) {
     Fp *f = c->fp;
     if (!f || a >= 0x8000 || f->trace) return 0;
+    if (c->attr && f->route[a >> 6] && !strict_ok(c, a, 0, 0)) { *out = 0; return 1; }
     switch (f->route[a >> 6]) {
     case 0: return 0;
     case FP_PIE: if (a < 0x0CE0) return 0; *out = pie_read(c, a - 0x0CE0); return 1;
@@ -885,13 +970,14 @@ static int fp_io_read(Core *c, uint32_t a, uint32_t *out) {
 static int fp_io_write(Core *c, uint32_t a, uint32_t v) {
     Fp *f = c->fp;
     if (!f || a >= 0x8000 || f->trace) return 0;
+    if (c->attr && f->route[a >> 6] && !strict_ok(c, a, 1, v)) return 1;
     switch (f->route[a >> 6]) {
     case 0: return 0;
     case FP_PIE: if (a < 0x0CE0) return 0; pie_write(c, a - 0x0CE0, v); return 1;
     case FP_ADC: if (adc_write(c, a - 0x7100, v) < 0) c->err = 1; return 1;
     case FP_CLA:
         if (a >= 0x1480) return 0;
-        if (c->eallow) cla_write(c, a - 0x1400, v);
+        if (c->eallow || c->attr) cla_write(c, a - 0x1400, v);
         return 1;
     default: {
         int k = f->route[a >> 6] - FP_EPWM + 1;
@@ -908,9 +994,11 @@ static int fp_due(Core *c) {
         /* the earliest first; on a tie: ePWMs, ADC EOCs, conversion, CLA end */
         int64_t best = FP_NONE_T; int what = -1;
         for (int k = 1; k <= 7; k++) if (f->ep[k].ev_t < best) { best = f->ep[k].ev_t; what = k; }
-        for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < best) { best = f->adc.eoc[i].t; what = 100 + i; }
-        if (f->adc.conv_t < best) { best = f->adc.conv_t; what = 200; }
-        if (f->cla.end_t < best) { best = f->cla.end_t; what = 300; }
+        if (!f->adc.stopped) {
+            for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < best) { best = f->adc.eoc[i].t; what = 100 + i; }
+            if (f->adc.conv_t < best) { best = f->adc.conv_t; what = 200; }
+        }
+        if (!f->cla.stopped && f->cla.end_t < best) { best = f->cla.end_t; what = 300; }
         if (what < 0 || best > c->cycles) { fp_recalc(c); break; }
         int was = c->spin ? c->spin->event : 0;
         if (c->spin) c->spin->event = 1;      /* what events read and write is not part of a pass */
