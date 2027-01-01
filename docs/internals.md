@@ -517,7 +517,8 @@ trip after `OK`. Either one wrong, and a B2500 loses its CT meter. An incoming
 MQTT message (`+QMTRECV`) waits until a command's reply has left the UART, as
 on the module: glued to the reply, the firmwares drop it. Datagrams wait in the
 same way. The gap (6 ms) and the reply times of the slow commands
-(`Fc41d.SLOW_REPLIES`, e.g. 36 ms for a publish) were measured with the module's own
+(`Fc41d.SLOW_REPLIES`, e.g. 36 ms for a publish,
+97 ms to delete or take a certificate) were measured with the module's own
 firmware on the emulated chip, not on a device. The network's response times are
 always the same unless `--latency-seed N` (`Emulator(latency_seed=N)`) varies them at
 random (the HTTP results and the built-in meter's answers; with `--fc41d-firmware` only

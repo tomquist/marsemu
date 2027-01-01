@@ -1059,6 +1059,23 @@ def test_no_scan_report_after_the_mcu_stopped_looking():
     assert b"OK" in u.rx and b"SCAN_NO_AP" not in u.rx
 
 
+def test_a_certificate_takes_the_module_as_long_as_its_flash():
+    """About 97 ms to delete one or to get ready for one, as the module's own firmware takes: an
+    MCU that is answered sooner sends its next certificate at another moment."""
+    m, f, u = module()
+    f.cfg.reply_ms = Fc41dConfig.reply_ms
+    for command, answer in ((b'AT+QSSLCERT="CA",0', b"OK"), (b'AT+QSSLCERT="CA",2,5', b"CONNECT")):
+        u.rx.clear()
+        f.on_tx(command + b"\r\n")
+        m.advance(0.090)
+        assert answer not in u.rx
+        m.advance(0.015)
+        assert answer in u.rx
+    f.on_tx(b"abcde")
+    m.advance(0.01)
+    assert f.certs["CA"] == b"abcde" and u.rx.endswith(b"abcdeOK\r\n")
+
+
 def test_a_phone_waits_until_the_device_advertises():
     m, f, u = module(ble_rx_mode="raw")
     f.ble_write(b"early")

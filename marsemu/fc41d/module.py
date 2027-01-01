@@ -673,7 +673,8 @@ class Fc41d(UartDevice):
     #: module's own firmware (FC41D 202512040635) on the emulated BK7231N, not on a device
     SLOW_REPLIES = {"QMTPUB": 36.0, "QBLENAME": 56.0, "QIOPEN": 8.5, "QBLEADVSTART": 8.5, "QMTSUB": 7.5,
                     "QMTCONN": 6.5, "QISEND": 5.5, "QHTTPGET": 5.5, "QMTOPEN": 5.0, "QWSCAN": 1330.0,
-                    "QBLEDEINIT": 199.0, "QSTAAPINFODEF": 113.0, "QSTAAPINFO": 13.0, "QSOFTAP": 1450.0}
+                    "QBLEDEINIT": 199.0, "QSTAAPINFODEF": 113.0, "QSTAAPINFO": 13.0, "QSOFTAP": 1450.0,
+                    "a certificate in its flash": 97.0}         # stored or deleted
 
     @contextmanager
     def _answering(self, name: str):
@@ -1220,7 +1221,8 @@ class Fc41d(UartDevice):
         op = int(args[1])
         if op == 0:
             self.certs.pop(kind, None)
-            self.ok()
+            with self._answering("a certificate in its flash"):
+                self.ok()
         elif op == 1:
             data = self.certs.get(kind)
             self.line(f'+QSSLCERT: "{kind}",{len(data or b"")}')
@@ -1229,7 +1231,8 @@ class Fc41d(UartDevice):
             self.ok()
         elif op == 2:
             n = int(args[2])
-            self.line("CONNECT", blank=True)
+            with self._answering("a certificate in its flash"):
+                self.line("CONNECT", blank=True)
 
             def got(data: bytes):
                 self.certs[kind] = data
