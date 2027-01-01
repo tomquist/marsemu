@@ -245,8 +245,8 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   baud rate that is 3.33 % (3.75 % with a whole divider) or more off the module's 115200 or the
   extension packs' 9600, 9 data bits or parity towards them, and a divider below 1 give garbage;
   a baud rate changed while the port is on is a note; bytes nobody reads
-  in time are lost (`strict_rx`; only a note while a flash operation holds the CPU
-  and before the firmware first turns on the receive interrupt or DMA, as shipped firmware loses some then), and so are those that arrive while the receiver is off.
+  in time are lost (`strict_rx`; only a note while a flash operation holds the CPU, as
+  shipped firmware loses some then), and so are those that arrive while the receiver is off.
 * *dma*: a channel moves nothing for a request that does not reach it, or while the
   UART's transmit requests are off; writes to a channel that is on are dropped (always on
   the N32G45x, listed here). Notes: a channel enabled again without a disable after
@@ -308,20 +308,25 @@ ports and SPI follow the rules above; different are:
   does not reach there; the F0 has 16 KB. `SYSCFG_CFGR1.MEM_MODE` of the F0 puts the SRAM at address 0 (always, not
   only in strict mode): its Cortex-M0 has no VTOR and finds its vectors there.
 * *Cortex-M0*: any unaligned word or halfword access is a fault.
-* *clocks*: the G4's limits are 150 MHz, 170 with the boost mode and 26 in the low voltage range, the
-  F0's 48 MHz. The PLL's oscillator has limits, too, and the flash needs its wait states. HCLK has to be the 170 or 48 MHz
-  marsemu runs at. Baud rates and timers follow the APB dividers and the clock selections in `RCC_CCIPR` and `CFGR3`.
+* *clocks*: the G4's limits are 150 MHz, 170 with the boost mode and 26 in the low voltage range (looked
+  at again when the range or the wait states change), the F0's 48 MHz. The PLL's oscillator has limits, too, and the
+  flash needs its wait states. HCLK has to be the 170 or 48 MHz marsemu runs at. Baud rates and timers follow the APB dividers and the clock selections in `RCC_CCIPR` and `CFGR3`.
 * *flash*: the G4 programs doublewords: two word stores in turn, the first of which waits for the second.
   Other stores, an erase with old error flags and one with other modes on set the error flags; a wrong key is a bus error.
   The F0 programs halfwords. A store through a null pointer, which the flash at address 0 refuses, is a
   note: the CAN driver of the G4 firmwares makes one at each start.
-* *serial ports*: baud rate, frame format, oversampling and FIFO mode change only while the port is off.
+  The one-time programmable area follows the same rules, but takes no second write to a doubleword, not even of 0.
+* *serial ports*: baud rate, frame format, oversampling and FIFO mode change only while the port is off. Lost bytes are a
+  note if they come before the firmware has turned on the receive interrupt or DMA, and it does so within 1 s: inverter
+  board 276 of the Venus E Mini takes 0.76 s, with the DC/DC board already sending.
 * *dma*: a channel gets the requests that DMAMUX (G4) or the fixed table with `SYSCFG_CFGR1` (F0) lead to it. All but
   its enable and interrupt bits stays as it is while it is on. A serial block or ADC served at the pace of a timer is a note.
 * *adc*: the G4's needs its voltage regulator for 20 µs, then a clock of at most 60 MHz (F0: 14 MHz); it is ready, and its
   calibration ends, after the datasheet's times. Enabled without a calibration is a note.
   Listed is a change of the sequence or sample times during conversions.
 * *I2C*: a start needs `PE`; `TIMINGR` is fixed while it is on and must not make more than 1 MHz.
+* *SPI*: data written while it is off or a slave wait in the transmit FIFO (a note), and leave once `SPE` and `MSTR` are set;
+  what does not fit is lost.
 * *fdcan*: its set-up needs `INIT` and `CCE`, and no frame is sent during it; it needs a kernel clock.
 
 Two things about the bootloader, which is not in the images, follow from what the firmwares do, and hold without strict
@@ -331,7 +336,8 @@ inverter boards 115 and 116 of the Venus D print a string from a null pointer at
 
 Not covered here: the G4's timers beyond what the N32's rules say, write protection and
 the option bytes' effects, the ECC, how the bit rate of the FDCAN fits the other nodes, the clock of the I2C against
-its set-up and hold times, comparators, operational amplifiers and DACs, and the HRTIM's faults.
+its set-up and hold times, the SPI's receive FIFO (one frame here) and data packing, comparators,
+operational amplifiers and DACs, and the HRTIM's faults.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)
 

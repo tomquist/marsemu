@@ -436,8 +436,12 @@ class FlashChecks(Base):
         ev.cancel()
         self.op, rnd = None, random.Random(seed)
         torn = bytes(b & m | a & ~m & 0xFF for b, a, m in zip(before, after, rnd.randbytes(len(before))))
-        ctypes.memmove(ctypes.addressof(self.m.flash) + off, torn, len(torn))
+        self._put(off, torn)
         return True
+
+    def _put(self, off: int, data: bytes) -> None:
+        """Change the flash's content at ``off``."""
+        ctypes.memmove(ctypes.addressof(self.m.flash) + off, data, len(data))
 
     #: status register and its programming and write protection error flags (vendor's n32g45x.h)
     SR, PGERR, WRPERR, EOP = 0x0C, 0x04, 0x10, 0x20
@@ -477,8 +481,9 @@ class FlashChecks(Base):
                             self.m.flash[start:off] + value.to_bytes(size, "little"))
         return refused
 
-    def takes_option(self, addr: int) -> bool:
-        """Strict mode: whether a store to ``addr``, in system memory, programs an option byte."""
+    def takes_option(self, addr: int, size: int, value: int) -> Optional[bool]:
+        """Strict mode: whether a store to ``addr``, in system memory, programs an option byte
+        (see :attr:`Machine.option_store`)."""
         return False
 
     def _writable(self, off: int, old: bytes, value: int) -> bool:
@@ -512,7 +517,7 @@ class FlashCtl(FlashChecks):
     PAGE = 0x800
     SMPSEL = 1 << 8
 
-    def takes_option(self, addr: int) -> bool:
+    def takes_option(self, addr: int, size: int, value: int) -> Optional[bool]:
         """With OPTPG and OPTWRE set (vendor's n32g45x.h)."""
         return 0x1FFFF800 <= addr < 0x1FFFF820 and self.regs.get(0x10, 0) & 0x210 == 0x210
 
@@ -901,8 +906,6 @@ class Usart(Base):
         self._tx_ev = self._tx_dma = self.dma_tx = None
         self._tx_prev, self._tx_first = [], 0
         self._cut, self._seen = False, 0
-        #: whether anything has fetched a received byte since the reset
-        self._fetched = False
         self._tx_hold.clear()
         self._polled = (0, None, 0, None, 0)
         self.rx.clear()
@@ -958,7 +961,6 @@ class Usart(Base):
     def read32(self, off):
         if off == self.O_RDR:
             v = self.regs.get(self.O_RDR, 0)
-            self._fetched = True
             # reading the data register clears RXNE; the error flags and IDLE only after a
             # read of the status register that showed them (F1-style parts)
             self._clr(self.RXNE | self._seen & 0x1F)
@@ -1170,22 +1172,16 @@ class Usart(Base):
         if dma is not None and dma.active() and (dma.ndtx or self.O_RDR != self.O_TDR):
             b = self.rx.popleft()
             dma.push(b)
-            self._fetched = True
             self.rx_total += 1
         else:
             unread = self.regs.get(self.O_STS, 0) & self.RXNE and not self.rx_fifo()
             if unread and not self._held:
                 self.rx_overruns += 1
                 if self.m.strict:
-                    # Shipped firmware loses bytes, too, while the CPU stands still for a flash operation, and at its start
-                    # between the set-up of the port and that of its receiver: the Venus E Mini's inverter board 276
-                    # waits 0.76 s then, with the DC/DC board already sending, and clears the overrun after that.
-                    flash = self.m.flash_held(self.byte_cycles())
-                    early = not (flash or self._fetched or self.regs.get(self.O_CR1, 0) & self.RXNE or
-                                 self.regs.get(self.O_CR3, 0) & self.CR3_DMAR)
-                    self.m.violation("uart", f"{self.name} overrun {flash} {early}", f"{self.name} lost received bytes that "
-                                     "were not read in time" + flash * ", during a flash operation" +
-                                     early * ", before the firmware began to receive", note=flash or early)
+                    # the CPU stood still for a flash operation: shipped firmware loses bytes that way too
+                    excuse = ", during a flash operation" if self.m.flash_held(self.byte_cycles()) else self._loss_excuse()
+                    self.m.violation("uart", f"{self.name} overrun{excuse}", f"{self.name} lost received bytes that "
+                                     "were not read in time" + excuse, note=bool(excuse))
             if self.regs.get(self.O_STS, 0) & self.RXNE and not (unread and self.strict_rx):
                 # previous byte not consumed: hold the line (flow control)
                 self._held = True
@@ -1206,6 +1202,10 @@ class Usart(Base):
                 self.idle_event.cancel()
             self.idle_event = self.m.clock.after(self.byte_cycles(), self._idle, self.name + "-idle")
         self.update_irq()
+
+    def _loss_excuse(self) -> str:
+        """Strict mode: why the loss of a byte is only a note, if it is."""
+        return ""
 
     def _idle(self) -> None:
         self.idle_event = None

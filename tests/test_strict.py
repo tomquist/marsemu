@@ -206,7 +206,7 @@ def test_bytes_for_a_receiver_that_is_off_are_lost_without_a_report():
 
 def test_unread_bytes_are_lost_and_reported():
     m = chip()
-    u = uart(m, cr1=0x2024)               # with its receive interrupt
+    u = uart(m, cr1=0x2004)
     u.inject(b"abc")
     m.run(seconds=0.01)
     assert u.regs[u.O_RDR] == ord("a") and not u.rx and kinds(m) == [("uart", False)]

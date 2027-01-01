@@ -127,6 +127,56 @@ def start_pll(m, n=85, ws=4, boost=True):
     m.run(seconds=0.0001)
 
 
+def test_the_f0_has_its_pll_divider_in_two_registers():
+    m = chip("f0")
+    m.bus.get("RCC").hse_hz = 16_000_000
+    w, r = m.bus.write, m.bus.read
+    w(RCC, 1 << 16 | 0x83)
+    m.run(seconds=0.003)
+    w(RCC + 0x2C, 1)                                            # HSE / 2
+    assert r(RCC + 4) == 1 << 17
+    cfg = 1 << 17 | 2 << 15 | 4 << 18                           # * 6
+    w(RCC + 4, cfg)
+    w(FLASH, 0x11)
+    w(RCC, 1 << 24 | 1 << 16 | 0x83)
+    m.run(seconds=0.001)
+    w(RCC + 4, cfg | 2)
+    m.run(seconds=0.6)
+    assert m.bus.get("RCC").clocks() == (48e6,) * 4 and texts(m) == []
+    m = chip("f0")
+    m.bus.write(RCC + 0x2C, 3)
+    m.bus.write(RCC + 4, 0)
+    assert m.bus.read(RCC + 0x2C) == 2
+
+
+@pytest.mark.parametrize("off, value, text", [
+    (PWR + 0x80, 0x100, "150 MHz"), (PWR, 0x400, "26 MHz"), (RCC + 0x38, 1 << 28, "150 MHz")])
+def test_the_voltage_range_can_not_drop_at_170_mhz(off, value, text):
+    m = chip()
+    start_pll(m)
+    m.bus.write(PWR, 0x200)
+    m.bus.write(PWR + 0x80, 0)
+    assert texts(m) == []
+    m.bus.write(off, value)
+    assert text in texts(m)[0]
+
+
+def test_the_f0_needs_its_wait_state():
+    m = chip("f0")
+    w = m.bus.write
+    w(RCC, 1 << 16 | 0x83)
+    m.run(seconds=0.003)
+    w(RCC + 4, 1 << 16 | 4 << 18)
+    w(FLASH, 0x11)
+    w(RCC, 1 << 24 | 1 << 16 | 0x83)
+    m.run(seconds=0.001)
+    w(RCC + 4, 1 << 16 | 4 << 18 | 2)
+    m.run(seconds=0.001)
+    assert m.bus.get("RCC").clocks()[0] == 48e6 and texts(m) == []
+    w(FLASH, 0x10)
+    assert texts(m) == ["0 flash wait states at 48 MHz: the chip needs 1 to read the flash correctly"]
+
+
 def test_the_g4_at_170_mhz():
     m = chip()
     start_pll(m)
@@ -164,6 +214,47 @@ def test_the_g4_refuses_other_stores(op, off, flag):
     m.bus.write(FLASH + 0x14, 1)
     m.run(seconds=0.001)
     assert m.r32(0x08001000 + off) == 0xFFFFFFFF and m.bus.read(FLASH + 0x10) == 1 << flag and len(texts(m)) == 1
+
+
+def test_the_otp_area_takes_a_doubleword_once():
+    two = b"\x01\x60\x41\x60"                                 # str r1, [r0]; str r1, [r0, #4]
+    for old, new in ((b"\xff" * 8, 0x11223344), (b"\xff" * 7 + b"\xfe", 0), (bytes(8), 0x11223344)):
+        m = chip(code=with_regs(two), r0=0x1FFF7008, r1=new)
+        assert m.read(0x1FFF7000, 0x400) == b"\xff" * 0x400
+        if old != b"\xff" * 8:
+            m.write(0x1FFF7008, old)
+        unlock(m)
+        m.bus.write(FLASH + 0x14, 1)
+        m.run(seconds=0.001)
+        blank = old == b"\xff" * 8
+        assert m.read(0x1FFF7008, 8) == (struct.pack("<2I", new, new) if blank else old)
+        assert m.bus.read(FLASH + 0x10) == (0 if blank else 1 << 3) and len(texts(m)) == (not blank)
+
+
+def test_the_otp_area_needs_the_program_bit_and_whole_doublewords():
+    for pg, op, flag in ((0, STR, 7), (1, STRH, 6)):
+        m = chip(code=with_regs(op), r0=0x1FFF7000, r1=0)
+        unlock(m)
+        m.bus.write(FLASH + 0x14, pg)
+        m.run(seconds=0.001)
+        assert m.r32(0x1FFF7000) == 0xFFFFFFFF and m.bus.read(FLASH + 0x10) == 1 << flag and len(texts(m)) == 1
+
+
+def test_a_power_cut_tears_the_otp_area_only():
+    m = chip(code=with_regs(b"\x01\x60\x41\x60"), r0=0x1FFF7000, r1=0)
+    unlock(m)
+    m.bus.write(FLASH + 0x14, 1)
+    before = m.flash_bytes()
+    m.run(seconds=20e-6)
+    assert m.bus.get("FLASH").tear() and m.flash_bytes() == before
+    assert m.read(0x1FFF7000, 8) not in (bytes(8), b"\xff" * 8)
+
+
+def test_the_f0_flash_works_without_flitfen():
+    m = chip("f0")
+    m.bus.write(RCC + 0x14, 4)                                  # AHBENR: the bit is for sleep mode
+    unlock(m)
+    assert not m.bus.get("FLASH").locked and texts(m, True) == []
 
 
 def test_the_f0_programs_halfwords():
@@ -276,12 +367,72 @@ def test_an_adc_that_can_not_start(ccr, cr, text):
     assert not m.bus.read(ADC1) & 1 and text in texts(m)[0]
 
 
+@pytest.mark.parametrize("off", [0x30, 0x34, 0x38, 0x3C])
+def test_the_sequence_stays_during_conversions(off):
+    m = g4()
+    adc = m.bus.get("ADC1")
+    adc.regs[8] = 1 << 28 | 5
+    m.bus.write(ADC1 + off, 1)
+    assert "changed while conversions run" in texts(m)[0]
+
+
 # -- I2C, SPI, RTC, FDCAN
-def test_i2c_and_spi_must_be_on():
+def test_i2c_must_be_on():
     m = g4()
     m.bus.write(0x40005404, 1 << 13 | 1 << 16 | 0xA0)
-    m.bus.write(0x4001300C, 1)
-    assert "CR1.PE" in texts(m)[0] and "SPE" in texts(m)[1]
+    assert "CR1.PE" in texts(m)[0]
+
+
+@pytest.mark.parametrize("sel, hz", [(0, 85e6), (1, 170e6), (2, 16e6)])
+def test_i2c4_has_its_clock_from_ccipr2(sel, hz):
+    m = g4()
+    m.bus.write(RCC + 0x5C, 2)
+    m.bus.write(RCC + 0x08, 4 << 8)                             # PCLK1 = HCLK / 2
+    m.bus.write(RCC + 0x88, 0x3 << 30)
+    m.bus.write(RCC + 0x9C, sel)
+    m.bus.write(0x40008410, 0x00300F38)
+    assert m.bus.get("I2C4").bus_hz() == pytest.approx(hz / (0x39 + 0x10))
+
+
+SPI, SPI_ON = 0x40013000, 0x344                                 # SSM, SSI, SPE, MSTR
+
+
+def spi(m):
+    class Dev:
+        got = []
+
+        def xfer(self, b):
+            self.got.append(b)
+            return b ^ 0xFF
+    d = m.bus.get("SPI1").device = Dev()
+    d.got = []
+    return d.got
+
+
+def test_spi_data_wait_in_the_fifo_until_it_is_on():
+    m = g4()
+    got = spi(m)
+    m.bus.write(SPI + 4, 0x700)                                 # 8 bits
+    m.bus.write(SPI, SPI_ON & ~0x40)
+    sr = []
+    for b in (1, 2, 3):
+        m.bus.write(SPI + 0xC, b)
+        sr.append(m.bus.read(SPI + 8))
+    assert sr == [2 | 1 << 11, 2 | 2 << 11, 3 << 11] and got == []          # TXE, FTLVL
+    assert texts(m) == [] and "wait in its FIFO" in texts(m, True)[0]
+    m.bus.write(SPI + 0xC, 4)
+    assert "more data than its FIFO holds" in texts(m)[0]
+    m.bus.write(SPI, SPI_ON)
+    assert got == [1, 2, 3] and m.bus.read(SPI + 8) == 3 and m.bus.read(SPI + 0xC) == 3 ^ 0xFF
+
+
+def test_an_spi_slave_may_load_its_answer():
+    m = g4()
+    got = spi(m)
+    m.bus.write(SPI + 4, 0xF00)                                 # 16 bits
+    m.bus.write(SPI, 0x40)
+    m.bus.write(SPI + 0xC, 0x1234)
+    assert got == [] and texts(m) == [] and m.bus.read(SPI + 8) == 2 | 2 << 11
 
 
 def test_nobody_acknowledges_an_address_without_a_device():
@@ -326,14 +477,66 @@ def test_shipped_boards_are_strict_by_default():
         assert Emulator(image(SPIN), profile=profile).machine.strict
 
 
-@pytest.mark.parametrize("irq", [0, 0x20])
-def test_bytes_lost_before_the_receiver_is_set_up_are_a_note(irq):
+def lost(m):
+    """Whether each report about a serial port is a note."""
+    return [v["note"] for v in m.violations() if v["kind"] == "uart"]
+
+
+def losing(irq=0):
     m = g4()
     m.bus.write(0x4000440C, 1476)
     m.bus.write(0x40004400, 0xD | irq)
     m.bus.get("USART2").inject(b"abc")
     m.run(seconds=0.001)
-    assert m.bus.read(0x4000441C) & 8 and [v["note"] for v in m.violations()] == [not irq]
+    return m
+
+
+@pytest.mark.parametrize("irq", [0, 0x20])
+def test_bytes_lost_before_the_receiver_is_set_up_are_a_note(irq):
+    m = losing(irq)
+    assert m.bus.read(0x4000441C) & 8 and lost(m) == [not irq]
+
+
+@pytest.mark.parametrize("off, value", [(0x00, 0x2D), (0x08, 0x40)])
+def test_a_firmware_that_begins_to_receive_loses_no_more(off, value):
+    m = losing()
+    m.bus.write(0x40004400 + off, value)
+    m.run(seconds=1.2)
+    assert lost(m) == [True]
+    m.bus.get("USART2").inject(b"abc")
+    m.run(seconds=0.001)
+    assert lost(m)[-1] is False
+
+
+def test_a_firmware_that_never_reads_its_uart_is_told():
+    m = losing()
+    m.run(seconds=1.0)
+    assert lost(m) == [False]
+    m = g4()                                                    # the same if the bytes come late
+    m.bus.write(0x4000440C, 1476)
+    m.bus.write(0x40004400, 0xD)
+    m.run(seconds=1.1)
+    m.bus.get("USART2").inject(b"abc")
+    m.run(seconds=0.001)
+    assert lost(m) == [False]
+
+
+def test_a_polling_receiver_has_no_excuse():
+    m = losing()
+    m.bus.read(0x40004424)
+    assert lost(m) == [False]
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_a_time_out_that_counts_in_ram_takes_its_time_without_a_clock(n):
+    """Waiting for a flag of a block without a clock: the counter is on the stack, r2 only a copy."""
+    # push {r1}; loop: ldr r3, [sp]; subs r2, r3, #1; str r2, [sp]; cmp r3, #0; beq out; ldr r3, [r0]; cmp r3, #0;
+    # beq loop; out: movs r4, #1
+    code = struct.pack("<10H", 0xB402, 0x9B00, 0x1E5A, 0x9200, 0x2B00, 0xD002, 0x6803, 0x2B00, 0xD0F7, 0x2401)
+    m = chip(code=with_regs(code), r0=0x4001381C, r1=n)
+    m.run(cycles=30 * n)
+    from unicorn.arm_const import UC_ARM_REG_R4
+    assert m.rr(UC_ARM_REG_R4) == 1
 
 
 def test_the_bootloader_of_the_venus_ce_leaves_usart1_on():

@@ -35,7 +35,6 @@ from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 from unicorn import UC_PROT_EXEC, UC_PROT_READ
 
 from .bus import Peripheral
-from .machine import ALL_REGS
 
 log = logging.getLogger("emu.strict")
 
@@ -99,15 +98,15 @@ def _g4() -> ClockMap:
 
 
 def _f0() -> ClockMap:
-    """STM32F070: RM0360, RCC_AHBENR, RCC_APB2ENR and RCC_APB1ENR."""
+    """STM32F070: RM0360, RCC_AHBENR, RCC_APB2ENR and RCC_APB1ENR.  Not the flash: FLITFEN counts in sleep mode only."""
     ahb, apb2, apb1 = 0x14, 0x18, 0x1C
     bits = {
-        ahb: dict(DMA1=0, FLASH=4, CRC=6, GPIOA=17, GPIOB=18, GPIOC=19, GPIOD=20, GPIOF=22),
+        ahb: dict(DMA1=0, CRC=6, GPIOA=17, GPIOB=18, GPIOC=19, GPIOD=20, GPIOF=22),
         apb2: dict(SYSCFG=0, ADC1=9, TIM1=11, SPI1=12, USART1=14, TIM15=16, TIM16=17, TIM17=18),
         apb1: dict(TIM3=1, TIM6=4, TIM7=5, TIM14=8, WWDG=11, SPI2=14, USART2=17, USART3=18, USART4=19, I2C1=21, I2C2=22,
                    PWR=28)}
     return ClockMap({n: (reg, b) for reg, blocks in bits.items() for n, b in blocks.items()},
-                    {ahb: 0x28, apb2: 0x0C, apb1: 0x10}, frozenset(("DMA1", "FLASH", "CRC")))
+                    {ahb: 0x28, apb2: 0x0C, apb1: 0x10}, frozenset(("DMA1", "CRC")))
 
 
 #: by the RCC model's ``PART``
@@ -121,8 +120,6 @@ class _ClockOff(Peripheral):
         super().__init__(p.m, p.name, p.base)
         self.p = p
         self.handled = True
-        #: the last read: when, offset, registers, (cycles, counter) of a turn
-        self._polled = (0, None, None, None)
 
     def reg_name(self, off):
         return self.p.reg_name(off)
@@ -134,26 +131,7 @@ class _ClockOff(Peripheral):
 
     def read(self, off, size):
         self._note("read", off)
-        self._wait(off)
         return 0
-
-    def _wait(self, off: int) -> None:
-        """Firmware that prints through a UART without a clock waits for each byte until its counter has
-        run out.  Only that counter changes, so the loop need not run (see :meth:`Machine.skip_loop`)."""
-        m = self.m
-        if not m.running or m.nvic.active:
-            return
-        now, regs = m.now(), m.rr_many(ALL_REGS)
-        t0, off0, regs0, step0 = self._polled
-        step = None
-        if off == off0 and now - t0 < 200:
-            diff = [i for i, r in enumerate(regs) if r != regs0[i]]
-            if len(diff) == 1 and regs0[diff[0]] - regs[diff[0]] == 1:
-                step = now - t0, diff[0]
-        if step and step == step0:
-            m.skip_loop(step[0], regs[step[1]] - 2, step[1])
-            step = None
-        self._polled = now, off, regs, step
 
     def write(self, off, size, value):
         self._note("written", off)

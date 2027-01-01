@@ -92,6 +92,8 @@ class RccG4(RccStm32):
                 v = v & 1 | (0 if v & 1 << 23 else old & 0xFE000000)
             v = self._ready_flags(off, old, v)
         self._store(off, old, v)
+        if off == 0x38 and v & ~old & 1 << 28 and self.m.strict:        # APB1RSTR1.PWRRST: no boost mode any more
+            self._check_clocks()
 
     # -- the clock tree
     def _pll_source(self) -> str:
@@ -168,7 +170,7 @@ class RccF0(RccStm32):
     """STM32F070 (RM0360, chapter 7): like the F1's, plus CFGR2, CFGR3 and CR2 (HSI14)."""
 
     PART = "stm32f0"
-    BDCR_NAME = "BDCR"
+    BDCR_NAME, CFG2 = "BDCR", 0x2C
     #: datasheet STM32F070, tables 31-36: HSE typical, PLL and LSI maximum
     START_US = {"HSE": 2000, "PLL": 200, "LSI": 85}
 
@@ -181,13 +183,18 @@ class RccF0(RccStm32):
             self.regs[off] = v
             return
         super().write32(off, v)
+        # RM0360, 7.4.2: CFGR.PLLXTPRE and bit 0 of CFGR2.PREDIV are the same bit
+        if off == self.CFG:
+            self.regs[self.CFG2] = self.regs.get(self.CFG2, 0) & ~1 | self.regs[off] >> 17 & 1
+        elif off == self.CFG2:
+            self.regs[self.CFG] = self.regs.get(self.CFG, 0) & ~(1 << 17) | (self.regs[off] & 1) << 17
 
     def _pll_source(self) -> str:
         return "HSE" if self.regs.get(self.CFG, 0) >> 15 & 3 == 2 else "HSI"
 
     def _pll_hz(self) -> float:
         cfg = self.regs.get(self.CFG, 0)
-        prediv = (self.regs.get(0x2C, 0) & 0xE | cfg >> 17 & 1) + 1         # its bit 0 is PLLXTPRE, too
+        prediv = (self.regs.get(self.CFG2, 0) & 0xF) + 1
         mul = min((cfg >> 18 & 0xF) + 2, 16)
         return {0: 4e6, 1: 8e6 / prediv, 2: self.hse_hz / prediv}.get(cfg >> 15 & 3, 0) * mul
 
@@ -205,7 +212,7 @@ class RccF0(RccStm32):
                 self._report("PLL factor or source changed while the PLL is on")
                 v = v & ~0x3F8000 | old & 0x3F8000
             return v
-        if off == 0x2C:
+        if off == self.CFG2:
             if self._on("PLL", ready=False) and (old ^ v) & 0xF:
                 self._report("PLL input divider changed while the PLL is on")
                 return old
@@ -220,7 +227,7 @@ class RccF0(RccStm32):
             self._report(f"HCLK is {hclk / 1e6:g} MHz, above its limit of 48 MHz")
         if self.regs.get(self.CFG, 0) >> 2 & 3 == 2 and sys < 16e6:
             self._report(f"the PLL makes {sys / 1e6:g} MHz: it can make 16 to 48 MHz")
-        self.m.bus.get("FLASH").check_latency(hclk, 24)
+        self.m.bus.get("FLASH").check_latency(hclk, FlashF0.STEP)
         self._judge_rate()
 
 
@@ -235,6 +242,11 @@ class PwrG4(Base):
         if off == 0x14:  # SR2: VOSF=0, REGLPF=0
             return 0
         return self.regs.get(off, 0)
+
+    def write32(self, off, v):
+        self.regs[off] = v
+        if off in (0x00, 0x80) and self.m.strict:       # another voltage range: the clocks may be too fast for it
+            self.m.bus.get("RCC")._check_clocks()
 
     def backup_open(self) -> bool:
         """The backup domain can be written (CR1.DBP)."""
@@ -290,6 +302,8 @@ class FlashF0(Stm32Flash, n32.FlashCtl):
     """Programs half-words; datasheet STM32F070, table 39 (no maximum given)."""
 
     UNIT, STORES, ZERO_OVER, SMPSEL = 2, (2,), True, 0
+    #: MHz per wait state
+    STEP = 24
     TIMES = {"program": (0.0535, 0.0535), "erase": (30.0, 30.0)}
     KEYR = 0x04
 
@@ -301,6 +315,8 @@ class FlashF0(Stm32Flash, n32.FlashCtl):
         super().write32(off, v)
         if off == self.KEYR:
             self._wrong_key()
+        elif off == 0x00 and self.m.strict:
+            self.check_latency(self.m.bus.get("RCC").clocks()[1], self.STEP)
 
     def _check_store(self, off, size, value):
         if self.m.strict and not self.regs.get(self.CR, 0) & self.PG and self._null_store(off, 0):
@@ -338,13 +354,25 @@ class FlashG4(Stm32Flash, n32.FlashChecks):
     def level(self):
         return {"FLASH": bool(self.regs.get(self.SR, 0) & 3)}
 
-    def takes_option(self, addr):
-        """The one-time programmable area."""
-        return 0x1FFF7000 <= addr < 0x1FFF7400 and bool(self.regs.get(self.CR, 0) & self.PG)
+    #: the one-time programmable area
+    OTP = range(0x1FFF7000, 0x1FFF7400)
+
+    def takes_option(self, addr, size, value):
+        """The one-time programmable area is programmed as the rest of the flash."""
+        if addr not in self.OTP:
+            return False
+        self._check_store(addr - self.m.flash_base, size, value)
+        return None
+
+    def _put(self, off, data):
+        if off < self.m.flash_size:
+            super()._put(off, data)
+        else:
+            self.m.write(self.m.flash_base + off, data)
 
     def _bank(self, off):
         """The other bank can be read meanwhile."""
-        lo = off - off % self.bank_size
+        lo = off - off % self.bank_size if off < self.m.flash_size else 0       # the OTP area is in bank 1
         return lo, lo + self.bank_size
 
     def _done(self) -> None:
@@ -457,12 +485,15 @@ class FlashG4(Stm32Flash, n32.FlashChecks):
             self._first = off, value
         else:
             self._first, start = None, off - 4
-            old, new = self.m.flash[start:start + 8], struct.pack("<2I", first[1], value)
-            if old.count(0xFF) != 8 and any(new):
-                self._refused("written without an erase", start)
+            otp = start >= self.m.flash_size
+            old = bytes(self.m.read(self.m.flash_base + start, 8))
+            new = struct.pack("<2I", first[1], value)
+            # RM0440, 3.3.1: a doubleword of the OTP area takes no second write, not even of 0
+            if old.count(0xFF) != 8 and (otp or any(new)):
+                self._refused("written a second time: it can be programmed once" if otp else "written without an erase", start)
                 self._error(self.PROGERR)
                 return True
-            ctypes.memmove(ctypes.addressof(self.m.flash) + start, new[:4], 4)
+            self._put(start, new if otp else new[:4])       # the rest is this store's
             for base in (self.m.flash_base, 0):
                 self.m.uc.ctl_remove_cache(base + start, base + start + 4)
             self._start("program", start, old, new)
@@ -595,6 +626,40 @@ class UsartV2(n32.Usart):
     #: oversampling, FIFO and driver enable times, CR2's stop bits and pin swap, the baud rate, the input divider
     FIXED = {0x00: 0x33FF9600, 0x04: 0xB000, 0x0C: 0xFFFFFFFF, 0x2C: 0xF}
 
+    #: How long after it has turned its port on a firmware may begin to receive, s.  The Venus E Mini's inverter
+    #: board 276 takes 0.76 s, with the DC/DC board already sending, and drops the overrun then.
+    START_S = 1.0
+
+    def reset(self):
+        super().reset()
+        #: when the receiver was turned on, and whether the firmware receives with an interrupt or DMA, or has read a byte
+        self._rx_since, self._receives = 0, False
+        self._stop_waiting()
+
+    def _stop_waiting(self) -> bool:
+        ev, self._start_ev = getattr(self, "_start_ev", None), None
+        if ev:
+            ev.cancel()
+        return bool(ev)
+
+    def _loss_excuse(self):
+        if self._receives:
+            return ""
+        end = self._rx_since + self.m.clock.ms_to_cycles(self.START_S * 1000)
+        if self.m.clock.cycles >= end:
+            return ""
+        if self._start_ev is None:
+            self._start_ev = self.m.clock.at(end, self._not_started, self.name + "-start")
+        return self.EARLY
+
+    EARLY = ", before the firmware began to receive"
+
+    def _not_started(self) -> None:
+        """Bytes were lost, and that was not just the start: a violation in place of the note."""
+        self._stop_waiting()
+        self.m.violation("uart", f"{self.name} overrun{self.EARLY}", f"{self.name} lost received bytes that were not read in "
+                         f"time: the firmware polls for them, or did not begin to receive within {self.START_S:g} s")
+
     def rx_fifo(self) -> bool:
         return bool(self.regs.get(self.O_CR1, 0) & (1 << 29))
 
@@ -619,6 +684,10 @@ class UsartV2(n32.Usart):
             c1 = self.regs.get(self.O_CR1, 0)
             v = (v & ~((1 << 21) | (1 << 22))) | ((c1 & 8) << 18) | ((c1 & 4) << 20)
             return v
+        if off == self.O_RDR and self.regs.get(self.O_STS, 0) & self.RXNE:
+            if self._start_ev is not None:          # a firmware that polls
+                self._not_started()
+            self._receives = True
         return super().read32(off)
 
     def write32(self, off, v):
@@ -638,7 +707,14 @@ class UsartV2(n32.Usart):
             self.m.violation("uart", f"{self.name} {off} on", f"{self.name} {self.reg_name(off)} changed while it is on: the "
                              "chip takes that only while it is off")
             v = v & ~fixed | old & fixed
+        if off == self.O_CR1 and v & 0x20 or off == self.O_CR3 and v & self.CR3_DMAR:
+            self._receives = True
+            self._stop_waiting()
+        was = self.rx_enabled()
         super().write32(off, v)
+        if self.rx_enabled() != was:
+            self._rx_since = self.m.clock.cycles
+            self._stop_waiting()
 
     def level(self):
         sts = self._fifo_flags(self.regs.get(self.O_STS, 0))
@@ -660,26 +736,62 @@ class UsartV2(n32.Usart):
 class SpiV2(n32.Spi):
     """The newer STM32 SPI: receive FIFO and other frame-size bits, so none of the N32's rules."""
     F1_RULES = False
+    #: size of the transmit FIFO, bytes
+    FIFO = 4
+
+    def reset(self):
+        super().reset()
+        #: strict mode: frames that wait in the transmit FIFO, as it is off or a slave
+        self._waiting: List[int] = []
 
     def _runs(self) -> bool:
         """Strict mode: whether it is on (SPE) and a master (MSTR); without there is no clock on the bus."""
-        if not self.m.strict or self.regs.get(0x00, 0) & 0x44 == 0x44:
-            return True
-        self.m.violation("spi", self.name + " off", f"{self.name} sends without SPE and MSTR set (CR1 = "
-                         f"0x{self.regs.get(0x00, 0):x})")
-        return False
+        return not self.m.strict or self.regs.get(0x00, 0) & 0x44 == 0x44
+
+    def _filled(self) -> int:
+        """How many bytes the transmit FIFO holds: a frame of more than 8 bits (CR2.DS) takes two."""
+        return len(self._waiting) * (2 if self.regs.get(0x04, 0) >> 8 & 0xF > 7 else 1)
+
+    def _wait(self, v: int) -> None:
+        """RM0440, 42.5.8 and 42.5.9: data written before the start wait in the transmit FIFO, which is full once it
+        is more than half full (TXE = 0)."""
+        me, cr1 = self.name, f"(CR1 = 0x{self.regs.get(0x00, 0):x})"
+        if self._filled() > self.FIFO // 2:
+            self.m.violation("spi", me + " full", f"{me} gets more data than its FIFO holds while SPE and MSTR are not both "
+                             f"set {cr1}: they are lost")
+            return
+        self.m.violation("spi", me + " off", f"{me} gets data while SPE and MSTR are not both set {cr1}: they wait in its "
+                         "FIFO", note=True)
+        self._waiting.append(v)
+        if self._filled() > self.FIFO // 2:
+            self.regs[0x08] &= ~2
+
+    def read32(self, off):
+        v = super().read32(off)
+        if off == 0x08 and self._waiting:
+            n = self._filled()
+            v = v & ~2 | (n <= self.FIFO // 2) << 1 | (1 if n == 1 else 2 if n == 2 else 3) << 11       # TXE, FTLVL
+        return v
 
     def write32(self, off, v):
         if off == 0x0C and not self._runs():
+            self._wait(v)
             return
         super().write32(off, v)
-        if off == 0x00 and v & 0x40 and self.dma_tx is not None:
-            self.dma_tx.request()
+        if off == 0x00 and self._runs():
+            waiting, self._waiting = self._waiting, []
+            for w in waiting:
+                super().write32(0x0C, w)
+            if waiting:
+                self.regs[0x08] |= 2
+                self.update_irq()
+            if v & 0x40 and self.dma_tx is not None:
+                self.dma_tx.request()
 
     def dma_from_memory(self, ch, data):
         self.dma_tx = ch
-        if self.m.strict and not self.regs.get(0x00, 0) & 0x40:
-            return None                     # no requests while it is off
+        if not self._runs():
+            return None                     # nothing leaves the FIFO, so there are no more requests
         return super().dma_from_memory(ch, data)
 
 
@@ -810,15 +922,16 @@ class I2cV2(Base):
     def _refuse(self, key: str, text: str, note: bool = False) -> None:
         self.m.violation("i2c", f"{self.name} {key}", f"{self.name}: {text}", note=note)
 
-    #: position of each I2C's clock selection in the G4's RCC_CCIPR
-    CCIPR_SHIFT = {"I2C1": 12, "I2C2": 14, "I2C3": 16}
+    #: each I2C's clock selection in the G4's RCC_CCIPR and CCIPR2: register, position
+    CLOCK_SEL = {"I2C1": (0x88, 12), "I2C2": (0x88, 14), "I2C3": (0x88, 16), "I2C4": (0x9C, 0)}
 
     def bus_hz(self) -> float:
         """Highest frequency of SCL by TIMINGR: without the rise times and what synchronises the pins."""
         rcc = self.m.bus.peripherals.get("RCC")
         clk = float(self.m.clock.hz)
         if isinstance(rcc, RccG4):
-            sel = rcc.regs.get(0x88, 0) >> self.CCIPR_SHIFT.get(self.name, 30) & 3 if self.name in self.CCIPR_SHIFT else 0
+            reg, shift = self.CLOCK_SEL[self.name]
+            sel = rcc.regs.get(reg, 0) >> shift & 3
             clk = 16e6 if sel == 2 else clk if sel == 1 else clk / rcc.apb_div(self.name)
         elif isinstance(rcc, RccF0) and self.name == "I2C1":
             clk = clk if rcc.regs.get(0x30, 0) & 1 << 4 else 8e6                # CFGR3.I2C1SW: SYSCLK, or HSI
@@ -1061,11 +1174,15 @@ class AdcV2(Base):
         if self.regs.get(0x08, 0) & 1:
             self.regs[0x00] = self.regs.get(0x00, 0) | 1
 
+    #: registers that only change while ADSTART = 0: the G4's CFGR, CFGR2, SMPR1, SMPR2, SQR1 to SQR4, and the F0's
+    #: CFGR1, CFGR2, SMPR, CHSELR
+    FIXED, FIXED_F0 = (0x0C, 0x10, 0x14, 0x18, 0x30, 0x34, 0x38, 0x3C), (0x0C, 0x10, 0x14, 0x28)
+
     def write32(self, off, v):
         if off == 0x00:  # ISR w1c
             self.regs[0x00] = self.regs.get(0x00, 0) & ~v
             return
-        if off in (0x0C, 0x10, 0x14, 0x18, 0x28 if self.f0 else 0x30, 0x34) and self.m.strict and \
+        if off in (self.FIXED_F0 if self.f0 else self.FIXED) and self.m.strict and \
                 self.regs.get(0x08, 0) & 4 and v != self.regs.get(off, 0):
             self._refuse(f"busy {off}", f"{self.reg_name(off)} changed while conversions run (CR.ADSTART): what that does "
                          "is not defined")
@@ -1762,6 +1879,7 @@ def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
     machine.alias_dma = False
     machine.lsi_hz = 32_000
     machine.map_ram(0x1FFF0000, 0x10000)
+    machine.write(FlashG4.OTP.start, b"\xff" * len(FlashG4.OTP))
     machine.write(0x1FFF75E0, flash_kb.to_bytes(2, "little"))
     machine.write(0x1FFF7590, uid[:12].ljust(12, b"\0"))
     n32._map_bitband(machine)

@@ -157,8 +157,9 @@ class Machine:
         self.sram_alias: Optional[tuple] = None
         #: whether the DMA reaches the SRAM there, too
         self.alias_dma = True
-        #: strict mode: called with the address of a store to system memory; True lets it through
-        self.option_store: Callable[[int], bool] = lambda addr: False
+        #: strict mode: called with address, size and value of a store to system memory; True lets it through,
+        #: None if that is done or refused already
+        self.option_store: Callable[[int, int, int], Optional[bool]] = lambda addr, size, value: False
         #: address of the last store to the flash or system memory
         self.store_addr = 0
         #: resets, faults, lock-ups, halts and first accesses to unmapped memory,
@@ -389,13 +390,14 @@ class Machine:
         def store(uc, _access, addr, size, value, _ud):
             self.store_addr = addr
             off = addr - self.flash_base if addr >= self.flash_base else addr
-            if off >= self.flash_size:
-                if self.option_store(addr):
-                    self.write(addr, (value & ((1 << 8 * size) - 1)).to_bytes(size, "little"))
-                    return True
-                self.violation("memory", f"rom {addr:x}", f"write to read-only memory at 0x{addr:08x}")
-                return True
             value &= (1 << 8 * size) - 1
+            if off >= self.flash_size:
+                took = self.option_store(addr, size, value)
+                if took:
+                    self.write(addr, value.to_bytes(size, "little"))
+                elif took is not None:
+                    self.violation("memory", f"rom {addr:x}", f"write to read-only memory at 0x{addr:08x}")
+                return True
             refused = fn(off, size, value)
             if refused is None and self.strict:
                 self._bus_error = addr
