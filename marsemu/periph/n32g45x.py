@@ -15,7 +15,7 @@ import logging
 import random
 import os
 from collections import deque
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from unicorn import UcError
 
@@ -772,6 +772,8 @@ class Exti(Base):
                 **{i: 40 for i in range(10, 16)}, 16: 1, 17: 41, 18: 42, 20: 3}
     #: a request stays until the firmware clears it in PEND
     LEVEL = True
+    #: lines that software can trigger (SWIE)
+    SW_LINES: Sequence[int] = range(21)
 
     def __init__(self, machine, name, base):
         super().__init__(machine, name, base, irqs={})
@@ -801,7 +803,7 @@ class Exti(Base):
         old, before = self.regs.get(off, 0), self._requests()
         self.regs[off] = v
         if off == 0x10:  # SWIE
-            for line in range(21):
+            for line in self.SW_LINES:
                 if v & ~old & (1 << line):
                     self.trigger(line)
         elif self.LEVEL and off == 0x00:
@@ -3651,6 +3653,8 @@ class Spi(Base):
             self._fetch_unread()
         if off == 0x04 and v & ~old & 2 and self.dma_tx is not None:
             self.dma_tx.request()
+        if off == 0x04:
+            self.update_irq()               # a flag that is up already
 
     def _off(self) -> None:
         self.m.violation("spi", self.name + " off", f"{self.name} sends without SPIEN and MSEL set (CTRL1 = "

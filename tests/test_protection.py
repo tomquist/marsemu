@@ -150,6 +150,14 @@ def test_a_fault_interrupts_when_enabled_and_a_reset_ends_everything():
     assert (common.read32(OENR), common.read32(ODSR), m.hrtim.outputs) == (0, 0, 0)
 
 
+def test_software_triggers_the_comparators_lines():
+    m = _g4()
+    exti = m.bus.get("EXTI")
+    exti.write32(0x00, 1 << 21 | 1 << 30 | 1 << 18)
+    exti.write32(0x10, 1 << 21 | 1 << 30 | 1 << 18)
+    assert exti.read32(0x14) == 1 << 21 | 1 << 30 and m.nvic.pending[16 + 64] and m.nvic.pending[16 + 65]
+
+
 def test_strict_mode_notes_what_is_not_modelled():
     m = _g4(strict=True)
     m.bus.get("COMP").write32(CSR1, 0x51)           # nothing on PA1

@@ -141,14 +141,11 @@ How exact the DMA, the ADC and the serial blocks are:
   byte the CPU wrote to leave runs only a few times: the CPU sleeps until then or until
   an interrupt, and a register that the loop counts down to a time-out gets what the
   skipped turns would have taken off.
-* **UART receive**: bytes arrive at the baud rate, but one that finds the
-  previous byte unread waits (as with flow control) instead of being lost, and so do
-  bytes that arrive while the receiver is off. `uart.rx_overruns` counts the
-  bytes that found the previous one unread, where a real unit would have lost data.
-  `uart.strict_rx = True` loses them and sets ORE; on the N32G45x that and IDLE are cleared by a read of
-  the status, then of the data;
-  bytes for a switched-off receiver still wait. With the FIFO mode of the newer
-  STM32 USARTs on, bytes always wait and aren't counted, as the 8-byte FIFO is
+* **UART receive**: bytes arrive at the baud rate. One that finds the previous byte unread is lost and
+  sets ORE, and so are, without an error, bytes that arrive while the receiver is off. With `--lenient` both wait
+  instead (as with flow control); `uart.strict_rx = True` then loses the unread ones only. `uart.rx_overruns` counts the
+  bytes that found the previous one unread. On the N32G45x ORE and IDLE are cleared by a read of
+  the status, then of the data. With the FIFO mode of the newer STM32 USARTs on, bytes always wait and aren't counted, as the 8-byte FIFO is
   not modelled.
 * **DAC** (N32G45x): the output (DATOx) follows the holding registers, or with a trigger enabled
   the software trigger; hardware triggers (taken as immediate), noise and triangle wave are not modelled.
@@ -617,10 +614,12 @@ in place of the factory, the app or the user is logged once, at info level (`-v`
 | MPPT models: reference voltage, on a Jupiter also PE voltage and temperature, are constants | the board | `--mppt` with its firmware |
 | Jupiter inverter model: power factor 1.00 and version 106, always | the board (it has no firmware here) | |
 
-A command that the firmware loses is sent again, as a user would do, but that is the firmware's failure and
-no help: each repeat is a **warning**, and so is a device that never answers. (Venus control 147 and 148 lose the first
-command after their subscription, C Plus 143 one that follows its meter poll.) A B2500's phase detection that
-fails is started again once, with a warning.
+The commands the firmwares are seen to lose are sent again, as a user would do, but that is the firmware's failure and
+no help: each repeat is a **warning**, and so is a device that never answers them. They are the mode of the Venus and
+Jupiter, the meter of the Jupiter and the Venus C/E, and the settings of the B2500 v2. (Venus control 147 and 148 lose the
+first command after their subscription, C Plus 143 and Venus C/E 154 one around their meter polls.) The meter of the Venus
+D, E 3.0 and A and the setup of the Venus E Mini and the B2500 v1 are sent once and not checked. A B2500's phase detection
+that fails is started again up to twice, each time with a warning.
 
 ## Repository layout
 

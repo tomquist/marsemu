@@ -90,3 +90,15 @@ def test_flyback_settles_on_the_iv_curve():
     fb.epwms = (_Pwm(0.0), _Pwm(0.0))
     fb.step(1.0, fb.conductance())
     assert fb.v == pytest.approx(49.0, abs=0.01) and fb.p == 0.0
+
+
+@pytest.mark.parametrize("option, code", [([], 3), (["--lenient"], 1)])
+def test_the_command_reports_what_the_chip_would_refuse(option, code, tmp_path, monkeypatch, capsys):
+    from marsemu import cli, emulator
+    monkeypatch.setattr(emulator, "detect", lambda image, path: emulator.PROFILES["hmi"])
+    image = tmp_path / "blank.bin"
+    image.write_bytes(b"\x01\x00" * 4096)
+    # without strict mode the CPU halts there
+    got = cli.main(["hmi", str(image), "--http-port", "0", "-t", "0.02", *option])
+    out = capsys.readouterr().out
+    assert got == code and ("strict: would not work on the device" in out) == (not option)

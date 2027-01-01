@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
-from ..debugopts import EventPrinter
+from ..debugopts import EventPrinter, add_strict_options, strict_options, strict_report
 from ..fc41d.options import add_network_options, network_config
 
 log = logging.getLogger("emu.hmi")
@@ -57,6 +57,7 @@ def add_parser(sub) -> None:
     v.add_argument("--broker", default="127.0.0.1:1883")
     v.add_argument("--broker-auth", help="user:password")
     add_network_options(v)
+    add_strict_options(v)
     v.add_argument("--status-every", type=float, default=5.0, help="print a status line every N virtual seconds")
     v.add_argument("--json-log", metavar="FILE", help='write the status lines (kind "status") and device events (MQTT, BLE, HTTP, AT with --at) as JSON lines')
     v.add_argument("-v", "--verbose", action="count", default=0)
@@ -130,7 +131,7 @@ def cmd_hmi(args) -> int:
               grid_v=args.grid_v, grid_hz=args.grid_hz, ambient_c=args.temp, realtime=args.realtime,
               control_kwargs={"network": net, "state_dir": args.state_dir, "external_module": args.module_serial,
                             "fc41d_firmware": args.fc41d_firmware,
-                            "fc41d": Fc41dConfig(**network_config(args))})
+                            "fc41d": Fc41dConfig(**network_config(args)), **strict_options(args)})
     e = dev.control
     forward_ports(e, args.module_port)
     if args.ble_port:
@@ -180,4 +181,5 @@ def cmd_hmi(args) -> int:
         dev.close()
         printer.close()
     print(f"{dev.time:.1f} virtual seconds in {time.time() - t0:.1f} s", flush=True)
-    return halt_exit_code(dev)
+    found = strict_report(e.machine, dev.sim)
+    return halt_exit_code(dev) or found

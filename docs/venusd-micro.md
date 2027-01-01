@@ -134,17 +134,19 @@ Comparators outside the MCU keep a trip in a latch (**code** and
 
 * A rising edge on PC2, PE7, PE10 or PA4 says what tripped.  The handler notes the
   kind and switches that interrupt off; it does **not** stop the PWM.
-* PB1 is low while the latch is set.  The 1 kHz task finds that up to 1 ms
-  later, stops the converters and reports the kind and 0x10 (hardware
-  protection) in the second error word: 0x01 bus over-voltage, 0x02 grid
-  over-current, 0x08 battery over-current.
+* PB1 is low while the latch is set.  The control loop's interrupt (28 kHz in the D,
+  30 kHz in the E 3.0) finds that and stops the converters, within 0.07 ms in seven trials.
+  The firmware reports the kind and 0x10 (hardware protection) in the second error
+  word: 0x01 bus over-voltage, 0x02 grid over-current, 0x08 battery over-current.
+  The control loop's interrupt goes before the pins' one: a trip that comes while it runs
+  is found before the kind is noted, and reported as 0x10 alone.
 * PB3 high resets the latch.  The firmware holds it high while it starts, and in
   standby, 60 s after the fault, from the time it finds PB1 low until PB1 is high
   again.  Then it starts the converters as after power-on.  A trip that comes in
   standby is reset within about a second and not reported.
 * The set-up of these pins is the same in Micro 115 (D) and 116, 117 and 1210 (E 3.0).
 
-As the firmware leaves the first millisecond to the hardware, the model
+As the firmware leaves that first time to the hardware, the model
 switches bridge and LLC off with the latch: that they are switched off by it, and
 both at once, is **inferred**, not seen in the image.  `override()` on the
 board (`--fault`, [interfaces](interfaces.md#faults)) raises a trip.  PA1

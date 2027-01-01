@@ -61,6 +61,7 @@ def test_a_venus_ce_gets_its_mode_after_the_meter_until_it_answers():
     assert _device(0.0, VenusCE, "cd=") == [meter, mode]
     assert _device(3.0, VenusCE, "cd=") == [meter, meter, mode]
     assert _device(1e9, VenusCE, "cd=") == [meter] * 4 + [mode] * 4
+    assert _device(1e9, VenusCE, "cd=", user="cd=2,md=1") == [meter, "cd=2,md=1"], "a mode chosen meanwhile counts"
 
 
 def _b2500(answer, user=None, lost=lambda sent: False, profile="b2500-v3", v1=False):

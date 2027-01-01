@@ -84,7 +84,11 @@ class HrtimUnit(Base):
     def level(self):
         isr = self.regs.get(0x04, 0)
         ier = self.regs.get(0x0C, 0)
-        return {n: bool(isr & ier & 0x7F) for n in self.irqs}
+        on = isr & ier & 0x7F
+        if self.key == "M" and self.hrtim:      # DLLRDY and BMPER have the master's interrupt
+            common = self.hrtim.common
+            on |= common.regs.get(common.ISR, 0) & common.regs.get(common.IER, 0) & 0x30000
+        return {n: bool(on) for n in self.irqs}
 
     def read32(self, off):
         if off == 0x10 and self.ev is not None:  # counter: position in the current period
@@ -185,7 +189,13 @@ class HrtimCommon(Base):
         self._cal = None
 
     def level(self):
-        return {n: bool(self.regs.get(self.ISR, 0) & self.regs.get(self.IER, 0)) for n in self.irqs}
+        # the faults only: RM0440, 28.3.22
+        return {n: bool(self.regs.get(self.ISR, 0) & self.regs.get(self.IER, 0) & 0x7F) for n in self.irqs}
+
+    def update_irq(self) -> None:
+        super().update_irq()
+        if self.hrtim:                          # the DLL's and the burst mode's requests
+            self.hrtim.units["M"].update_irq()
 
     def _calibrated(self) -> None:
         self._cal = None

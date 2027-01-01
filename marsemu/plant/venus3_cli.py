@@ -346,11 +346,12 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
     say = say or setup_log.info
     topics: List[str] = []
 
-    def send_until_answered(cmd: str, t: str, answer: str, tries: int = 4, then=lambda: None) -> None:
+    def send_until_answered(cmd: str, t: str, answer: str, tries: int = 4, then=lambda: None,
+                            chosen=()) -> None:
         """Send a command, again until the device answers it; ``then`` go on, at least 2 s after the first
         try.  Control 147 and 148 of the Venus lose one that arrives right after they subscribed, the
         Jupiter C Plus 143 and the Venus C/E 154 one around their meter polls.  The same command from
-        someone else is a later choice and counts."""
+        someone else is a later choice and counts, as does anything in ``chosen``: it ends the setup."""
         got: List[bool] = []
         own: List[bool] = []
         e.on("mqtt_message", lambda _t, p: not own and bytes(p).startswith(cmd.split(",")[0].encode() + b",")
@@ -358,7 +359,7 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
         e.on("mqtt_publish", lambda _t, p: bytes(p).startswith(answer.encode()) and got.append(True))
 
         def send(left: int) -> None:
-            if got:
+            if got or chosen:
                 return
             if not left:
                 lost(f"the device did not answer {cmd!r} ({tries} times); it may not be set up")
@@ -372,6 +373,8 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
 
         def wait(left: int) -> None:
             """``then`` comes once, within 2 s of the answer or 5 s after the last try."""
+            if chosen:
+                return
             if got or not left:
                 then()
             else:
@@ -480,8 +483,19 @@ def configure_self_consumption(device, ct_mac: str = DEFAULT_CT_MAC, say=None) -
         mode, meter_cd = ("1", 16) if isinstance(device, Jupiter) else ("0", 18)
         if getattr(device, "METER_BEFORE_MODE", False):
             # Venus C/E: setting the meter drops it back to manual mode, so the mode goes last
-            send_until_answered(f"cd={meter_cd},meter=3,mac={ct_mac}", t, f"cd={meter_cd},", then=lambda:
-                                send_until_answered(f"cd=2,md={mode}", t, f"cd=2,md={mode}"))
+            picked: List[bytes] = []                        # a mode someone else sets meanwhile
+
+            def other(_t, p) -> None:
+                if bytes(p).startswith(b"cd=2,") and not picked and not ours:
+                    picked.append(bytes(p))
+                    say("somebody set the mode: leaving the rest of the setup")
+            ours: List[bool] = []
+            e.on("mqtt_message", other)
+
+            def choose() -> None:
+                ours.append(True)                           # from here on send_until_answered looks
+                send_until_answered(f"cd=2,md={mode}", t, f"cd=2,md={mode}")
+            send_until_answered(f"cd={meter_cd},meter=3,mac={ct_mac}", t, f"cd={meter_cd},", then=choose, chosen=picked)
             return
         send_until_answered(f"cd=2,md={mode}", t, f"cd=2,md={mode}")
         meter = f"cd={meter_cd},meter=3,mac={ct_mac}"

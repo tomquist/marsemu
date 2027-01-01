@@ -435,6 +435,46 @@ def test_an_spi_slave_may_load_its_answer():
     assert got == [] and texts(m) == [] and m.bus.read(SPI + 8) == 2 | 2 << 11
 
 
+def test_the_calibration_interrupts_as_the_master_not_as_a_fault():
+    m = g4()
+    common = m.bus.get("HRTIM_Common")
+    common.write32(0x10, 1 << 16)
+    common.write32(0x4C, 1)
+    m.run(seconds=0.0001)
+    assert (m.nvic.pending[16 + 67], m.nvic.pending[16 + 73]) == (1, 0)
+
+
+@pytest.mark.parametrize("cr1", [0x40, 0x344])
+@pytest.mark.parametrize("n", [2, 8])
+def test_the_dma_fills_the_fifo_of_an_spi_slave(cr1, n):
+    m = g4()
+    got = spi(m)
+    w, dma = m.bus.write, 0x40020000
+    m.write(0x20001000, bytes(range(1, 9)))
+    w(SPI + 4, 0x702)                                           # 8 bits, TXDMAEN
+    w(SPI, cr1)
+    w(0x40020800, 11)                                           # DMAMUX: SPI1_TX
+    for off, v in ((0x10, SPI + 0xC), (0x14, 0x20001000), (0xC, n), (8, 0x93)):
+        w(dma + off, v)
+    m.run(seconds=0.15)
+    if cr1 == 0x40:
+        fits = min(n, 3)
+        assert got == [] and m.bus.read(dma + 0xC) == n - fits and bool(m.bus.read(dma) & 2) == (n == fits)
+        assert m.bus.read(SPI + 8) >> 11 & 3 == fits and texts(m) == []
+        w(SPI, 0x344)
+        m.run(seconds=0.001)
+    assert got == list(range(1, n + 1)) and m.bus.read(dma + 0xC) == 0 and m.bus.read(dma) & 2 and texts(m) == []
+
+
+def test_an_empty_spi_interrupts_as_soon_as_it_may():
+    m = g4()
+    spi(m)
+    m.bus.write(SPI, SPI_ON)
+    assert not m.nvic.pending[16 + 35]
+    m.bus.write(SPI + 4, 0x780)                                 # TXEIE
+    assert m.nvic.pending[16 + 35]
+
+
 def test_nobody_acknowledges_an_address_without_a_device():
     m = g4()
     m.bus.write(0x40005410, 0x30A0A7FB)
@@ -524,6 +564,25 @@ def test_a_firmware_that_never_reads_its_uart_is_told():
 def test_a_polling_receiver_has_no_excuse():
     m = losing()
     m.bus.read(0x40004424)
+    m.run(seconds=1.0)
+    assert lost(m) == [False]
+
+
+def test_old_bytes_read_before_the_start_are_no_polling():
+    m = losing()
+    m.bus.read(0x40004424)
+    m.bus.write(0x40004420, 8)                                  # ICR: ORE
+    m.bus.write(0x40004400, 0x2D)
+    m.run(seconds=1.2)
+    assert lost(m) == [True]
+
+
+def test_turning_the_receiver_off_and_on_buys_no_time():
+    m = losing()
+    for _ in range(2):
+        m.run(seconds=0.6)
+        m.bus.write(0x40004400, 0x9)
+        m.bus.write(0x40004400, 0xD)
     assert lost(m) == [False]
 
 

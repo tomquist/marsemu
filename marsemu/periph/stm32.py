@@ -643,7 +643,7 @@ class UsartV2(n32.Usart):
 
     def reset(self):
         super().reset()
-        #: when the receiver was turned on, and whether the firmware receives with an interrupt or DMA, or has read a byte
+        #: when the receiver was turned on, and whether the firmware receives with an interrupt or DMA
         self._rx_since, self._receives = 0, False
         self._stop_waiting()
 
@@ -695,10 +695,6 @@ class UsartV2(n32.Usart):
             c1 = self.regs.get(self.O_CR1, 0)
             v = (v & ~((1 << 21) | (1 << 22))) | ((c1 & 8) << 18) | ((c1 & 4) << 20)
             return v
-        if off == self.O_RDR and self.regs.get(self.O_STS, 0) & self.RXNE:
-            if self._start_ev is not None:          # a firmware that polls
-                self._not_started()
-            self._receives = True
         return super().read32(off)
 
     def write32(self, off, v):
@@ -723,9 +719,8 @@ class UsartV2(n32.Usart):
             self._stop_waiting()
         was = self.rx_enabled()
         super().write32(off, v)
-        if self.rx_enabled() != was:
+        if self.rx_enabled() and not was and self._start_ev is None:
             self._rx_since = self.m.clock.cycles
-            self._stop_waiting()
 
     def level(self):
         sts = self._fifo_flags(self.regs.get(self.O_STS, 0))
@@ -801,9 +796,24 @@ class SpiV2(n32.Spi):
 
     def dma_from_memory(self, ch, data):
         self.dma_tx = ch
-        if not self._runs():
-            return None                     # nothing leaves the FIFO, so there are no more requests
-        return super().dma_from_memory(ch, data)
+        if self._runs():
+            return super().dma_from_memory(ch, data)
+        if self.dma_off() or ch.cfg() & 0x20:       # circular: starts with the SPI
+            return None
+        # TXE asks for data until the FIFO is more than half full; nothing leaves it
+        n = 0
+        while n < len(data) and self._filled() <= self.FIFO // 2:
+            self._wait(data[n])
+            n += 1
+        if n == len(data):
+            return 0
+        ch._first += n
+        ch.dma.regs[ch.off + 4] = len(data) - n
+        return None
+
+    def dma_off(self) -> bool:
+        """Whether a transfer that waits does so as the SPI or its transmit DMA is off; a slave waits for its master."""
+        return not (self.regs.get(0x00, 0) & 0x40 and self.regs.get(0x04, 0) & 2)
 
 
 # --------------------------------------------------------------------------- DMA
@@ -1833,6 +1843,7 @@ class SyscfgF0(Base):
 class ExtiG474(ExtiG4):
     #: the comparators (RM0440, table 101 and the vector table)
     LINE_IRQ = {**ExtiG4.LINE_IRQ, 21: 64, 22: 64, 29: 64, 30: 65, 31: 65}
+    SW_LINES = (*range(18), *range(19, 23), 29, 30, 31)         # 15.5.5
 
 
 def build_g4(machine, uid: bytes, flash_kb: int = 512) -> None:
