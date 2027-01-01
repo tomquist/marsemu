@@ -463,6 +463,25 @@ def test_a_sync_to_zero_is_a_zero():
     assert got == (200, 200, 40, True) and rep == []
 
 
+@pytest.mark.parametrize("at", [1, 5])
+def test_every_sync_to_zero_counts(at):
+    """Also one tick after the counter's own zero."""
+    def script(m):
+        cpu, a, b = epwm_pair(m)
+        cpu.wr16(EPWM1, 0)                      # no sync at zero
+        slow = 7 << 10 | 7 << 7                 # 1792 cycles a tick
+        for reg, v in ((0x40, 4 | slow), (0x59, 9), (0x5A, 1), (0x44, 0)):  # interrupt at zero; TBCTR
+            cpu.wr16(EPWM1 + reg, v)
+        m.advance((at + 0.5) * 1792 / 60e6)
+        cpu.wr16(EPWM1 + 0x5C, 1)               # ETCLR
+        cpu.wr16(EPWM1 + 0x49, 40)              # CMPA
+        was, n = (b.counter(), b.cmpa), b.ints
+        cpu.wr16(EPWM1 + 0x40, 0x44 | slow)     # SWFSYNC
+        return was, b.counter(), b.ints - n, b.cmpa
+    got, rep = everywhere(script)
+    assert got == ((at, 0), 0, 1, 40) and rep == []
+
+
 def test_a_software_sync():
     def script(m):
         cpu, a, b = epwm_pair(m)

@@ -526,10 +526,11 @@ def test_the_old_bootloader_finishes_an_update_after_a_power_cut(tmp_path):
     b = B2500(old, **kw)
     try:
         m = b.control.machine
+        b.run(20)           # while it asks for the time, after joining, it misses commands
         u = FirmwareUpdate(b, img)
         u.start()
         b.run(120, until=lambda: u.done or m.reset_count == 2)
-        assert not u.done
+        assert not u.done, u.error
         b.run(1.5)
         m.power_cut(1)
         assert app()[:0x800] == img.payload[:0x800] and app() != img.payload
