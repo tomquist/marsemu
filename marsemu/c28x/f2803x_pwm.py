@@ -312,9 +312,22 @@ class Epwm(C28xPeripheral):
         direction = 1
         if self.mode() == UPDOWN:
             direction = 1 if t & 0x2000 else -1   # PHSDIR: 1 = count up after sync
+        ctr, was, moving = min(phs, self.prd) if self.prd else phs, self.counter(), self.direction()
+        self._restart(ctr, direction)
+        if self.prd and self.mode() != FREEZE and ctr in (0, self.prd) and ctr not in (
+                was, self._tick_before(was, moving)):
+            # the counter is at zero (or TBPRD), however it got there: shadow loads, interrupt, SOC
+            if self._ev is not None:
+                self._ev.cancel()
+            self._boundary("zero" if ctr == 0 else "prd")
         master = self._master()
         self._sync_state = (master.period_cycles() if master else 0, self._sync_key())
-        self._restart(min(phs, self.prd) if self.prd else phs, direction)
+
+    def _tick_before(self, ctr: int, direction: int) -> int:
+        """The counter's value one TBCLK before it was ``ctr``, counting in ``direction``."""
+        if self.mode() == UPDOWN:
+            return abs(ctr - direction) if ctr < self.prd or direction > 0 else self.prd - 1
+        return (ctr - direction) % (self.prd + 1)
 
     def _master(self) -> Optional["Epwm"]:
         for e in self.m.epwm[1:]:

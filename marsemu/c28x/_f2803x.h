@@ -719,6 +719,13 @@ static void ep_restart(Core *c, NEpwm *e, int64_t ctr, int dir) {
 
 static int ep_boundary(Core *c, NEpwm *e, int kind);
 
+/* the counter's value one TBCLK before it was ct, counting in dir */
+static int64_t ep_tick_before(NEpwm *e, int64_t ct, int dir) {
+    if (ep_mode(e) != EP_UPDOWN) return pymod(ct - dir, (int64_t)e->prd + 1);
+    if (ct >= e->prd && dir < 0) return (int64_t)e->prd - 1;
+    return ct - dir < 0 ? dir - ct : ct - dir;
+}
+
 static void ep_sync_in(Core *c, NEpwm *e) {
     uint32_t t = e->regs[0x00];
     if (!(t & 0x4) || e->stopped) return;
@@ -727,10 +734,16 @@ static void ep_sync_in(Core *c, NEpwm *e) {
     int64_t phs = e->regs[0x03];
     int dir = 1;
     if (ep_mode(e) == EP_UPDOWN) dir = (t & 0x2000) ? 1 : -1;
+    int64_t ct = e->prd ? (phs < e->prd ? phs : e->prd) : phs, was = ep_counter(c, e);
+    int moving = ep_direction(c, e);
+    ep_restart(c, e, ct, dir);
+    /* the counter is at zero (or TBPRD), however it got there: shadow loads, interrupt, SOC */
+    if (e->prd && ep_mode(e) != EP_FREEZE && (ct == 0 || ct == e->prd) && ct != was && ct != ep_tick_before(e, was, moving)
+        && ep_boundary(c, e, ct == 0 ? K_ZERO : K_PRD) < 0)
+        return;
     e->sync_mprd = e->idx > 1 ? ep_period_cycles(EP(c, e->idx - 1)) : 0;
     ep_sync_key(e, &e->sync_prd, &e->sync_phs, &e->sync_ctl);
     e->sync_valid = 1;
-    ep_restart(c, e, e->prd ? (phs < e->prd ? phs : e->prd) : phs, dir);
 }
 
 static void ep_sync_out(Core *c, NEpwm *e) {
