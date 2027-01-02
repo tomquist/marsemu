@@ -101,6 +101,7 @@ from ..periph.n32g45x import UartDevice
 from .battery import LfpPack
 from .cosim import CoSim
 from .protection import TripFaults
+from .remote import over_the_wire
 from .venus3 import PowerStage
 
 log = logging.getLogger(__name__)
@@ -547,12 +548,7 @@ class _FirmwareBoard(UartDevice):
                 self.handle(cmd, payload)
 
     def from_board(self, t: float, data: bytes) -> None:
-        clock = self.emu.machine.clock
-        when = int(t * clock.hz)
-        if when <= clock.cycles:
-            self.uart.inject(data)
-        else:
-            clock.at(when, lambda: self.uart.inject(data), f"{self.name}-tx")
+        over_the_wire(self.emu.machine.clock, self.uart, t, self.mcu.lag, data)
         for src, dst, cmd, payload in self._from_board.feed(data):
             if src == self.addr and dst == CONTROL:
                 self.replies += 1
