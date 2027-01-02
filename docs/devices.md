@@ -427,6 +427,13 @@ than the reference allows; how a given real inverter behaves there is not known.
 heatsink_c=70)` or `(70, 25)` sets the heatsinks alone, `plant.heatsink_c`
 changes them while it runs. They do not warm up with the load.
 
+HMA V119 can stay offline after its first start: if the module's `GOT_IP` comes
+in the 0.13 s or so before `AT+QBLEINIT`, or right after it, the firmware reads it
+together with the reply to that command and acts on the reply only. It then asks for
+the Wi-Fi state every 15 s and never opens MQTT. On an emulated module without
+certificates, the default times hit this. `Fc41dConfig(dhcp_ms=1400)` avoids it
+([library](library.md)). Nobody has looked for it on a device.
+
 The front end's charge and discharge FETs gate the main pack: with one open,
 current still flows the other way (its body diode; assumed). With no pack to
 take or supply the power, PV backs off to what the outputs use, and the

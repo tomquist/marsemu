@@ -1114,12 +1114,15 @@ def test_b2500_v2_timers_soc_and_pv(build):
     """B2500 v2, old and new layout: the firmware writes its own defaults over
     the seeded record (timer 1: 800 W all day), takes the pack's SOC from it and
     delivers the timer's power; PV is measured at the board's scale, which is not each build's."""
+    from marsemu.fc41d.module import Fc41dConfig
     from marsemu.plant.b2500 import B2500
     from marsemu.plant.battery import LfpPack
     files = sorted(glob.glob(f"{FW}/{build}/*.bin"))
     if not files:
         pytest.skip(f"B2500 {build} not available")
-    v = B2500(files[-1], pv=[0, 0], pack=LfpPack(cells_n=14, capacity_ah=50.0, soc=0.37))
+    v = B2500(files[-1], pv=[0, 0], pack=LfpPack(cells_n=14, capacity_ah=50.0, soc=0.37),
+              # V119 misses GOT_IP if it comes just before AT+QBLEINIT (docs/devices.md), as it does after 1000 ms
+              control_kwargs={"fc41d": Fc41dConfig(dhcp_ms=1400)} if build == "HMA-1/V119" else None)
     subs, last = [], {}
     v.control.on("mqtt_subscribe", subs.append)
     v.control.on("mqtt_publish", lambda t, p: last.update(
