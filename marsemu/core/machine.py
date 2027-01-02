@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from collections import deque
 import logging
+import math
 import re
 import struct
 from typing import Callable, Dict, List, NamedTuple, Optional
@@ -20,7 +21,6 @@ from .bus import Bus
 from .clock import Clock
 from . import guard as G
 from .nvic import BUSFAULT, HARDFAULT, MEMMANAGE, NMI, SVCALL, USAGEFAULT, Nvic
-from .ucount import Counter
 
 log = logging.getLogger("emu.cpu")
 
@@ -92,13 +92,18 @@ class Machine:
     """
 
     def __init__(self, *, flash_base=0x08000000, flash_size=512 * 1024, sram_base=0x20000000,
-                 sram_size=256 * 1024, hz=144_000_000, slice_cycles=8000, cpi=2):
+                 sram_size=256 * 1024, hz=144_000_000, slice_cycles=8000, cpi: float = 2):
+        """``cpi``: cycles per instruction on average, used only where the C extension that knows them is missing."""
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         self.uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_M4)
         self.clock = Clock(hz)
         self.slice_cycles = slice_cycles
-        #: core cycles accounted per executed instruction (flash wait states etc.)
-        self.cpi = cpi
+        #: how fast the CPU works, in percent of what core._guard counts (timers and buses keep their speed)
+        self.cpu_speed: float = 100
+        #: cycles in which the CPU was not asleep
+        self.busy_cycles = 0
+        self._slice_from = 0            # the CPU's cycles at the start of the slice
+        self._load_from = (0, 0, 0, 0)
         self._u32 = ctypes.c_uint32()
         self._u32p = ctypes.byref(self._u32)
         self._uch = self.uc._uch
@@ -179,7 +184,6 @@ class Machine:
         self.stepping = False       # a debugger executes one instruction
         self._early = False
         self.early_stops = 0
-        self.early_stop_cycles = 128
         self._early_pc = None
         self._stall_req = False
         self._stalled = False
@@ -201,13 +205,18 @@ class Machine:
         self.uc.mem_map_ptr(sram_base, sram_size, UC_PROT_ALL, ctypes.addressof(self.sram))
         #: whether the SRAM is to be at address 0 in place of the flash, and is there
         self._zero_sram = self._at_zero_sram = False
-        #: checks each instruction for what Unicorn lets pass; None without the C extension
+        #: counts the cycles of each instruction and checks it for what Unicorn lets pass; None without the
+        #: C extension
         self.guard: Optional[G.Guard] = None
         if G.ON_INSN:
-            self.guard = G.Guard(self.uc, [(flash_base, flash_size, self.flash), (sram_base, sram_size, self.sram),
-                                           (0, flash_size, self.flash)],
+            self.guard = G.Guard(self.uc, [(flash_base, flash_size, self.flash, G.FLASH),
+                                           (sram_base, sram_size, self.sram, G.SYSTEM_BUS),
+                                           (0, flash_size, self.flash, G.FLASH)],
                                  lambda: self.nvic.guard_privilege())
-        self.counter = self.guard or Counter(self.uc)
+        else:
+            log.warning("the C extension core._guard is not built (no C compiler at install time?): every instruction "
+                        "takes %g cycles, which is right on average only", cpi)
+        self.counter = self.guard or G.Average(self.uc, cpi)
         #: pages of unmapped memory the firmware touched -> entry of Bus.unmodelled()
         self.auto_pages: Dict[int, dict] = {}
 
@@ -251,6 +260,8 @@ class Machine:
     def map_sram_alias(self, base: int, size: int, offset: int = 0) -> None:
         self.uc.mem_map_ptr(base, size, UC_PROT_ALL, ctypes.addressof(self.sram) + offset)
         self.sram_alias = base, size
+        if self.guard:                  # at an address where the CPU fetches without wait states
+            self.guard.move(3, base, size, self.sram, G.NO_WAIT, offset)
 
     def map_at_zero(self, sram: bool) -> None:
         """Have the SRAM at address 0, and the vectors in it, or the flash again.  The running code sees it
@@ -274,11 +285,20 @@ class Machine:
             self.uc.mem_map_ptr(0, self.flash_size, UC_PROT_READ | UC_PROT_EXEC, ctypes.addressof(self.flash))
             self.nvic.vtor = self.boot_vtor
         if self.guard:
-            self.guard.move(2, *((0, self.sram_size, self.sram) if sram else (0, self.flash_size, self.flash)))
+            self.guard.move(2, *((0, self.sram_size, self.sram, G.NO_WAIT) if sram
+                                 else (0, self.flash_size, self.flash, G.FLASH)))
 
     def load_flash(self, image: bytes, offset: int = 0) -> None:
         self._vectors.clear()
         ctypes.memmove(ctypes.addressof(self.flash) + offset, image, len(image))
+        self.flash_changed(offset, len(image))
+
+    def flash_changed(self, off: int, size: int) -> None:
+        """What is known about the code there is no longer true."""
+        for base in (self.flash_base,) if self._at_zero_sram else (self.flash_base, 0):
+            self.uc.ctl_remove_cache(base + off, base + off + size)
+        if self.guard:
+            self.guard.changed(off, size)
 
     def flash_bytes(self) -> bytes:
         return self.flash.raw
@@ -329,6 +349,9 @@ class Machine:
 
     def write(self, addr: int, data: bytes) -> None:
         self.uc.mem_write(addr, bytes(data))
+        off = addr - self.flash_base if addr >= self.flash_base else addr
+        if off < self.flash_size and not (off == addr and self._at_zero_sram):
+            self.flash_changed(off, len(data))
 
     def r32(self, addr: int) -> int:
         return struct.unpack("<I", self.read(addr, 4))[0]
@@ -410,8 +433,7 @@ class Machine:
             if refused and self.strict:
                 return True
             ctypes.memmove(ctypes.addressof(self.flash) + off, value.to_bytes(size, "little"), size)
-            for base in (self.flash_base, 0):
-                uc.ctl_remove_cache(base + off, base + off + size)
+            self.flash_changed(off, size)
             return True                     # already stored: go on after it
         self.uc.hook_add(UC_HOOK_MEM_WRITE_PROT, store)
 
@@ -470,8 +492,9 @@ class Machine:
             if mark[0] == m.exc_count and not m.nvic.pend_set:
                 m._idle_stop = True
                 m.uc.emu_stop()
-            else:
-                mark[0] = m.exc_count
+                return True
+            mark[0] = m.exc_count
+            return False
         if feeds_watchdog:
             self.watchdog_waits.add(addr)
         self._idle_hooks[addr] = (None if self.guard and self.guard.watch(addr, lambda: hit(self))
@@ -542,7 +565,7 @@ class Machine:
         self.reset_count += 1
         self._rescan_unmask_exits()
         if self.guard:
-            self.guard.rewatch()
+            self.guard.reset()
         self._vectors.clear()
         for p in self.bus.peripherals.values():
             p.system_reset(why) if why else p.reset()
@@ -561,6 +584,7 @@ class Machine:
         self.uc.reg_write(A.UC_ARM_REG_LR, 0xFFFFFFFF)
         self.uc.reg_write(A.UC_ARM_REG_PC, entry | 1)
         self._sleeping = False
+        self.counter.jumped(entry)
         self._stall_until = 0
         self._stalled = False
         self._flash_until = self._held_until = 0
@@ -588,8 +612,9 @@ class Machine:
         ipsr, control = self.rr_many(PRIVILEGE_REGS)
         return ipsr == 0 and bool(control & 1)
 
-    def _take(self, exc: int, return_pc: int, thumb: bool = True) -> None:
-        """Exception entry: stack a frame and branch to the vector."""
+    def _take(self, exc: int, return_pc: int, thumb: bool = True, chained: bool = False) -> None:
+        """Exception entry: stack a frame and branch to the vector.  ``chained``: behind the return from
+        another one, which leaves the frame where it is."""
         self.exc_count += 1
         if self._skip:                      # it interrupts a wait
             self._end_skip()
@@ -631,6 +656,7 @@ class Machine:
                 return
         elif fpca:
             nv.fp_stacked(sp + 0x20, thread, bool(control & 1))
+        self.charge(nv.TAIL_CHAIN if chained else nv.ENTRY_FP if fpca and not nv.fpccr & 1 << 30 else nv.ENTRY)
         self.rw(A.UC_ARM_REG_SP, sp)
         if r[9] & IT_BITS:                  # the handler does not start inside the IT block it interrupted
             self.rw(A.UC_ARM_REG_XPSR, r[9] & ~IT_BITS | 1 << 24)
@@ -683,9 +709,7 @@ class Machine:
         """Start the handler of ``exc``; the frame is on the stack already."""
         nv = self.nvic
         self.rw_many(IPSR_LR, (exc, exc_return))
-        nv.pending[exc] = False
-        nv.active.append(exc)
-        nv.irq_count[exc] += 1
+        nv.entered(exc)
         self._sleeping = False
         self._stalled = False
         try:
@@ -700,6 +724,7 @@ class Machine:
             self._lockup(f"fault: no HardFault handler (vector 0x{vector:08x}) after {self.fault}")
             return
         self.rw(A.UC_ARM_REG_PC, vector | 1)
+        self.counter.jumped(vector)
         if not vector & 1:
             self._fault(f"no Thumb bit in the vector 0x{vector:08x} of {nv.name_of(exc)}", USAGEFAULT, INVSTATE,
                         thumb=False)
@@ -724,7 +749,7 @@ class Machine:
         nested = len(nv.active)
         known = done in nv.active
         if known:
-            nv.active.remove(done)
+            nv.left(done)
         if done != NMI and self.rr(A.UC_ARM_REG_FAULTMASK):
             self.rw(A.UC_ARM_REG_FAULTMASK, 0)
         for src in self.level_sources.get(done, ()):
@@ -776,6 +801,9 @@ class Machine:
                 control |= 4
             self.rw(A.UC_ARM_REG_CONTROL, control)
         self.rw_many(FRAME_REGS, vals[:6])
+        cycles = nv.RETURN
+        if extended and nv.fp_loaded():
+            cycles = nv.RETURN_FP
         if extended and not nv.fp_unstacked():
             self.rw_many(FP_FRAME_REGS, struct.unpack_from("<17I", raw, 0x20))
         sp += 0x68 if extended else 0x20
@@ -793,6 +821,7 @@ class Machine:
                 self.rw(A.UC_ARM_REG_CONTROL, want)
         self.rw(A.UC_ARM_REG_XPSR, (xpsr & ~0x1FF & ~(1 << 9)) | (1 << 24) | (0 if to_thread else (xpsr & 0x1FF)))
         self.rw(A.UC_ARM_REG_PC, vals[6] | 1)
+        self.counter.jumped(vals[6])
         if xpsr & IT_BITS and self.guard:
             self.guard.resume_block(vals[6], xpsr)
         if self.exc_trace:
@@ -800,8 +829,12 @@ class Machine:
         # tail-chain anything that became pending meanwhile
         nxt = nv.best_pending(self._exec_priority())
         if nxt is not None:
-            self._take(nxt, vals[6], thumb=bool(xpsr & XPSR_T))
-        elif not xpsr & XPSR_T:
+            self._take(nxt, vals[6], thumb=bool(xpsr & XPSR_T), chained=True)
+            if cycles == nv.RETURN_FP and self.guard:
+                self.guard.state.lazy = 0           # they are in the frame already
+            return
+        self.charge(cycles)
+        if not xpsr & XPSR_T:
             self._fault("no Thumb state (T clear in the frame of an exception return)", USAGEFAULT, INVSTATE,
                         thumb=False)
         elif self._stall_until and sp == self._stall_sp and self.clock.cycles < self._stall_until:
@@ -989,11 +1022,59 @@ class Machine:
             self._early_pc = (pc, size)
             self.uc.emu_stop()
 
+    def _time(self, cpu: int) -> int:
+        """The clock's cycles in which the CPU does this many of its own."""
+        return cpu if self.cpu_speed == 100 else int(cpu * 100 / self.cpu_speed)
+
     def now(self) -> int:
         """The clock's cycles, from inside a peripheral access including those
         of the running slice, which :attr:`clock` gets at its end."""
-        done = self.counter.value() if self.running else 0
-        return self.clock.cycles + min(done or 0, self.slice_cycles // self.cpi) * self.cpi
+        if not self.running:
+            return self.clock.cycles
+        return self.clock.cycles + self._time(self.counter.total()) - self._time(self._slice_from)
+
+    def begin_slice(self) -> None:
+        """The CPU is about to run: :meth:`end_slice` takes the time over."""
+        self._slice_from = self.counter.total()
+
+    def end_slice(self) -> None:
+        if self._early and not self.guard:
+            self.counter.stopped_early()
+        took = max(1, self._time(self.counter.total()) - self._time(self._slice_from))
+        self.clock.advance(took)
+        self.busy_cycles += took
+
+    def charge(self, cycles: int) -> None:
+        """The CPU spends ``cycles`` of its own on something else than an instruction."""
+        if self.running:                # the slice has them
+            self.counter.add(cycles)
+            return
+        t = self._time(self.counter.total())
+        self.counter.add(cycles)
+        took = self._time(self.counter.total()) - t
+        self.clock.advance(took)
+        self.busy_cycles += took
+
+    def cpu_load(self) -> dict:
+        """How busy the CPU was since the last :meth:`reset_cpu_load` or the start: ``load``, the share of
+        time in which it was not asleep (WFI, WFE, or an idle or wait loop that marsemu knows; a loop that it
+        doesn't know counts as work), ``seconds``, ``cycles_per_instruction``, and ``interrupts`` by name:
+        ``count``, ``load`` (the share spent in the handler itself, without others that interrupted it),
+        ``longest_run_us`` (from its entry to its return, with those others) and ``longest_wait_us`` (from
+        when it was pending and enabled to its entry)."""
+        t0, busy0, cpu0, insns0 = self._load_from
+        t, us = max(1, self.clock.cycles - t0), 1e6 / self.clock.hz
+        nv, insns = self.nvic, self.counter.insns - insns0
+        return {"load": (self.busy_cycles - busy0) / t, "seconds": t / self.clock.hz,
+                "cycles_per_instruction": (self.counter.total() - cpu0) / insns if insns else 0.0,
+                "interrupts": {nv.name_of(e): {
+                    "count": u.count, "load": u.own / t, "longest_run_us": u.run * us, "longest_wait_us": u.wait * us}
+                    for e, u in sorted(nv.usage.items())}}
+
+    def reset_cpu_load(self) -> None:
+        """:meth:`cpu_load` starts anew, e.g. once the firmware has started up."""
+        self._load_from = self.clock.cycles, self.busy_cycles, self.counter.total(), self.counter.insns
+        self.nvic.usage.clear()
 
     def flash_busy(self, cycles: int, lo: int, hi: int) -> int:
         """The flash from offset ``lo`` to ``hi`` cannot be read for ``cycles``
@@ -1037,7 +1118,11 @@ class Machine:
         self._held_until = self._flash_until
         return True
 
-    def skip_loop(self, period: int, turns: int, counter=None, words: tuple = ()) -> None:
+    def clock_period(self, cpu: int) -> float:
+        """The clock's cycles that ``cpu`` of the CPU's (see :attr:`cpu_speed`) take, not rounded."""
+        return cpu if self.cpu_speed == 100 else cpu * 100 / self.cpu_speed
+
+    def skip_loop(self, period: float, turns: int, counter=None, words: tuple = ()) -> None:
         """The running code, at the load of a register without read side
         effects, would do nothing for ``turns`` turns of ``period`` cycles but
         count down register number ``counter`` (of :data:`ALL_REGS`; or several, a
@@ -1045,13 +1130,13 @@ class Machine:
         sleeps instead, and the counters get what the turns take off.  An interrupt
         that is masked, or not urgent enough for the running handler, doesn't end that."""
         if turns > 0 and self.running and not self._early:
-            self.stall(turns * period, load=True)
+            self.stall(math.ceil(turns * period), load=True)
             regs = counter if isinstance(counter, tuple) else () if counter is None else (counter,)
             self._skip = (self.now(), period, turns, regs, words)
 
     def _end_skip(self) -> None:
         (start, period, turns, regs, words), self._skip = self._skip, None
-        turns = min(turns, max(0, self.clock.cycles - start) // period)
+        turns = int(min(turns, max(0, self.clock.cycles - start) // period))
         if turns:
             for i in regs:
                 self.rw(ALL_REGS[i], self.rr(ALL_REGS[i]) - turns & 0xFFFFFFFF)
@@ -1206,15 +1291,17 @@ class Machine:
                 self._emulate_unmask(pc)
             else:
                 self._early = False
+                self.begin_slice()
                 self.running = True
                 try:
                     self.counter.start(pc | 1, 0 if self._exits_on else 1, 1)
                 except UcError as e:
                     self.running = False
+                    self.end_slice()
                     self._cpu_error(e)
-                    self.clock.advance(self.cpi)
                     return True
                 self.running = False
+                self.end_slice()
                 if self._checked():
                     return True
                 if self._early and self._early_pc and self.rr(PC) == self._early_pc[0]:
@@ -1226,7 +1313,6 @@ class Machine:
                 if self._skip:
                     self._stall_req = False
                     return True
-            self.clock.advance(self.cpi)
             nxt = self.nvic.best_pending(self._exec_priority()) if self.nvic.pend_set else None
             if nxt is not None:
                 self._take(nxt, self.rr(PC))
@@ -1237,6 +1323,9 @@ class Machine:
 
     def _emulate_unmask(self, pc: int) -> None:
         kind, rn, size = self.unmask_table[pc]
+        self.begin_slice()
+        self.counter.add_emulated(pc, size, self.nvic.CPS if kind == "cpsie" else self.nvic.MSR)
+        self.end_slice()
         if self.rr(A.UC_ARM_REG_XPSR) & 0x0600FC00:
             # inside an IT block: rare; the condition is ignored
             log.debug("msr/cpsie inside IT block at 0x%08x", pc)
@@ -1276,7 +1365,6 @@ class Machine:
         self.stop_reason = None
         clock = self.clock
         uc = self.uc
-        cpi = self.cpi
         counter = self.counter
         PC = A.UC_ARM_REG_PC
         while not self._stop:
@@ -1318,7 +1406,8 @@ class Machine:
             nd = clock.next_deadline()
             if held:
                 target = min(self._flash_until, nd if nd is not None else self._flash_until)
-                clock.cycles = max(clock.cycles + 1, target if end is None else min(target, end))
+                t, clock.cycles = clock.cycles, max(clock.cycles + 1, target if end is None else min(target, end))
+                self.busy_cycles += clock.cycles - t
                 continue
             if self._skip:
                 self._sleeping = True       # also with an interrupt pending that can't be taken now
@@ -1331,19 +1420,19 @@ class Machine:
                     break
                 if end is not None:
                     target = min(target, end)
-                clock.cycles = max(clock.cycles + 1, target)
+                t, clock.cycles = clock.cycles, max(clock.cycles + 1, target)
+                if self._skip or self._stalled:         # the chip's CPU runs on, in its polling loop
+                    self.busy_cycles += clock.cycles - t
                 continue
             budget = self.slice_cycles
             if nd is not None:
                 budget = min(budget, max(1, nd - clock.cycles))
             if end is not None:
                 budget = min(budget, max(1, end - clock.cycles))
-            insns = max(1, budget // cpi)
             pc = self.rr(PC)
             table = self.unmask_table       # a reset may have replaced it
             if pc in table:
                 self._emulate_unmask(pc)
-                clock.advance(cpi)
                 continue
             if table:
                 if self.keep_exits and not self._exits_on:
@@ -1386,29 +1475,25 @@ class Machine:
                     self._set_exits(False)
             # inner loop: keep emulating through unmask exits while nothing
             # else needs attention (no events due, nothing pending)
+            stop_at = clock.cycles + budget
             while True:
                 self._early = False
                 self._idle_stop = False
+                self.begin_slice()
                 self.running = True
                 try:
-                    counter.start(pc | 1, 0 if self._exits_on else 1, insns)
+                    counter.start(pc | 1, 0 if self._exits_on else 1,
+                                  budget if self.cpu_speed == 100 else max(1, int(budget * self.cpu_speed / 100)))
                 except UcError as e:
                     self.running = False
-                    done = counter.value()
+                    self.end_slice()
                     self._cpu_error(e)
-                    if self._stop:
-                        break
-                    clock.advance(budget if done is None else max(1, min(done, insns)) * cpi)
                     break
                 self.running = False
-                done = counter.value()
-                if done is None:
-                    done = insns if not self._early else self.early_stop_cycles // cpi
-                done = min(done, insns)
-                clock.advance(max(1, done) * cpi)
+                self.end_slice()
                 if self._checked():
                     break
-                if self._locked or done >= insns and not self._early:     # early: a store may have to be stepped over
+                if self._locked or counter.expired and not self._early:     # early: a store may have to be stepped over
                     break
                 # stopped early: find out why
                 npc = self.rr(PC)
@@ -1426,8 +1511,8 @@ class Machine:
                     break
                 if npc in table:
                     self._emulate_unmask(npc)
-                    insns -= done + 1
-                    if insns <= 0 or self._stop or self._reset_req or self.nvic.pend_set:
+                    budget = stop_at - clock.cycles
+                    if budget <= 0 or self._stop or self._reset_req or self.nvic.pend_set:
                         break
                     pc = self.rr(PC)
                     continue

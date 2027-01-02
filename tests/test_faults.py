@@ -372,7 +372,7 @@ def test_an_exception_return_clears_faultmask():
 def test_a_fault_costs_no_more_time_than_the_instructions_took():
     m = cpu("1068", 0x30000000)                     # ldr r0,[r2]
     m.run(cycles=10_000, until=lambda: m.nvic.active)
-    assert m.nvic.active == [BUS] and m.clock.cycles < 10
+    assert m.nvic.active == [BUS] and m.clock.cycles < 10 + 12     # the exception's entry
 
 
 def test_a_disabled_fault_escalates_and_keeps_its_cause():

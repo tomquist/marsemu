@@ -120,7 +120,43 @@ def test_uart_board_exchanges_bytes_and_state_each_slice(tmp_path, parallel):
     for k in (1, 2):
         r.start(0.005 * k)
         r.finish()
-    assert got == [(0.005, b"\x11\x21")]
+    assert got == [(0.010, b"\x11\x21")]         # a slice of 5 ms and the 2 ms of the answer
     assert r.report == ["state", "state"]
     r.close()
     assert (tmp_path / "state").read_text() == "saved"
+
+
+def test_bytes_keep_their_distance_across_the_slices():
+    """A gap would be an idle line within a frame: the Venus E Mini's control then drops the answer."""
+    from marsemu.plant.remote import McuHost, over_the_wire
+    clock = SimpleNamespace(hz=1_000_000, cycles=0, due=[])
+    clock.at = lambda when, fn, name: clock.due.append((when, fn))
+    came = []
+    uart = SimpleNamespace(tx_listeners=[], device=None, inject=lambda data: came.append(clock.cycles))
+
+    def run(cycles):
+        end = clock.cycles + cycles
+        for job in sorted((d for d in clock.due if d[0] <= end), key=lambda d: d[0]):
+            clock.due.remove(job)
+            clock.cycles = job[0]
+            job[1]()
+        clock.cycles = end
+    emu = SimpleNamespace(machine=SimpleNamespace(bus=SimpleNamespace(get=lambda name: uart), clock=clock, run=run),
+                          time=0.0, taps={})
+    host = McuHost(lambda: (emu, SimpleNamespace(apply=None, report=lambda: None)), (), ("UART5",))
+    sent = [0.00195 + k * 0.00052 for k in range(8)]            # the first at the very end of a slice of 2 ms
+    for k in range(6):                                          # each slice gets what was sent in the one before
+        host.run(0.002 * (k + 1), [("UART5", t, b"x") for t in sent if 0.002 * (k - 1) < t <= 0.002 * k], None)
+    assert len(came) == 8 and all(abs(b - a - 520) <= 1 for a, b in zip(came, came[1:]))
+
+    clock.cycles, clock.due, came[:] = 4000, [], []             # the other way, at the end of each slice
+    for end in (0.004, 0.006, 0.008, 0.010):
+        clock.cycles = int(end * 1e6)
+        for job in [d for d in clock.due if d[0] <= clock.cycles]:
+            clock.due.remove(job)
+            came.append(job[0])
+        for t in sent:
+            if end - 0.002 < t <= end:
+                over_the_wire(clock, SimpleNamespace(inject=lambda data: came.append(clock.cycles)), t, 0.002, b"x")
+    came += [d[0] for d in clock.due]
+    assert all(abs(b - a - 520) <= 1 for a, b in zip(sorted(came), sorted(came)[1:]))

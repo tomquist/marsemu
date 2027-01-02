@@ -1,11 +1,11 @@
 """Optional native parts: accelerators for the TI C2000 (C28x + CLA) devices and the
-instruction count of the FC41D's chip, and the instruction checks of the Cortex-M4.
+instruction count of the FC41D's chip, and the instruction times and checks of the Cortex-M4.
 
 Everything is configured in pyproject.toml; this file only declares the C
 extensions.  They are optional: without a C compiler the install succeeds, the
 C2000 devices run on the (much slower) pure-Python executor and the FC41D's
-own firmware at about half the speed, and the Cortex-M4 does not trap divisions by zero
-and unaligned accesses.
+own firmware at about half the speed, and the Cortex-M4 takes the same time for every
+instruction and does not trap divisions by zero and unaligned accesses.
 """
 from setuptools import Extension, setup
 

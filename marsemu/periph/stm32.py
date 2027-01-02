@@ -37,6 +37,7 @@ class RccStm32(n32.Rcc):
     """What the clock trees of the STM32G4 and F0 have in common."""
 
     BACKUP_LOCK, SW_NAME = "PWR DBP", "SW"
+    APB_BRIDGE = 1                  # AN2548, 5.1.2
     #: blocks on APB2 (the rest of those that ask are on APB1)
     APB2 = ("USART1", "SPI1", "SPI4", "TIM1", "TIM8", "TIM15", "TIM16", "TIM17", "TIM20", "SAI", "ADC1")
 
@@ -207,6 +208,10 @@ class RccF0(RccStm32):
         p = self.regs.get(self.CFG, 0) >> 8 & 7
         return 1 if p < 4 else 2 << p - 4
 
+    def _ppre(self):
+        p = self.regs.get(self.CFG, 0) >> 8 & 7
+        return p, p                                 # one APB
+
     def _refuse(self, off, old, v):
         if off == self.CFG:
             if self._on("PLL", ready=False) and (old ^ v) & 0x3F8000:
@@ -311,6 +316,13 @@ class FlashF0(Stm32Flash, n32.FlashCtl):
     def reset(self):
         super().reset()
         self.regs[0x00] = 0
+        self._set_speed(1 << 4)
+
+    def _set_speed(self, acr: int) -> None:
+        """RM0360, 3.2.1: words, and a prefetch buffer of three of them; on after a reset, says the text, though the
+        register's reset value has PRFTBE off."""
+        if self.m.guard:
+            self.m.guard.flash(wait=acr & 7, prefetch=bool(acr & 0x10), unit=4, ahead=3)
 
     def write32(self, off, v):
         super().write32(off, v)
@@ -348,9 +360,19 @@ class FlashG4(Stm32Flash, n32.FlashChecks):
     def reset(self):
         super().reset()
         self.regs.update({0x00: 0x40600 | 1, 0x14: 0xC0000000, 0x20: 0xFFEFF8AA})
+        self._set_speed(self.regs[0x00])
         self.stage = self.optstage = 0
         #: the first word of a doubleword: (offset, value)
         self._first: Optional[Tuple[int, int]] = None
+
+    def _set_speed(self, acr: int) -> None:
+        """RM0440, 3.3.4 and 3.7.1, dual bank mode: 64 bits at once, 32 lines of 4 x 64 bits for instructions and 8
+        for data; the least recently used one of all is replaced."""
+        g = self.m.guard
+        if g:
+            g.flash(wait=acr & 15, prefetch=bool(acr & 1 << 8), unit=8, data_buffer=True,
+                    icache=(acr >> 9 & 1, 32, 32, 32), dcache=(acr >> 10 & 1, 8, 8, 32))
+            g.flush(bool(acr & 1 << 11 and not acr & 1 << 9), bool(acr & 1 << 12 and not acr & 1 << 10))
 
     def level(self):
         return {"FLASH": bool(self.regs.get(self.SR, 0) & 3)}
@@ -416,6 +438,8 @@ class FlashG4(Stm32Flash, n32.FlashChecks):
             self._refused("option registers written while they are locked", 0)
             return
         self.regs[off] = v
+        if off == 0x00:
+            self._set_speed(v)
         if off == 0x00 and self.m.strict:
             rcc = self.m.bus.get("RCC")
             self.check_latency(rcc.clocks()[1], self.m.bus.get("PWR").fastest()[1])
@@ -459,8 +483,7 @@ class FlashG4(Stm32Flash, n32.FlashChecks):
         self._start("erase", off, self.m.flash[off:off + size], b"\xff" * size)
         self.wear[off] = self.wear.get(off, 0) + 1
         ctypes.memset(ctypes.addressof(self.m.flash) + off, 0xFF, size)
-        for base in (self.m.flash_base, 0):
-            self.m.uc.ctl_remove_cache(base + off, base + off + size)
+        self.m.flash_changed(off, size)
 
     def _check_store(self, off, size, value):
         if not self.m.strict:

@@ -247,7 +247,8 @@ firmware on a model of their hardware: grid, relays, bridge, DC bus, resonant
 converter, sensors, the lines and the UART between them. They go together, as
 they share the DC bus. The DC/DC starts the bus from the battery; the
 inverter tests its relays and is on the grid after about 25 s. This runs at
-0.1 to 0.2× real time. `v.power.set_grid(present=False, load_w=200)` is a power
+0.1 to 0.2× real time. The boards run side by side in slices of 2 ms, so what one sends to the control over its UART, or the
+control to it, arrives a slice later than on the device, with the distances between the bytes kept. `v.power.set_grid(present=False, load_w=200)` is a power
 cut with 200 W on the backup socket. Where the board models come from and what
 is estimated: [`venusmini-boards.md`](venusmini-boards.md). Comparators in both MCUs
 watch the bus voltage, one in the inverter the bridge current, too, and can be made to trip ([faults](interfaces.md#faults-venus)).

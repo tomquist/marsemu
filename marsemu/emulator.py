@@ -94,7 +94,7 @@ class Emulator:
 
     def __init__(self, firmware, *, profile: Optional[str] = None, network: Optional[Network] = None,
                  fc41d: Optional[Fc41dConfig] = None, state_dir: Optional[str] = None,
-                 uid: Optional[bytes] = None, watchdog: bool = True, cpi: Optional[int] = None,
+                 uid: Optional[bytes] = None, watchdog: bool = True, cpu_speed: float = 100,
                  fc41d_uart: Optional[str] = None, device_type: Optional[str] = None,
                  idle_skip: bool = True, external_module: Optional[str] = None,
                  fc41d_firmware=None, strict: Optional[bool] = None, strict_seed: int = 0,
@@ -102,6 +102,8 @@ class Emulator:
                  lsi_hz: Optional[int] = None):
         if lsi_hz is not None and lsi_hz <= 0:
             raise ValueError("lsi_hz must be positive")
+        if not cpu_speed > 0:
+            raise ValueError("cpu_speed must be positive")
         if latency_seed is not None:
             fc41d = replace(fc41d or Fc41dConfig(), latency_seed=latency_seed)
         #: the FC41D's own firmware (.rbl) to run in place of the module's model
@@ -134,7 +136,8 @@ class Emulator:
             return
         self.machine = m = Machine(hz=p.hz, flash_size=p.flash_kb * 1024,
                                    sram_size=(p.sram_kb if strict else max(p.sram_kb, 256)) * 1024,
-                                   cpi=cpi or p.cpi)
+                                   cpi=p.cpi)
+        m.cpu_speed = cpu_speed
         self.state_dir = state_dir
         #: of the run before in this state_dir: the image file it started from, and the chip's id
         self._record = self._read_record()

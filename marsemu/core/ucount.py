@@ -81,3 +81,6 @@ class Counter:
 
     def value(self) -> Optional[int]:
         return self._v.value if self.ok else None
+
+    def clear(self) -> None:
+        self._v.value = 0
