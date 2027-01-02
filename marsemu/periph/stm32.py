@@ -1039,7 +1039,7 @@ class I2cV2(n32.BusPoll, Base):
             self._isr(clr=self.TC)
             if self.cur is None:
                 self.regs[0x04] &= ~self.STOP
-            elif self._ev is None or self._shift is not None:       # else when the byte is over
+            elif self._ev is None and self._shift is None:          # else when the byte is over, with its acknowledge
                 self._stop()
         elif self.regs[0x18] & self.TCR and v >> 16 & 0xFF:         # RELOAD: the next NBYTES
             self.left = v >> 16 & 0xFF
@@ -1882,7 +1882,10 @@ class AdcV2(Base):
         """The last result was fetched."""
         if self._delayed:
             self._delayed = False
-            self._begin(self.m.now())
+            if self._conv[1] is not None:                   # after the injected sequence
+                self._waits = "next"
+            else:
+                self._begin(self.m.now())
         elif self._due:                                     # a slowed-down conversion comes at its own time
             due, now = self._due, self.m.now()
             span = self._span

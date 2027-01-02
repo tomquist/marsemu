@@ -149,6 +149,12 @@ def test_bytes_keep_their_distance_across_the_slices():
         host.run(0.002 * (k + 1), [("UART5", t, b"x") for t in sent if 0.002 * (k - 1) < t <= 0.002 * k], None)
     assert len(came) == 8 and all(abs(b - a - 520) <= 1 for a, b in zip(came, came[1:]))
 
+    clock.cycles, clock.due, came[:] = 0, [], []                # short slices before a whole one
+    host = McuHost(lambda: (emu, SimpleNamespace(apply=None, report=lambda: None)), (), ("UART5",))
+    for end, got in ((0.001, []), (0.0015, [0.00095]), (0.0035, [0.00147]), (0.0055, [])):
+        host.run(end, [("UART5", t, b"x") for t in got], None)
+    assert came == [2950, 3470]
+
     clock.cycles, clock.due, came[:] = 4000, [], []             # the other way, at the end of each slice
     for end in (0.004, 0.006, 0.008, 0.010):
         clock.cycles = int(end * 1e6)
@@ -160,3 +166,14 @@ def test_bytes_keep_their_distance_across_the_slices():
                 over_the_wire(clock, SimpleNamespace(inject=lambda data: came.append(clock.cycles)), t, 0.002, b"x")
     came += [d[0] for d in clock.due]
     assert all(abs(b - a - 520) <= 1 for a, b in zip(sorted(came), sorted(came)[1:]))
+
+
+def test_what_a_board_sends_is_equally_late_after_a_short_slice(tmp_path):
+    from marsemu.plant.remote import RemoteUartMcu
+    r = RemoteUartMcu("board", _uart_build, (str(tmp_path / "state"),), {}, parallel=False)
+    lags = []
+    for end in (0.001, 0.0015, 0.0035):
+        r.start(end)
+        r.finish()
+        lags.append(r.lag)
+    assert lags == [0.002] * 3

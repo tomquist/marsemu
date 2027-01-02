@@ -1069,6 +1069,7 @@ class Usart(Base):
         #: the channel that sends, and whether the byte on the line is lost (the transmitter went off)
         self.dma_tx = None
         self._cut = False
+        self._break_ev = None       # the end of a requested break
         #: status flags the CPU has seen set: a data access after that clears some of them
         self._seen = 0
         #: a loop that polls the status register: when, registers, status, (cycles, counter) of a turn, equal turns
@@ -1082,11 +1083,11 @@ class Usart(Base):
         super().reset()
         self.regs[self.O_STS] = self.STS_RESET
         for ev in (self.rx_event, self.idle_event, self._tx_ev, self._tx_dma and self._tx_dma[0],
-                   *(rec[0] for rec in self._tx_prev)):
+                   self._break_ev, *(rec[0] for rec in self._tx_prev)):
             if ev:
                 ev.cancel()
         self.rx_event = self.idle_event = None
-        self._tx_ev = self._tx_dma = self.dma_tx = None
+        self._tx_ev = self._tx_dma = self.dma_tx = self._break_ev = None
         self._tx_prev, self._tx_first = [], 0
         self._cut, self._seen = False, 0
         self._tx_hold.clear()
@@ -1306,7 +1307,9 @@ class Usart(Base):
 
     def _send_break(self, done) -> None:
         """A break is requested: ``done`` when it is over.  Who is on the other end does not see it."""
-        self.m.clock.at(self.m.now() + self.byte_cycles(), done, self.name + "-break")
+        if self._break_ev is not None:
+            self._break_ev.cancel()
+        self._break_ev = self.m.clock.at(self.m.now() + self.byte_cycles(), done, self.name + "-break")
         if self.m.strict:
             self.m.violation("unmodelled", self.name + " break", f"{self.name}: a break is not passed on to the other end",
                              note=True)
