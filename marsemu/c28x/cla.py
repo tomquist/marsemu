@@ -19,6 +19,7 @@ Encodings follow the TRM's CLA instruction set (SPRUI10 ch. 10).
 """
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 import struct
@@ -157,6 +158,8 @@ class Cla(C28xPeripheral):
         self._end_ev = None
         self._go: Optional[object] = None       # the running task, a generator
         self._t0 = 0                            # when its first instruction is in D2
+        self._now = 0                           # the cycle after that it may run to
+        self._before = 0                        # its instructions before the load measure was cleared
         self._n = 0                             # its instructions, once it has come to MSTOP
         self.faults = 0
         #: compile tasks to Python (see cla_jit); False = always interpret
@@ -248,13 +251,15 @@ class Cla(C28xPeripheral):
             return
         self._t0 = self.m.clock.cycles + START
         self._go = self._run_task(task)
-        self._n = 0
+        self._n = self._before = 0
         self._end_ev = self.m.clock.at(self._t0, self._advance, "cla")
 
     def _advance(self) -> None:
-        """Run the task as far as its time has come."""
+        """Run the task as far as its time has come, but not past another event that is due."""
         self._end_ev = None
-        now = self.m.clock.cycles - self._t0
+        clock = self.m.clock
+        nd = clock.next_deadline()
+        now = self._now = (clock.cycles if nd is None or nd > clock.cycles else nd - 1) - self._t0
         cpu = self.m.cpu
         while not self._n:
             w32, cpu.w32, cpu.in_cla = cpu.w32, 0, 1
@@ -262,6 +267,8 @@ class Cla(C28xPeripheral):
             try:
                 at = next(go)
             except StopIteration as e:
+                if self._go is not go:
+                    return
                 self._n = e.value
                 break
             finally:
@@ -269,16 +276,23 @@ class Cla(C28xPeripheral):
             if self._go is not go:          # its own write stopped it
                 return
             if at > now:
-                self._end_ev = self.m.clock.at(self._t0 + at, self._advance, "cla")
+                self._wait(self._t0 + at)
                 return
         if self._n - 1 > now:
-            self._end_ev = self.m.clock.at(self._t0 + self._n - 1, self._advance, "cla")
+            self._wait(self._t0 + self._n - 1)
             return
         self._go = None
         if self.m.guard is not None and self._illegal is not None:
             self._halt(self._illegal)
             return
         self._task_end()
+
+    def _wait(self, when: int) -> None:
+        clock = self.m.clock
+        self._end_ev = clock.at(when, self._advance, "cla")
+        if when < clock.cycles:         # overdue too: still in its order among the others that are
+            self._end_ev.when = when
+            heapq.heapify(clock._q)
 
     def _halt(self, pc: int) -> None:
         """It halts there, with MIRUN set, until it is reset; the PIE gets the task's interrupt (TRM 10.4.4)."""
@@ -290,7 +304,7 @@ class Cla(C28xPeripheral):
         """MSTOP is in D2: MIRUN goes off and the PIE gets the interrupt (TRM table 10-19)."""
         task, n = self.running, self._n
         self.task_counts[task] += 1
-        self.task_cycles[task] += n
+        self.task_cycles[task] += max(0, n - self._before)
         self.task_longest[task] = max(self.task_longest[task], n)
         self.running = None
         self.mirun = 0
@@ -299,6 +313,8 @@ class Cla(C28xPeripheral):
 
     def clear_longest(self) -> None:
         self.task_longest = [0] * 9
+        now = self._stop_t if self.stopped else self.m.clock.cycles
+        self._before = max(0, now - self._t0 + 1) if self.running else 0
 
     # ------------------------------------------------------------ registers
     def read(self, off):
@@ -415,10 +431,10 @@ class Cla(C28xPeripheral):
                                 [self.nf, self.zf, self.tf, self.luf, self.lvf, self.rndf32, self.meallow],
                                 self.mrpc)
                 self._in_core = True
-            state, n, pc = _c28x.cla_run(core, self.m.clock.cycles - self._t0, entry)
+            state, n, pc = _c28x.cla_run(core, self._now, entry)
             while not state:
                 yield n
-                state, n, pc = _c28x.cla_run(core, self.m.clock.cycles - self._t0)
+                state, n, pc = _c28x.cla_run(core, self._now)
             if state == 2:
                 self.faults += 1
                 self._illegal = pc

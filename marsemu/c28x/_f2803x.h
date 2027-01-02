@@ -87,6 +87,7 @@ typedef struct {
     uint32_t mifr, miovf, mier, mirun;
     int running;
     uint64_t task_counts[9], task_cycles[9], task_longest[9], overruns[9];
+    int64_t before;             /* instructions of the running task before the load measure was cleared */
     int64_t t0;                 /* when the running task's first instruction is in D2 */
     int64_t end_t;              /* when the running task goes on (an access others see) or ends */
     uint64_t faults;
@@ -265,15 +266,17 @@ static void cla_dispatch(Core *c) {
     if (c->attr && !(a->regs[0x11] & 1)) { cla_halt(c, entry); return; }      /* PROGE = 0: no program to fetch */
     cla_begin(c, entry);
     a->t0 = a->end_t = c->cycles + CLA_START_;
+    a->before = 0;
     fp_recalc(c);
 }
 
-/* run the task as far as its time has come */
+/* run the task as far as its time has come, but not past another event that is due */
 static void cla_advance(Core *c) {
     NCla *a = &c->fp->cla;
     int task = a->running;
     a->end_t = FP_NONE_T;
-    int r = cla_exec(c, c->cycles - a->t0);
+    int64_t other = c->fp->other;
+    int r = cla_exec(c, (c->cycles < other ? c->cycles : other - 1) - a->t0);
     if (r < 0 || a->running != task) return;
     if (r == 0) { a->end_t = a->t0 + c->run.steps; return; }
     if (r == 2) {
@@ -282,12 +285,18 @@ static void cla_advance(Core *c) {
     }
     uint64_t n = (uint64_t)c->run.steps;
     a->task_counts[task]++;
-    a->task_cycles[task] += n;
+    a->task_cycles[task] += n > (uint64_t)a->before ? n - (uint64_t)a->before : 0;
     if (n > a->task_longest[task]) a->task_longest[task] = n;
     a->running = 0;
     a->mirun = 0;
     pie_raise(c, 11, task);
     cla_dispatch(c);
+}
+
+static void cla_clear_load(Core *c) {
+    NCla *a = &c->fp->cla;
+    memset(a->task_longest, 0, sizeof a->task_longest);
+    a->before = a->running ? later(0, (a->stopped ? a->stop_t : c->cycles) - a->t0 + 1) : 0;
 }
 
 static uint32_t cla_read(Core *c, uint32_t off) {

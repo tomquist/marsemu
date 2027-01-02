@@ -123,7 +123,7 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
     }
     case OP_ADC_STOP: adc_stop(c, (int)a); break;
     case OP_CLA_STOP: cla_stop(c, (int)a); break;
-    case OP_CLA_LONGEST: memset(f->cla.task_longest, 0, sizeof f->cla.task_longest); break;
+    case OP_CLA_LONGEST: cla_clear_load(c); break;
     case OP_ADC_READ: r = adc_read(c, (uint32_t)a); break;
     case OP_ADC_WRITE: if (adc_write(c, (uint32_t)a, (uint32_t)b & M16) < 0) goto fail; break;
     case OP_ADC_RESET: adc_reset(c); fp_recalc(c); break;
