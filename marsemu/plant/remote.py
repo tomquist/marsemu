@@ -26,6 +26,10 @@ from .canbus import Frame, Node
 
 log = logging.getLogger(__name__)
 
+#: s, the slice of a device with boards on UARTs.  Their bytes are at least that late from the start: a lag
+#: that grew with the first whole slice after shorter ones would tear a frame apart
+UART_SLICE_S = 0.002
+
 
 def _advance(machine, target: float) -> Optional[tuple]:
     """Run ``machine`` up to ``target`` seconds; (reason, time) if it halted."""
@@ -173,7 +177,7 @@ class McuHost:
         self.emu, self.sync = build(*args)
         self.uarts = {n: self.emu.machine.bus.get(n) for n in uarts}
         self.out: List[tuple] = []
-        self.lag = 0.0                      # the longest slice
+        self.lag = UART_SLICE_S             # or the longest slice
         for name, u in self.uarts.items():
             self.emu.taps.pop(name, None)
             u.device = None
@@ -229,8 +233,8 @@ class RemoteUartMcu:
         self.violations: List[dict] = []
         self._pending: List[tuple] = []
         self._busy = False
-        #: how late what it sends arrives (see :func:`over_the_wire`): the longest slice
-        self.lag = 0.0
+        #: how late what it sends arrives (see :func:`over_the_wire`): a whole slice, or the longest
+        self.lag = UART_SLICE_S
         self._at: Optional[float] = None
         self.host = self.proc = None
         if not parallel:

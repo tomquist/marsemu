@@ -357,6 +357,22 @@ def test_with_autdly_software_may_start_again_before_it_reads():
     assert len(got) == 1
 
 
+def test_a_result_read_during_the_injected_group_lets_the_regular_one_go_on_after_it():
+    m, a, got = adc(seq=(1, 2), cfgr=1 << 14)
+    a.write32(JSQR, 3 << 9)
+    a.write32(SMPR1, 7 << 9)                                    # IN3: 640.5 clocks
+    start(a)
+    step(m, 100)
+    start(a, 8)
+    step(m, 100)
+    assert a.read32(DR) == 101
+    step(m, 2000)
+    assert [ch for ch, _ in got] == [1, 3]
+    step(m, 800)
+    assert [ch for ch, _ in got] == [1, 3, 2] and a.read32(DR) == 203
+    assert got[2][1] - got[1][1] == pytest.approx(LAT + 4 * 653, abs=1)
+
+
 def test_after_an_overrun_results_are_discarded_until_it_is_cleared():
     m, a, _ = adc()
     for _ in range(2):
@@ -575,6 +591,21 @@ def test_an_i2c_read_waits_while_the_data_register_is_full(monkeypatch):
     assert d.read32(0x18) & (TC | STOPF) == STOPF and not d.read32(0x04) & 1 << 14
 
 
+def test_an_i2c_stop_comes_after_the_byte_that_waits_for_the_data_register(monkeypatch):
+    s = Slave(data=b"abc")
+    m, d = i2c(monkeypatch, s)
+    d.write32(0x04, WRITE | 1 << 10 | 3 << 16)
+    step(m, 40 * BIT)                                           # "a" is unread, SCL held low with "b"
+    d.write32(0x04, 1 << 14)
+    step(m, 5 * BIT)
+    assert d.read32(0x18) & (STOPF | BUSY) == BUSY
+    assert d.read32(0x24) == ord("a")
+    step(m, 2 * BIT + 2)                                        # its acknowledge and the stop
+    assert d.read32(0x18) & (RXNE | STOPF | BUSY) == RXNE | STOPF and d.read32(0x24) == ord("b")
+    step(m, 20 * BIT)
+    assert not d.read32(0x18) & RXNE and s.data == [ord("c")] and s.ended == 1
+
+
 def test_i2c_events_count_from_the_access_and_a_stop_clears_tc(monkeypatch):
     m, d = i2c(monkeypatch, Slave())
     monkeypatch.setattr(m, "now", lambda: m.clock.cycles + 5000)        # in the middle of a slice
@@ -745,6 +776,21 @@ def test_a_break_request_ends_by_itself():
     u.write32(0x18, 2)
     assert u.read32(0x1C) >> 18 & 1
     step(m, 2 * u.byte_cycles())
+    assert not u.read32(0x1C) >> 18 & 1
+
+
+def test_a_reset_drops_the_break_request():
+    m, u = port()
+    n = u.byte_cycles()
+    u.write32(0x18, 2)
+    step(m, n // 2)
+    u.reset()
+    u.write32(0x0C, m.clock.hz // 115200)
+    u.write32(0x00, 0x2D)
+    u.write32(0x18, 2)
+    step(m, n * 3 // 4)                                         # the first one would be over
+    assert u.read32(0x1C) >> 18 & 1
+    step(m, n // 2)
     assert not u.read32(0x1C) >> 18 & 1
 
 
