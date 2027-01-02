@@ -382,8 +382,14 @@ class Epwm(C28xPeripheral):
 
     # ---------------------------------------------------------- outputs
     def duty(self, ch: str = "A") -> float:
-        """Fraction of the period output ``ch`` ("A"/"B") is high, from the
-        action qualifier and the compare values (ignoring dead band)."""
+        """Fraction of the period that the pin of output ``ch`` ("A"/"B") is high; 0
+        while the pin is set to something else."""
+        d, pins = self.block_duty(ch), self.m.pins
+        return d if not d or pins is None or pins.pwm(f"EPWM{self.index}{ch}") else 0.0
+
+    def block_duty(self, ch: str) -> float:
+        """What the block makes of it, whatever the pins: from the action
+        qualifier and the compare values (ignoring dead band)."""
         self._catch_up()
         if self.tz_forced:
             tzctl = self.r(0x14)
@@ -624,6 +630,8 @@ class Ecap(C28xPeripheral):
         polarity the current capture stage waits for (CAPxPOL: 0 = rising)."""
         ctl2 = self.r(0x15)
         if self.stopped or not ctl2 & 0x10 or ctl2 & 0x200:   # no clock, counter stopped, or APWM mode
+            return
+        if self.m.pins is not None and not self.m.pins.into("ECAP1"):
             return
         ctl1 = self.r(0x14)
         evt = self.ptr + 1

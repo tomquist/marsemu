@@ -42,6 +42,7 @@ def machine(strict=False, code=SPIN):
                  + code.ljust(0x100, b"\xff") + SPIN)
     if strict:
         enable(m)
+        m.pins = None                # wired without a set-up: the pins have tests of their own (test_pins.py)
         rcc = m.bus.get("RCC")
         rcc.write32(APB1EN, 0xFFFFFFFF)
         rcc.write32(APB2EN, 0xFFFFFFFF)

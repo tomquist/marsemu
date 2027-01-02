@@ -96,6 +96,7 @@ import struct
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
+from ..wiring import wire
 from .cosim import EmulatorCanNode
 from .protection import BridgeLimit, TripFaults, TripLatch
 from .remote import RemoteMcu
@@ -333,7 +334,10 @@ class MicroPlant(TripFaults):
         bus.get("I2C1").devices[EEPROM_ADDR] = self.eeprom
         if eeprom_path:
             emu.persist.append(self.eeprom)
+        wire(m, "inverter")
         self.gpio["A"].set_input(1, 0)
+        for port, pin in (RELAY_GRID, RELAY_GRID2, RELAY_EPS):
+            self.gpio[port].board(pin)
         self.latch = TripLatch(bus, FAULT_INPUTS, FAULT_LATCH_OK, FAULT_RESET, self._latch_changed)
         #: COMP3 is the zero-crossing detector, see _on_trigger
         bus.get("COMP").elsewhere.add(3)
@@ -370,7 +374,7 @@ class MicroPlant(TripFaults):
         return _clip(REF + v / self.io.bat_v_per_count)
 
     def _pin(self, pp) -> int:
-        return self.gpio[pp[0]].pin_out(pp[1])
+        return self.gpio[pp[0]].level_on(pp[1])
 
     def grid_relays_closed(self) -> bool:
         return bool(self._pin(RELAY_GRID) and self._pin(RELAY_GRID2))

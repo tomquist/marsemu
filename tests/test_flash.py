@@ -154,7 +154,8 @@ def test_bytes_lost_during_a_flash_operation_are_a_note():
         if not flash:                                               # nobody reads the port at all
             m.load_flash(b"\xfe\xe7", 0x200)
             m.reset()
-        m.bus.get("RCC").write32(0x18, 1 << 14)
+        m.bus.get("RCC").write32(0x18, 1 << 14 | 1 << 2)
+        m.bus.get("GPIOA").write32(0x04, 0x44444444)           # RX is an input
         u = m.bus.get("USART1")
         u.write32(u.O_BRR, u.pclk() // 1_000_000)
         u.write32(u.O_CR1, 0x2004)
@@ -167,7 +168,8 @@ def test_a_flash_operation_is_no_excuse_for_code_in_ram():
     m, f = chip(strict=True)
     m.write(RAM + 0x100, m.read(0x08000200, 0x1C))
     m.set_reg("pc", RAM + 0x101)
-    m.bus.get("RCC").write32(0x18, 1 << 14)
+    m.bus.get("RCC").write32(0x18, 1 << 14 | 1 << 2)
+    m.bus.get("GPIOA").write32(0x04, 0x44444444)           # RX is an input
     u = m.bus.get("USART1")
     u.write32(u.O_BRR, u.pclk() // 1_000_000)
     u.write32(u.O_CR1, 0x2004)

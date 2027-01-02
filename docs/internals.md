@@ -323,6 +323,8 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   size (`DATFF`) can only change while disabled.
 * *unmodelled*: a wait loop ended only because marsemu made up a register's value; an
   address at which it knows no peripheral is a note.
+* *pins*: a peripheral's signal reaches the board only over a pin that is set up for it, and a GPIO that the board reads
+  only as an output: [Pins](#pins-and-the-boards-wiring).
 * *power stage* (B2500): an enable pin counts only as an output of the port, and
   a PV converter only while the timer that makes its references runs with its
   channels and outputs on, in a PWM mode at 1 kHz or more (assumed limit; the firmware uses 36 kHz) or forced to a level.
@@ -332,7 +334,7 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
 
 An empty list is no proof that a firmware works on a device. Not covered: the time
 instructions take, the MPU, DMA to a peripheral without a clock, the clocks and set-up of the external memory
-and the QSPI window, pin multiplexing, the
+and the QSPI window, the
 front end's open-wire detection and ship mode, what holds its CTL, CHGD, DSGD and ALARM pins on the
 B2500's board, a slave that holds SDA low after
 a transfer the MCU broke off, a UART's
@@ -383,6 +385,97 @@ Not covered here: the G4's timers beyond what the N32's rules say, write protect
 the option bytes' effects, the ECC, how the bit rate of the FDCAN fits the other nodes, the clock of the I2C against
 its set-up and hold times, the SPI's receive FIFO (one frame here) and data packing, the
 operational amplifiers, and what is [not modelled](#peripherals) of the comparators, the DAC and the HRTIM's faults.
+
+### Pins and the boards' wiring
+
+A UART, SPI, I2C, CAN, timer, HRTIM, ePWM or capture signal goes over the pin that the firmware connects it
+to. `core/pins.py` works that out from the registers of the GPIO ports and the remapping, when one of them has
+changed: a byte on its way only costs a look-up. In strict mode a signal without a pin is lost, and *pins* in
+`violations()` names the signal, the pins it could have and the register that is in the way. With `--lenient`
+all signals are connected, and what would be missing is only logged (`emu.pins`).
+
+* **N32G45x** (reference manual, 7.2): the `AFIO_RMP_CFG` registers choose a block's pins (tables 7-12 to
+  7-36), `PL_CFG` and `PH_CFG` what each pin is. An output needs an alternate function output, an input any
+  mode but analog, where the input stage is off (7.2.1, table 7-2). An output mode on an input pin is a note
+  if nothing drives against the signal (an alternate function or an open drain), and a violation with a
+  push-pull general output. Exempt are the signals for which tables 7-43 to 7-48 allow it (SPI data lines, a
+  UART's TX in half duplex, QSPI data). I2C with a push-pull output is a
+  note. So are two blocks that drive the same pin. The five pins of the debug port (PA13 to PA15, PB3, PB4)
+  belong to nothing else until `SW_JTAG_CFG` releases them. A remap value that the manual calls unused gives
+  no pin. The manual contradicts itself in three places: for I2C2 and I2C3 fully remapped (the register's text
+  swaps PA4/PA5 and PC4/PC5 between them) the table counts, which the datasheet confirms; QSPI on PF0 to PF5
+  is accepted with both values given.
+* **STM32G4 and STM32F0**: `MODER` and `AFRL`/`AFRH`, with the datasheets' tables (`data/pins_stm32.json`).
+  Two pins with the same input signal are a note: the manual does not say which one counts. A timer's capture
+  channel needs no pin if `TISEL` takes it from a comparator, and with `CCxS` = 2 it is the other channel's pin.
+  `CR2.SWAP` exchanges a UART's RX and TX; that is a note, as no board is known to have its lines that way, and the
+  emulated board is connected all the same.
+* **C2000** (SPRUI10, 1.4): `GPAMUX1`, `GPAMUX2` and `GPBMUX1`; the eCAN needs `TXFUNC` and `RXFUNC`, too. An
+  input with no pin, or with two, is not connected at all (table 1-59), so two pins are a violation here. The
+  ADC and the comparators get their inputs whatever `AIOMUX1` says (figure 1-56), so that is not looked at.
+  The TX and RX FUNC bits of the LIN are mentioned in the manual, but in no register description: not looked
+  at. `GPAPUD` has its reset value and no effect.
+
+What happens then, and when it is listed:
+
+* A byte sent without a pin is a violation at once. A PWM output is one after 100 ms, as firmware may start
+  the timer first and connect its pin last; the board sees a duty of 0 until then. An input is one 100 ms
+  after something came in, or a note if its pin was set up meanwhile. A reset within that time ends the wait, and
+  nothing is listed.
+* SPI without a clock pin: the device sees nothing. Without MOSI it gets 0xFF, without MISO the MCU reads 0
+  (both assumed: the manuals do not say what a block reads that no pin is connected to, or what the board does
+  with an open line). Only the missing MISO is a note, not a violation: a master that just sends needs none, and its
+  registers do not tell. With one data line (`BIDIRMODE`) that is MOSI, and a receive-only master needs no MOSI
+  (table 7-45). The NSS pin is not looked at, as the boards select with a GPIO. Of the QSPI, NSS, CLK and IO0 have to
+  be outputs; IO1 may be an input (said before table 7-36). That is looked at for standard frames only: that dual and
+  quad frames need IO1 (and IO2, IO3) as outputs when they send is not checked.
+* I2C starts only with both lines; else nothing moves on the bus, as with the other refusals there (assumed).
+* A CAN frame waits in its mailbox until both pins are there, and the firmware can give it up meanwhile (`ABRQM`,
+  `TXBCR`, `TRR`): a controller sends only once it has seen the bus idle. It is a violation after 100 ms. A
+  controller that is off or being set up hears nothing and needs no pin yet. That one without its RX pin still
+  enters and leaves the initialisation mode is a simplification.
+* ADC inputs, the STM32G4's comparator inputs and the N32G45x's DAC outputs want analog mode: a
+  digital input there is a note, as the conversion works, and so is a pin given to another block: control 146 to 148 of the Venus C/E leave
+  COMP5 on PB13, an output of the HRTIM. A general output is a violation, and the ADC reads its level.
+  N32G45x: the pins of ADC3 and ADC4 are not in the datasheet of the N32G452 and are not checked.
+* Not checked: the outputs of the STM32G4's DACs (which of them reach a pin is up to `MCR.MODE`), the comparators'
+  inverting inputs, RTS, CTS and clock lines of the UARTs, ETR and break inputs, the comparators' outputs, the
+  HRTIM's external events and fault inputs, the QSPI's IO2 and IO3, external interrupts beyond what the pin
+  reads, the trip zone pins of the ePWMs, and that PD0 and PD1 of the smaller N32 packages are the crystal's
+  unless `PD01_RMP` is set (the boards' packages are not known).
+
+Board models see a port's pin (`Gpio.level_on`, `levels`, `watchers`) as the chip drives it. A relay, a MOSFET
+or a converter's enable is off while its pin is no general output, so also during a reset; a chip select or a
+bit-banged I2C line is high. These levels are assumed (pull-downs and pull-ups on the board), a pull-up inside
+the MCU is not taken into account. A pin that the board reads and that is still no output 100 ms after the
+firmware wrote it is a violation.
+
+The boards' wiring is not published. `tools/pins.py` runs images for a few seconds each and lists the pin of
+each signal (the HRTIM's and the ePWMs' outputs come from runs of whole devices, one or two versions each). All versions of a
+board's firmware that were available agree, so `marsemu/wiring.py` takes that as the wiring. A firmware that puts a signal on another pin the chip allows gets a note in strict mode: the
+signal leaves the chip and the emulated board still gets it, but the real board may have nothing there.
+Signals that are missing here were not seen in use, which does not mean that the pin is free.
+
+| Board | Signals and pins |
+| --- | --- |
+| `b2500-v1` | USART1: TX PA9, RX PA10; UART5: TX PB8, RX PB9; TIM2: CH3 PA2, CH4 PA3; TIM8: CH3 PC8, CH4 PC9; ADC1: IN1 PA0, IN2 PA1, IN3 PA6; ADC2: IN4 PA7, IN5 PC4, IN8 PC2, IN9 PC3, IN12 PC5; I2C2: SCL PA4, SDA PA5 |
+| `b2500-v2` | USART1: TX PA9, RX PA10; UART5: TX PB8, RX PB9; TIM2: CH3 PA2, CH4 PA3; TIM8: CH3 PC8, CH4 PC9; ADC1: IN1 PA0, IN2 PA1, IN3 PA6, IN6 PC0, IN7 PC1; ADC2: IN4 PA7, IN5 PC4, IN8 PC2, IN9 PC3, IN12 PC5; I2C2: SCL PB10, SDA PB11 |
+| `b2500-v3` | USART1: TX PA9, RX PA10; UART5: TX PB8, RX PB9; TIM2: CH3 PA2, CH4 PA3; TIM8: CH3 PC8, CH4 PC9; ADC1: IN1 PA0, IN2 PA1, IN3 PA6, IN6 PC0, IN7 PC1; ADC2: IN4 PA7, IN5 PC4, IN8 PC2, IN9 PC3, IN12 PC5; I2C2: SCL PB10, SDA PB11 |
+| `jupiter` | USART1: TX PA9, RX PA10; USART2: TX PC8, RX PC9; UART7: TX PC4, RX PC5; USART3: TX PD8, RX PD9; CAN1: RX PA11, TX PA12; SPI2: SCK PE11, MISO PE12, MOSI PE13 |
+| `venus` | USART2: TX PD5, RX PD6; LPUART1: RX PB10, TX PB11; FDCAN2: RX PB5, TX PB6; I2C1: SCL PA15, SDA PB9; TIM1: CH1N PC13; TIM3: CH1 PB4; TIM15: CH2 PA3; ADC1: IN3 PA2, IN8 PC2, IN9 PC3; ADC2: IN1 PA0, IN4 PA7; ADC3: IN1 PB1, IN2 PE9, IN3 PE13; ADC4: IN1 PE14, IN2 PE15, IN4 PB14; ADC5: IN10 PD13, IN12 PD8, IN13 PD9; HRTIM1: CHA1 PA8, CHA2 PA9, CHB1 PA10, CHB2 PA11, CHC1 PB12, CHC2 PB13, CHE1 PC8, CHE2 PC9, CHF1 PC6, CHF2 PC7 |
+| `venus3` | UART6: TX PE2, RX PE3; USART1: TX PA9, RX PA10; USART2: TX PC8, RX PC9; CAN1: RX PA11, TX PA12; I2C1: SCL PB8, SDA PB9; SPI2: SCK PB13, MISO PB14, MOSI PB15; QSPI: NSS PA4, CLK PA5, IO0 PA6, IO1 PA7 |
+| `venus-mini` | USART2: TX PA2, RX PA3; USART3: TX PB10, RX PB11; UART4: TX PC10, RX PC11; UART5: TX PC12, RX PD2; UART7: TX PC4, RX PC5; SPI1: SCK PA5, MISO PA6, MOSI PA7 |
+| `ct00x` | USART1: TX PA9, RX PA10; USART2: TX PA2, RX PA3; USART3: RX PB11 |
+| `hmi` | LINTXA: GPIO22; LINRXA: GPIO23; SDAA: GPIO32; SCLA: GPIO33; SCIRXDA: GPIO28; SCITXDA: GPIO29; ECAP1: GPIO24; EPWM1A: GPIO0; EPWM2A: GPIO2; EPWM3A: GPIO4; EPWM4A: GPIO6 |
+| `mppt` | LINTXA: GPIO22; LINRXA: GPIO23; SDAA: GPIO32; SCLA: GPIO33; CANRXA: GPIO30; CANTXA: GPIO31; EPWM3A: GPIO4; EPWM4A: GPIO6 |
+| `bms` | CAN1: RX PA11, TX PA12; SPI1: SCK PA5, MISO PA6, MOSI PA7; USART1: TX PA9, RX PA10; UART4: TX PD0, RX PD1; USART2: TX PD5, RX PD6; ADC1: IN1 PA0, IN2 PA1, IN9 PC3 |
+| `inverter` | FDCAN1: RX PD0, TX PD1; I2C1: SCL PA15, SDA PB9; TIM1: CH1N PC13; TIM3: CH1 PB4; USART1: TX PE0, RX PE1; ADC1: IN3 PA2, IN4 PA3, IN14 PB11; ADC2: IN5 PC4, IN11 PC5, IN12 PB2, IN13 PA5; ADC3: IN2 PE9, IN3 PE13, IN6 PE8; ADC4: IN1 PE14, IN2 PE15, IN11 PD14, IN16 PE12; ADC5: IN9 PD12, IN12 PD8; HRTIM1: CHA1 PA8, CHA2 PA9, CHC1 PB12, CHC2 PB13, CHD1 PB14, CHD2 PB15, CHE1 PC8, CHF1 PC6 |
+| `mini-inverter` | USART1: TX PB6, RX PB7; USART3: TX PC10, RX PC11; UART5: TX PC12, RX PD2; TIM2: CH3 PB10, CH4 PB11; ADC1: IN1 PA0, IN3 PA2, IN8 PC2, IN9 PC3; ADC2: IN3 PA6, IN4 PA7, IN5 PC4, IN13 PA5, IN17 PA4; ADC3: IN1 PB1, IN12 PB0; HRTIM1: CHA1 PA8, CHA2 PA9, CHB1 PA10, CHB2 PA11 |
+| `mini-dcdc` | HRTIM1: CHA1 PA8, CHA2 PA9, CHB1 PA10, CHB2 PA11; UART5: TX PC12, RX PD2; USART3: TX PB10, RX PB11 |
+
+`bms` covers all packs' boards: those of the Venus A and E 3.0 use USART1 and the ADC, the others UART4 and
+USART2. Of `venus3`, the Venus A has its RS-485 on USART1, the D and E 3.0 on USART2. `inverter` is the one of
+the Venus D and E 3.0; of the E 3.0 alone USART1 was seen. USART3 of the `ct00x` was seen on the CT003 only.
 
 ## TI C2000 (Saturn M microinverter, MPPT board)
 
@@ -500,7 +593,8 @@ native accelerator:
 
 Not covered: TI's flash API, the low-power modes STANDBY and HALT, a missing clock, the cycles a register write needs to
 take effect, the clock of the HRPWM, what a serial block or the eCAN was sending when its clock went off, and serial
-settings (SCI, LIN, SPI and I2C take what they get). The strict mode costs a few percent of speed.
+settings (SCI, LIN, SPI and I2C take what they get).
+What needs a pin: [Pins](#pins-and-the-boards-wiring). The strict mode costs a few percent of speed.
 
 ## FC41D
 
@@ -669,7 +763,7 @@ that fails is started again up to twice, each time with a warning.
 
 ```text
 marsemu/
-  core/       machine.py (CPU, exceptions, run loop) · nvic.py · bus.py · clock.py · ucount.py · guard.py (+ _guard.c)
+  core/       machine.py (CPU, exceptions, run loop) · pins.py (pin multiplexing) · nvic.py · bus.py · clock.py · ucount.py · guard.py (+ _guard.c)
   periph/     n32g45x.py · stm32.py · hrtim.py   (peripheral models + SoC builders)
               ka495xx.py · sh36735.py · sh367309.py (battery front ends) · i2c_gpio.py (bit-banged I2C)
   fc41d/      module.py (AT engine) · firmware.py (the module's own firmware) · net.py · mqtt.py · cloud.py

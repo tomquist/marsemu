@@ -130,6 +130,7 @@ class Ch395(SpiDevice):
         self.host_port = self.listener.getsockname()[1]
         # wiring
         self.cs_gpio.watchers.append(self._cs_watch)
+        self.cs_gpio.board(self.cs_pin, low=False)
         machine.bus.get(rst[0]).drive_watchers.append((rst[1], self._rst_changed))
         self.in_reset = (machine.bus.get(rst[0]).driven(rst[1]) == 0)
         if spi is not None:

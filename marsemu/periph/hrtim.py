@@ -429,8 +429,9 @@ class Hrtim:
 
     @property
     def outputs(self) -> int:
-        """The enabled outputs, see :class:`HrtimCommon`."""
-        return self.common.outputs
+        """The enabled outputs, see :class:`HrtimCommon`, that are on their pins."""
+        out, pins = self.common.outputs, self.m.pins
+        return pins.hrtim(out) if out and pins is not None else out
 
     @outputs.setter
     def outputs(self, bits: int) -> None:

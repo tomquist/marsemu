@@ -20,7 +20,8 @@ device.  In strict mode, the default on the N32G45x, STM32G4 and STM32F0 boards,
   refuses what its datasheet does not allow on the bus;
 * I2C and SPI need their set-up, and nobody answers for an I2C chip marsemu does not know;
 * DMA channels, ADCs and the DAC do nothing without the mapping, the request bit,
-  the clock or the trigger they need.
+  the clock or the trigger they need;
+* a signal needs a pin that is set up for it, an enable an output (:mod:`marsemu.core.pins`).
 
 Each is an entry of :meth:`marsemu.core.machine.Machine.violations`; an access to
 a peripheral without its clock is only a note there, as shipped firmware makes
@@ -35,6 +36,7 @@ from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 from unicorn import UC_PROT_EXEC, UC_PROT_READ
 
 from .bus import Peripheral
+from .pins import attach
 
 log = logging.getLogger("emu.strict")
 
@@ -208,3 +210,4 @@ def enable(machine, seed: int = 0) -> None:
     for p in m.bus.peripherals.values():
         if hasattr(p, "strict_rx"):
             p.strict_rx = True
+    attach(m)

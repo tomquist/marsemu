@@ -140,6 +140,8 @@ class PowerStage(TripFaults):
         # COMP3 is the zero-crossing detector, see _on_trigger
         m.bus.get("COMP").elsewhere.add(3)
         self.limit = BridgeLimit(m, 0xF)
+        self.gpio["D"].board(3)              # grid relay
+        self.gpio["A"].board(12)             # bypass of the precharge resistor
         # PD2: board variant strap, read once at boot
         self.gpio["D"].set_input(2, 1 if self.spec.variant else 0)
         self._gain_i = I_GRID_PER_COUNT if self.spec.variant else I_GRID_PER_COUNT_V0
@@ -161,10 +163,10 @@ class PowerStage(TripFaults):
 
     # -- inputs from the firmware
     def relay_closed(self) -> bool:
-        return bool(self.gpio["D"].pin_out(3))
+        return bool(self.gpio["D"].level_on(3))
 
     def bypass_closed(self) -> bool:
-        return bool(self.gpio["A"].pin_out(12))
+        return bool(self.gpio["A"].level_on(12))
 
     TRIPS = tuple(FAULT_INPUTS)
 
@@ -238,7 +240,7 @@ class PowerStage(TripFaults):
         else:
             v_inv = 0.0
         self.v_inv = v_inv
-        relay = self._gpio_d.pin_out(3)
+        relay = self._gpio_d.level_on(3)
         if relay and bridge:
             i0 = i
             i += (v_inv - v_grid - s.r_ohm * i) * ts / s.l_h
@@ -257,7 +259,7 @@ class PowerStage(TripFaults):
         i_llc = 0.0
         if self.llc_on():
             target = s.llc_ratio * self.llc_gain() * vbat
-            r = s.llc_r_ohm if self._gpio_a.pin_out(12) else s.precharge_r_ohm
+            r = s.llc_r_ohm if self._gpio_a.level_on(12) else s.precharge_r_ohm
             i_llc = (target - vbus) / r
             if i_llc < 0 and self.node.over:         # over-voltage protection on the battery side
                 i_llc = 0.0

@@ -35,9 +35,10 @@ from __future__ import annotations
 import logging
 import struct
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..periph.ka495xx import Ka495xx
+from ..wiring import wire
 from .battery import LfpPack, _interp
 from .canbus import CanBus, Frame, Node
 from .cosim import CoSim, EmulatorCanNode
@@ -440,7 +441,13 @@ class CodingLine:
 
     def chain_out(self) -> int:
         port, pin = self.CHAIN_OUT
-        return self.emu.machine.bus.get(port).pin_out(pin)
+        return self.emu.machine.bus.get(port).level_on(pin)
+
+    def board_pins(self, *pins: Tuple[str, int]) -> None:
+        """The chain output and ``pins``, the MOSFETs' enables: all off while the chip does not drive them."""
+        wire(self.emu.machine, "bms")
+        for port, pin in (self.CHAIN_OUT, *pins):
+            self.emu.machine.bus.get(port).board(pin)
 
     def set_chain_in(self, driven: int) -> None:
         """``driven``: the previous pack's output (high pulls this input low)."""
@@ -462,6 +469,7 @@ class BmsFrontEnd(CodingLine):
         self.afe.measure = self._measure
         m.bus.get("SPI1").device = self.afe
         m.bus.get("GPIOA").set_input(6, 1)          # AFE ready line
+        self.board_pins(("GPIOC", 5), ("GPIOB", 0), ("GPIOB", 2))
         self.cell_offsets_mv: List[float] = [0.0] * 16
 
     def _measure(self, chip: Ka495xx) -> None:
@@ -477,8 +485,7 @@ class BmsFrontEnd(CodingLine):
 
     def mos(self) -> Dict[str, bool]:
         m = self.emu.machine
-        c = m.bus.get("GPIOC").regs.get(0x0C, 0)
-        b = m.bus.get("GPIOB").regs.get(0x0C, 0)
+        c, b = m.bus.get("GPIOC").levels(), m.bus.get("GPIOB").levels()
         return {"charge": bool(c >> 5 & 1), "discharge": bool(b & 1), "precharge": bool(b >> 2 & 1)}
 
 

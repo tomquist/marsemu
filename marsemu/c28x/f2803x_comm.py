@@ -64,7 +64,8 @@ class _Uart(C28xPeripheral):
             return
         b = self.rx_q.popleft()
         self.rx_total += 1
-        if self.rx_enabled() and not self.stopped:
+        pins = self.m.pins
+        if self.rx_enabled() and not self.stopped and (pins is None or pins.into(self.RX_PIN)):
             if len(self.rx_fifo) >= self.rx_capacity():
                 self.overruns += 1
                 self.on_overrun()
@@ -100,10 +101,12 @@ class _Uart(C28xPeripheral):
         b = self.tx_fifo.popleft()
         self.tx_total += 1
         data = bytes([b])
-        if self.device is not None:
-            self.device.on_tx(data)
-        for fn in self.tx_listeners:
-            fn(data)
+        pins = self.m.pins
+        if pins is None or pins.out(self.TX_PIN):
+            if self.device is not None:
+                self.device.on_tx(data)
+            for fn in self.tx_listeners:
+                fn(data)
         if self.tx_fifo:
             self._tx_ev = self.m.clock.after(self.byte_cycles(), self._tx_byte, "uart-tx")
         self.tx_update()
@@ -118,6 +121,7 @@ class Sci(_Uart):
     reg_names = {0x0: "SCICCR", 0x1: "SCICTL1", 0x2: "SCIHBAUD", 0x3: "SCILBAUD", 0x4: "SCICTL2", 0x5: "SCIRXST",
                  0x6: "SCIRXEMU", 0x7: "SCIRXBUF", 0x9: "SCITXBUF", 0xA: "SCIFFTX", 0xB: "SCIFFRX", 0xC: "SCIFFCT",
                  0xF: "SCIPRI"}
+    TX_PIN, RX_PIN = "SCITXDA", "SCIRXDA"
     pie_rx = (9, 1)
     pie_tx = (9, 2)
 
@@ -225,6 +229,7 @@ class Lin(_Uart):
                  0x12: "SCIINTVECT1", 0x14: "SCIFORMAT", 0x16: "BRSR", 0x18: "SCIED", 0x1A: "SCIRD", 0x1C: "SCITD",
                  0x22: "SCIPIO2", 0x30: "LINCOMP", 0x48: "IODFTCTRL"}
     reg_names.update({k + 1: v + "_H" for k, v in list(reg_names.items())})
+    TX_PIN, RX_PIN = "LINTXA", "LINRXA"
     #: SCIFLR bits
     TXRDY, RXRDY, TXEMPTY, OE = 1 << 8, 1 << 9, 1 << 11, 1 << 25
     #: registers whose reads have no side effect and do not depend on time
@@ -478,6 +483,9 @@ class I2c(C28xPeripheral):
         super().write(off, v)
 
     def _start(self, mdr):
+        pins = self.m.pins
+        if pins is not None and not pins.bus("SCLA", "SDAA"):
+            return
         sar = self.r(0x7) & 0x7F
         read = not mdr & self.TRX
         n = self.r(0x5) or 0x10000

@@ -148,6 +148,8 @@ class Machine:
         self.debugger = False
         #: refuse what the chip refuses (see core.strict)
         self.strict = False
+        #: which pins carry which signals (core.pins.attach); None: everything is connected
+        self.pins = None
         self._violations: Dict[tuple, dict] = {}
         self._bus_error: Optional[int] = None       # address of an access that found nothing
         self._fetch_error: Optional[int] = None     # and of an instruction fetch
