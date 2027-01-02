@@ -331,10 +331,10 @@ class GdbServer:
             m._emulate_unmask(pc)
             return "S05"
         self._stepping_over = pc
-        m.stepping = True
         try:
             for _ in range(2):
                 m.begin_slice()
+                m.stepping = True
                 try:
                     m.counter.start(pc | 1, 0, 1)
                 except UcError as e:
@@ -343,10 +343,10 @@ class GdbServer:
                         m._bus_error = m._fetch_error = None
                         break
                 finally:
+                    m.stepping = False
                     m.end_slice()       # before a fault, whose entry is charged by itself
                 if not m._checked() or m.pc != pc or m._stop:
                     break                       # else it was listed only: now it is done
         finally:
             self._stepping_over = None
-            m.stepping = False
         return "S05"

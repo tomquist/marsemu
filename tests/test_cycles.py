@@ -221,6 +221,15 @@ def test_code_written_from_python_is_timed_anew(alias):
     assert (m.guard.total() - t) / (m.guard.insns - n) == pytest.approx(5 / 3, rel=0.01)
 
 
+def test_the_instruction_behind_a_changed_wide_one_is_timed_anew():
+    m = machine("f8d1 2000 681a", regs={"r1": RAM, "r3": RAM})
+    m.guard.start(AT | 1, AT + 6, 100)
+    m.write(AT, hw("f8c1"))                                     # ldr.w -> str.w
+    t = m.guard.total()
+    m.guard.start(AT | 1, AT + 6, 100)
+    assert m.guard.total() - t == 3
+
+
 def test_the_last_instruction_is_remembered_when_its_entry_goes():
     """The next one's time depends on it, and is kept."""
     m = machine("2901 680a", regs={"r1": RAM})
@@ -399,6 +408,56 @@ def test_cpu_load():
     assert m.cpu_load()["load"] < 0.01 and not m.cpu_load()["interrupts"]
 
 
+def handler_of_1000_turns():
+    """3000 cycles in SVCall, after which the CPU goes on in a loop."""
+    return svc(handler="f240 30e8 3801 d1fd 4770", slice_cycles=100)
+
+
+def test_cpu_load_counts_a_handler_that_still_runs():
+    m = handler_of_1000_turns()
+    m.run(cycles=1000)
+    for _ in range(2):
+        assert m.cpu_load()["interrupts"]["SVCall"]["load"] == pytest.approx(1, abs=0.03)
+    m.reset_cpu_load()
+    m.run(cycles=1000)
+    assert m.cpu_load()["interrupts"]["SVCall"]["load"] == pytest.approx(1, abs=0.01)
+    m.run(cycles=2000)
+    irq = m.cpu_load()["interrupts"]["SVCall"]
+    assert irq["count"] == 0 and irq["load"] == pytest.approx(2 / 3, abs=0.02)
+    assert irq["longest_run_us"] == pytest.approx(3000 / 144, rel=0.02)
+
+
+def test_a_reset_keeps_the_time_of_the_handler_it_ends():
+    m = handler_of_1000_turns()
+    m.run(cycles=1000)
+    m.reset("watchdog")
+    u = m.nvic.usage[11]
+    assert u.own == u.run == pytest.approx(985, abs=15)
+
+
+def test_short_slices_take_no_more_time_than_long_ones():
+    m = machine("3401 3401 3401 3401 3401 3401 3401 3401")
+    m.cpu_speed = 200
+    t = m.clock.cycles
+    for i in range(8):
+        m.begin_slice()
+        m.counter.start(AT + 2 * i | 1, 1, 1)
+        m.end_slice()
+    assert m.clock.cycles - t == 4
+
+
+def test_the_average_keeps_its_fractions(monkeypatch):
+    monkeypatch.setattr(G, "ON_INSN", None)
+    m = machine("3401 3401 3401 3401", cpi=2.5)
+    c = m.counter
+    for i in range(4):
+        c.start(AT + 2 * i | 1, 1, 1)
+    assert (c.total(), c.insns) == (10, 4)
+    for _ in range(10):
+        c.add_emulated(AT, 2, 1)
+    assert (c.total(), c.insns) == (35, 14)
+
+
 def test_without_the_c_extension_instructions_take_the_average(monkeypatch):
     said = []
     monkeypatch.setattr(G, "ON_INSN", None)
@@ -478,3 +537,11 @@ def test_a_step_into_a_fault_counts_the_entry_once():
     t = m.clock.cycles
     gdb(m)._step()
     assert m.pc == HANDLER and 12 <= m.clock.cycles - t <= 14
+
+
+def test_a_step_over_an_exception_entry_and_its_return_counts_them_once():
+    m = svc()
+    for pc, n in ((HANDLER, 1 + 12), (AT + 2, 1 + 10)):
+        t, c = m.clock.cycles, m.guard.total()
+        gdb(m)._step()
+        assert m.pc == pc and m.clock.cycles - t == m.guard.total() - c and n <= m.clock.cycles - t <= n + 2
