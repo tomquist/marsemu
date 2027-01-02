@@ -242,6 +242,26 @@ def test_a_trip_during_the_reset_is_an_edge_only():
     assert m.bus.get("EXTI").read32(0x14) == 1 << 2 and not plant.latch.latched
 
 
+@pytest.mark.parametrize("make", [_d, _ce])
+def test_the_comparators_see_that_the_current_is_gone(make):
+    m, plant = make()
+    dac, comp = m.bus.get("DAC3"), m.bus.get("COMP")
+    dac.write32(0x00, 1)
+    dac.write32(0x08, 0x900)
+    comp.write32(0x00, 0x41)
+    common = m.hrtim.common
+    common.write32(common.EECR1, (1 | 1 << 3) << 18)        # event 4: COMP1, rising
+    m.hrtim.units["M"].write32(0x00, 1 << 17)
+    m.hrtim.units["A"].write32(0x40, 1 << 24)
+    plant.limit.apply(60.0, 0.05)
+    assert comp.output(1)
+    comp.drive("PA1", 2048)
+    comp.drive("PA1", 3248)
+    plant._on_trigger(1)                                    # the bridge is off
+    assert plant.i == 0 and not comp.output(1) and comp.inputs["PA1"] == comp.inputs["PB0"] == 2048
+    assert m.hrtim.take_cut() == 0 and plant.limit.cuts == 1    # the one of apply()
+
+
 def test_trip_names_and_values_are_checked():
     _, plant = _d()
     assert plant.check_override("bus_overvoltage", True) == ("bus_overvoltage", "trip")

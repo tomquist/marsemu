@@ -310,6 +310,21 @@ def test_a_reset_ends_the_wait_for_a_pin():
     assert problems(b.m) == []
 
 
+def test_what_comes_in_after_a_reset_waits_by_itself():
+    b = Uart()
+    b.receive(b"x")
+    b.m.run(seconds=0.05)
+    b.m.reset()
+    b.m.bus.get("RCC").write32(APB2EN, 0xFFFFFFFF)
+    b.u.write32(b.u.O_BRR, 1000)
+    b.u.write32(b.u.O_CR1, b.u.CR1_UE | b.u.CR1_RE)
+    assert not b.receive(b"y")
+    b.m.run(seconds=0.09)                                                   # the first one's time is over
+    assert problems(b.m) == []
+    b.m.run(seconds=0.02)
+    assert len(problems(b.m)) == 1 and "USART1_RX" in problems(b.m)[0]
+
+
 def test_a_timer_gives_no_pwm_without_its_pin():
     m = machine()
     t = m.bus.get("TIM8")
@@ -498,6 +513,18 @@ def test_hrtim_outputs_need_their_pins():
     h.outputs = 1
 
 
+def test_a_fault_stops_an_output_that_is_on_no_pin_yet():
+    m = machine("g4")
+    h = m.hrtim
+    h.units["A"].write32(0x64, 0x10)                                        # FAULT1
+    h.units["A"].write32(0x68, 1)
+    h.common.write32(h.common.OENR, 5)                                      # TA1, and TB1 without a fault
+    h._fault_input(1, True)
+    assert h.common.read32(h.common.OENR) == 4 and h.common.read32(h.common.ODSR) == 1
+    put(m, "PA8", 13)
+    assert h.outputs == 0
+
+
 def test_a_capture_from_inside_needs_no_pin():
     m = machine("g4")
     t = m.bus.get("TIM20")
@@ -593,6 +620,15 @@ def test_a_comparator_on_an_output_is_listed():
     assert len(problems(m)) == 1 and "PB13 belongs to another block" in notes(m)[0]
 
 
+def test_the_comparators_last_input_is_checked():
+    m = machine("g4")
+    put(m, "PB1", "out")
+    m.bus.get("COMP").write32(0x00, 1)
+    m.bus.get("COMP").write32(0x00, 1 | 1 << 8)                             # PA1, then PB1
+    m.run(seconds=0.2)
+    assert len(problems(m)) == 1 and "PB1" in problems(m)[0]
+
+
 # ------------------------------------------------------------------ C2000
 GPAMUX1, GPAMUX2, GPADIR, GPASET = 0x6, 0x8, 0xA, 0x2
 
@@ -654,6 +690,18 @@ def test_c2000_serial_lines():
     u._rx_byte()
     later(m, 0.2)
     assert list(u.rx_fifo) == [2] and "GPIO7 and GPIO28" in problems(m)[1] and "reads 1" in problems(m)[1]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_c2000_i2c_lines_come_in_too(strict):
+    m = c2000(strict)
+    mux(m, 28, 2)
+    mux(m, 29, 2)
+    assert m.pins.bus("SCLA", "SDAA")
+    mux(m, 32, 1)                                                           # a second pin: the input is on none
+    assert m.pins.bus("SCLA", "SDAA") is not strict
+    later(m, 0.2)
+    assert [("GPIO28 and GPIO32" in t) for t in problems(m)] == [True] * strict
 
 
 def test_ecan_needs_its_mux_and_the_io_control_registers():

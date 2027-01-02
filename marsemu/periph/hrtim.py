@@ -153,6 +153,9 @@ class HrtimUnit(Base):
                 if off and self._on:
                     self.listen()
         elif off in (0x00, 0x14, 0x6C) or off in self.CMP_OFF:
+            if self.ev is not None and not self._stale and self.m.now() < int(self._t0):
+                self.ev.cancel()                            # this period's events are over, the next one is planned
+                self.ev = self.m.clock.at(int(self._t0), self._reload, self.name)
             self._stale = True                              # seen at the next period
             if self._heard and self.ev is None:
                 self.listen()
@@ -176,7 +179,14 @@ class HrtimUnit(Base):
             self._t0 = master._t0 + (master.compare(n) * master._tick() if n else 0)
         self.listen()
 
+    def _catch_up(self) -> None:
+        """Deliver what came due earlier in the running slice: the clock does so only at its end."""
+        while self.ev is not None and self.ev.when <= self.m.now():
+            self.ev.cancel()
+            self.ev.fn()
+
     def stop(self) -> None:
+        self._catch_up()
         if self._on:
             self.regs[0x10] = self.counter()                # it stops where it is
         self._on = False
@@ -190,6 +200,7 @@ class HrtimUnit(Base):
 
     def restart(self) -> None:
         """A software reset (CR2.TxRST): the counter goes on from 0."""
+        self._catch_up()
         self.regs[0x10] = 0
         if self._on:
             self._t0 = float(self.m.now())
@@ -197,6 +208,7 @@ class HrtimUnit(Base):
 
     def listen(self) -> None:
         """Look again at who wants which events, and schedule the next one."""
+        self._catch_up()
         if self.ev is not None:
             self.ev.cancel()
             self.ev = None
@@ -262,6 +274,12 @@ class HrtimUnit(Base):
             at, bits, mask = self._points[-1]
             self._points[-1] = (at, bits | silent, mask)
 
+    def _reload(self) -> None:
+        """A period begins whose registers were written after the last event of the one before."""
+        self._plan()
+        self._i, points = 0, self._points
+        self.ev = self.m.clock.at(int(self._t0 + points[0][0]), self._event, self.name) if points else None
+
     def _event(self) -> None:
         # The hot path of a power stage (tens of kHz): keep it short.
         hrtim, points = self.hrtim, self._points
@@ -322,7 +340,7 @@ class HrtimCommon(Base):
         super().reset()
         self.outputs = 0
         if self.hrtim:
-            self.hrtim.faulted = self.hrtim.fault_inputs = 0
+            self.hrtim.faulted = self.hrtim.fault_inputs = self.hrtim._cut = 0
             self.hrtim.event_setup()
         if self._cal:
             self._cal.cancel()
@@ -533,15 +551,16 @@ class Hrtim:
     def apply_faults(self) -> None:
         """Take the running outputs of the timers with an active fault input to the
         fault state; one whose FAULTx bits (OUTxR) are 0 ignores it."""
-        if not self.fault_inputs or not self.outputs:
+        common = self.common                            # whatever is on a pin
+        if not self.fault_inputs or not common.outputs:
             return
         for i, key in enumerate("ABCDEF"):
             regs = self.units[key].regs
             if not regs.get(0x68, 0) & 0x3F & self.fault_inputs:
                 continue
             out = regs.get(0x64, 0)
-            hit = (bool(out & 0x30) | bool(out & 0x300000) << 1) << 2 * i & self.outputs
-            self.outputs &= ~hit
+            hit = (bool(out & 0x30) | bool(out & 0x300000) << 1) << 2 * i & common.outputs
+            common.outputs &= ~hit
             self.faulted |= hit
 
     @property

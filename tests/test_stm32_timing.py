@@ -94,6 +94,25 @@ def test_a_new_compare_value_counts_from_the_next_period():
     assert [t for _, t in at] == [300, 1600]
 
 
+def test_a_compare_value_written_after_the_last_event_counts_from_the_next_period():
+    m, u, at = hrtim(cmp=(0, 0, 300), trigger=1 << 11)
+    step(m, 500)
+    u.write32(0x28, 700)
+    u.write32(0x28, 600)
+    step(m, 2200)
+    assert [t for _, t in at] == [300, 1600, 2600]
+
+
+@pytest.mark.parametrize("unit, off, v", [("A", 0x0C, 1), ("M", 0x00, 0), (None, 0x04, 1 << 9)])     # DIER, off, reset
+def test_a_write_loses_no_event_that_came_due_in_its_slice(unit, off, v):
+    m, u, at = hrtim(cmp=(0, 0, 300), trigger=1 << 11)
+    m.clock.cycles = 301                                        # as inside a slice: the clock has delivered nothing yet
+    (m.hrtim.units[unit] if unit else m.hrtim.common).write32(off, v)
+    assert len(at) == 1
+    m.clock.run_due()
+    assert len(at) == 1
+
+
 def event(m, low=0, sens=0):
     """COMP4 against 2000 counts on external event 2, which resets output TA1."""
     dac, comp = m.bus.get("DAC1"), m.bus.get("COMP")
@@ -127,6 +146,14 @@ def test_an_external_event_by_its_edge_resets_once():
     assert h.take_cut() == 0
     comp.drive("PB0", 1000)
     assert (h.take_cut(), h.take_cut()) == (1, 0)
+
+
+def test_a_reset_forgets_what_an_external_event_did():
+    m, _, _ = hrtim()
+    comp, h = event(m, sens=1), m.hrtim
+    comp.drive("PB0", 2100)
+    h.common.reset()
+    assert h.take_cut() == 0
 
 
 def test_a_comparators_hysteresis_is_below_its_threshold():

@@ -177,16 +177,24 @@ class BridgeLimit:
 
     def apply(self, i: float, a_per_count: float) -> Optional[float]:
         """``i``: the current the period would end with.  The one it is limited to, None if it is not."""
-        counts = self.ref + i / a_per_count
-        drive = self.comp.drive
-        drive(self.HIGH, counts)
-        drive(self.LOW, counts)
+        counts = self._drive(i, a_per_count)
         if not self.hrtim.take_cut() & self.outputs:
             return None
         self.cuts += 1
         high, low = self.comp.thresholds(self.HIGH), self.comp.thresholds(self.LOW)
         limit = min([counts, *high]) if counts > self.ref else max([counts, *low])
         return (limit - self.ref) * a_per_count
+
+    def idle(self, i: float, a_per_count: float) -> None:
+        """The same with the bridge off: there is nothing to cut, now or later."""
+        self._drive(i, a_per_count)
+        self.hrtim.take_cut()
+
+    def _drive(self, i: float, a_per_count: float) -> float:
+        counts = self.ref + i / a_per_count
+        self.comp.drive(self.HIGH, counts)
+        self.comp.drive(self.LOW, counts)
+        return counts
 
 
 __all__ = ["BridgeLimit", "TripFaults", "TripLatch", "fault_target"]
