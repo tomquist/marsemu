@@ -604,8 +604,8 @@ def test_the_frame_format_counts():
     assert out == [b"a"] and m.violations() == []
     u.regs[u.O_CR1] |= 0x1400                               # 8E1, stop 2
     assert u.byte_cycles() == pytest.approx(bc * 1.2, abs=1)
-    u._tx(b"a")
-    assert out[1] != b"a" and found(m) == [("uart", False)]
+    u._tx(b"ac")                                            # even parity: 1 looks like a stop bit, 0 does not
+    assert out[1] == b"a" and found(m) == [("uart", False)]
 
 
 def test_the_baud_rate_must_fit_better_than_3_33_percent():
@@ -615,7 +615,8 @@ def test_the_baud_rate_must_fit_better_than_3_33_percent():
     for brr, ok in ((0x1D4C, True), (int(0x1D4C * 1.031) | 1, True), (int(0x1D4C * 1.037) | 1, False)):
         brr = brr * u.pclk() // 72_000_000 | 1
         u.regs[u.O_BRR] = brr
-        assert (u._line(b"a") == b"a") is ok
+        u._line(b"a")
+        assert (found(m) == []) is ok
     m = strict()
     u, _ = uart(m)
     u.regs[u.O_BRR] = 5                                     # below 1, whatever the other end wants

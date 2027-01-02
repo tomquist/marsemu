@@ -162,7 +162,7 @@ board (`--fault`, [interfaces](interfaces.md#faults)) raises a trip.  PA1
 | TIM1 | PSC 16, ARR 399, CH1(N) PC13 | fan PWM (`fan_set`) |
 | TIM3 | PSC 16, ARR 3703, CH1/CH4 | buzzer |
 | TIM4 | PSC 8499, ARR 65533 | time base with an unused capture |
-| COMP1, COMP4 + DAC1 (582), DAC3 (3514) | HRTIM external events | cycle-by-cycle current limit (not modelled) |
+| COMP1, COMP4 + DAC1 (582), DAC3 (3514) | HRTIM external events | cycle-by-cycle limit of the bridge current, ±21.5 A (modelled for the mean current) |
 | COMP3 | to TIM20 | zero crossings, see above |
 
 ## Serial EEPROM
@@ -247,7 +247,8 @@ interrupt input, but the interrupt's handler does nothing for it; nothing drives
   nothing in it objects, but no second source confirms the direction.
 * The thresholds of the hardware protection: parts of the board set them, so
   nothing in the image tells them.  The model never trips by itself.
-* COMP1 and COMP4 (HRTIM events, the cycle-by-cycle current limit), fan,
-  buzzer, LED: not modelled.
+* What COMP1 and COMP4 watch: taken from their thresholds to be the bridge
+  current around mid-rail (the limit acts on the mean here, not on the ripple).
+* Fan, buzzer, LED: not modelled.
 * The CT002 meter: the micro has no part in it (no meter protocol or strings in
   the image); the control board polls it.

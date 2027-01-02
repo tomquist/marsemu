@@ -323,7 +323,7 @@ def test_arming_an_adc_keeps_the_timers_count():
     m = _g4()
     t, adc = m.bus.get("TIM1"), m.bus.get("ADC1")
     done = []
-    adc._convert = lambda: done.append(m.clock.cycles)
+    adc.timer_trigger = lambda name: done.append(m.clock.cycles)
     t.write32(ARR, 9999)
     t.write32(0x04, 2 << 4)                            # TRGO on update
     t.write32(CTRL1, 1)
