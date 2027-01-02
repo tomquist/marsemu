@@ -154,6 +154,10 @@ class _PageSplitter:
         return p.peek16(a) if p is not None else 0
 
 
+#: the events of the ePWMs, the ADC and the CLA
+TIMED = frozenset(("adc", "adc-eoc", "cla", *(f"EPWM{k}-{kind}" for k in range(1, 8) for kind in ("zero", "prd"))))
+
+
 class VirtualClockTime:
     """Calendar time on the virtual timeline (the board has no RTC; the
     cloud and network models ask for ``now()``)."""
@@ -445,6 +449,22 @@ class C28xMachine:
             if nn < (1 << 63) - 1:
                 nd = nn if nd is None else min(nd, nn)
         return nd
+
+    def peripherals_due(self, until: Optional[int] = None) -> None:
+        """Run the ePWMs', the ADC's and the CLA's events that are due (up to ``until``), the earliest first:
+        before a write, those that came inside the instruction that writes."""
+        clock = self.clock
+        if until is None:
+            until = clock.cycles
+        while True:
+            nd = clock.next_deadline()
+            if nd is None or nd > until:
+                return
+            ev = min((e for e in clock._q if e.when <= until and not e.cancelled and e.name in TIMED), default=None)
+            if ev is None:
+                return
+            ev.cancel()
+            ev.fn()
 
     def advance(self, seconds: float) -> None:
         end = self.clock.cycles + int(seconds * self.clock.hz)

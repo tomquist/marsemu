@@ -123,7 +123,7 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
     }
     case OP_ADC_STOP: adc_stop(c, (int)a); break;
     case OP_CLA_STOP: cla_stop(c, (int)a); break;
-    case OP_CLA_LONGEST: memset(f->cla.task_longest, 0, sizeof f->cla.task_longest); break;
+    case OP_CLA_LONGEST: cla_clear_load(c); break;
     case OP_ADC_READ: r = adc_read(c, (uint32_t)a); break;
     case OP_ADC_WRITE: if (adc_write(c, (uint32_t)a, (uint32_t)b & M16) < 0) goto fail; break;
     case OP_ADC_RESET: adc_reset(c); fp_recalc(c); break;
@@ -131,9 +131,9 @@ static PyObject *fp_op(PyObject *self, PyObject *args) {
     case OP_ADC_TEMP: f->adc.temp_raw = (uint32_t)a; break;
     case OP_CLA_READ: r = cla_read(c, (uint32_t)a); break;
     case OP_CLA_WRITE: cla_write(c, (uint32_t)a, (uint32_t)b & M16); break;
-    case OP_CLA_FORCE: cla_force(c, (uint32_t)a); break;
+    case OP_CLA_FORCE: if (fp_overdue(c) < 0) goto fail; cla_force(c, (uint32_t)a); break;
     case OP_CLA_IACK: cla_iack(c, (uint32_t)a); break;
-    case OP_CLA_IRQ: cla_peripheral_irq(c, (int)a, (int)b); break;
+    case OP_CLA_IRQ: if (fp_overdue(c) < 0) goto fail; cla_peripheral_irq(c, (int)a, (int)b); break;
     case OP_CLA_RESET: {
         NCla *x = &f->cla;
         NCla was = *x;

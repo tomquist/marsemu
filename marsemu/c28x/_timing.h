@@ -155,7 +155,7 @@ static void load_enter(Core *c, int k, uint32_t vec) {
         else { memset(&l->h[i], 0, sizeof l->h[i]); l->h[i].vec = vec; l->h[i].k = k; l->n++; }
     }
     if (l->depth == LOAD_DEPTH) { memmove(l->st, l->st + 1, sizeof l->st - sizeof l->st[0]); l->depth--; }
-    l->st[l->depth].i = i; l->st[l->depth].t = c->cycles; l->st[l->depth].inner = 0;
+    l->st[l->depth].i = i; l->st[l->depth].t = l->st[l->depth].since = c->cycles; l->st[l->depth].inner = 0;
     l->depth++;
 }
 
@@ -163,9 +163,25 @@ static void load_leave(Core *c, int last) {
     Load *l = &c->load;
     if (!l->depth) return;
     int i = l->st[--l->depth].i;
-    int64_t took = c->cycles + last - l->st[l->depth].t;
+    int64_t took = c->cycles + last - l->st[l->depth].t, own = c->cycles + last - l->st[l->depth].since;
     l->h[i].count++;
-    l->h[i].own += took - l->st[l->depth].inner;
+    l->h[i].own += own - l->st[l->depth].inner;
     if (took > l->h[i].longest) l->h[i].longest = took;
-    if (l->depth) l->st[l->depth - 1].inner += took;
+    if (l->depth) l->st[l->depth - 1].inner += own;
+}
+
+static void load_clear(Core *c, int64_t now) {
+    Load *l = &c->load;
+    int n = 0;
+    for (int i = 0; i < l->n; i++) {
+        int on = 0;
+        for (int d = 0; d < l->depth; d++) if (l->st[d].i == i) { l->st[d].i = n; on = 1; }
+        if (!on) continue;
+        uint32_t vec = l->h[i].vec;
+        int k = l->h[i].k;
+        memset(&l->h[n], 0, sizeof l->h[n]);
+        l->h[n].vec = vec; l->h[n++].k = k;
+    }
+    l->n = n;
+    for (int d = 0; d < l->depth; d++) { l->st[d].since = now; l->st[d].inner = 0; }
 }

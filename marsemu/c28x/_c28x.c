@@ -69,7 +69,7 @@ typedef struct {
 typedef struct {
     int n, depth;
     struct { uint32_t vec; int k; uint64_t count, own; int64_t longest; } h[LOAD_HANDLERS];
-    struct { int i; int64_t t, inner; } st[LOAD_DEPTH];
+    struct { int i; int64_t t, since, inner; } st[LOAD_DEPTH];
 } Load;
 
 #define F_REPEAT 1
@@ -880,6 +880,7 @@ static PyObject *Core_run(Core *c, PyObject *args) {
             }
             c->rpt_i = 0; c->rpt_last = 1;
             c->cycles += e2->cyc - 1;
+            if (e2->wr) ar_wrote(c, e2->wr, 0);
         }
     }
     c->insn_count += n;
@@ -1039,13 +1040,17 @@ static PyObject *Core_load_enter(Core *c, PyObject *args) {
 static PyObject *Core_load_state(Core *c, PyObject *args) {
     int clear;
     if (!PyArg_ParseTuple(args, "p", &clear)) return NULL;
+    PyObject *cv = PyObject_GetAttr(c->clock, s_cycles);
+    if (!cv) return NULL;
+    int64_t now = PyLong_AsLongLong(cv);
+    Py_DECREF(cv);
     PyObject *l = PyList_New(c->load.n);
     if (!l) return NULL;
     for (int i = 0; i < c->load.n; i++)
         PyList_SET_ITEM(l, i, Py_BuildValue("(kiKKL)", (unsigned long)c->load.h[i].vec, c->load.h[i].k,
                                             (unsigned long long)c->load.h[i].count, (unsigned long long)c->load.h[i].own,
                                             (long long)c->load.h[i].longest));
-    if (clear) c->load.n = c->load.depth = 0;
+    if (clear) load_clear(c, now);
     return l;
 }
 

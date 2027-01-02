@@ -318,26 +318,29 @@ class Load:
     def __init__(self, clock):
         self.clock = clock
         self.handlers: Dict[int, list] = {}
-        self.stack: list = []           # [handler, entered at, cycles of handlers inside]
+        #: [handler, entered at, the same or the last clear, cycles of handlers inside since then]
+        self.stack: list = []
 
     def clear(self) -> None:
-        self.handlers.clear()
-        self.stack.clear()
+        on = {f[0] for f in self.stack}
+        self.handlers = {vec: [h[0], 0, 0, 0] for vec, h in self.handlers.items() if vec in on}
+        for f in self.stack:
+            f[2:] = self.clock.cycles, 0
 
     def enter(self, k: int, vec: int) -> None:
         self.handlers.setdefault(vec, [k, 0, 0, 0])
-        self.stack.append([vec, self.clock.cycles, 0])
+        self.stack.append([vec, self.clock.cycles, self.clock.cycles, 0])
         del self.stack[:-16]
 
     def leave(self, last: int) -> None:
         """An IRET (``last`` cycles) begins."""
         if not self.stack:
             return
-        vec, t, inner = self.stack.pop()
-        took = self.clock.cycles + last - t
+        vec, t, since, inner = self.stack.pop()
+        end = self.clock.cycles + last
         h = self.handlers[vec]
         h[1] += 1
-        h[2] += took - inner
-        h[3] = max(h[3], took)
+        h[2] += end - since - inner
+        h[3] = max(h[3], end - t)
         if self.stack:
-            self.stack[-1][2] += took
+            self.stack[-1][3] += end - since

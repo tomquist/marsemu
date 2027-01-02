@@ -87,6 +87,7 @@ typedef struct {
     uint32_t mifr, miovf, mier, mirun;
     int running;
     uint64_t task_counts[9], task_cycles[9], task_longest[9], overruns[9];
+    int64_t before;             /* instructions of the running task before the load measure was cleared */
     int64_t t0;                 /* when the running task's first instruction is in D2 */
     int64_t end_t;              /* when the running task goes on (an access others see) or ends */
     uint64_t faults;
@@ -203,7 +204,15 @@ static void pie_write(Core *c, uint32_t off, uint32_t v) {
 static int cla_exec(Core *c, int64_t now);
 static void cla_begin(Core *c, uint32_t entry);
 #define CLA_START_ 6
-static void cla_dispatch(Core *c);
+static void cla_dispatch(Core *c, int64_t at);
+static int fp_due_until(Core *c, int64_t until);
+
+/* before the CPU writes: the events that came inside its instruction, in their order */
+static int fp_overdue(Core *c) {
+    if (c->in_cla || c->fp->next > c->cycles) return 0;
+    fp_recalc(c);
+    return fp_due_until(c, c->cycles);
+}
 
 static void cla_force(Core *c, uint32_t bits) {
     NCla *a = &c->fp->cla;
@@ -212,7 +221,7 @@ static void cla_force(Core *c, uint32_t bits) {
     a->miovf |= ov;
     if (ov) for (int i = 0; i < 8; i++) a->overruns[i + 1] += ov >> i & 1;
     a->mifr |= bits & 0xFF;
-    cla_dispatch(c);
+    cla_dispatch(c, c->cycles);
 }
 
 /* its clock goes off or on: it stands still meanwhile */
@@ -226,6 +235,7 @@ static void cla_stop(Core *c, int stopped) {
 }
 
 static void cla_iack(Core *c, uint32_t v) {
+    if (fp_overdue(c) < 0) return;
     if (c->fp->cla.regs[0x10] & 0x4) cla_force(c, v & 0xFF);
 }
 
@@ -251,7 +261,8 @@ static void cla_halt(Core *c, uint32_t pc) {
     pie_raise(c, 11, a->running);
 }
 
-static void cla_dispatch(Core *c) {
+/* start the next task that is ready; at: now, or when the one before ended */
+static void cla_dispatch(Core *c, int64_t at) {
     NCla *a = &c->fp->cla;
     if (a->running) return;
     uint32_t ready = a->mifr & a->mier;
@@ -264,16 +275,18 @@ static void cla_dispatch(Core *c) {
     uint32_t entry = 0x9000 + (a->regs[task - 1] & 0xFFF);
     if (c->attr && !(a->regs[0x11] & 1)) { cla_halt(c, entry); return; }      /* PROGE = 0: no program to fetch */
     cla_begin(c, entry);
-    a->t0 = a->end_t = c->cycles + CLA_START_;
+    a->t0 = a->end_t = at + CLA_START_;
+    a->before = 0;
     fp_recalc(c);
 }
 
-/* run the task as far as its time has come */
+/* run the task as far as its time has come, but not past another event that is due */
 static void cla_advance(Core *c) {
     NCla *a = &c->fp->cla;
     int task = a->running;
     a->end_t = FP_NONE_T;
-    int r = cla_exec(c, c->cycles - a->t0);
+    int64_t other = c->fp->other;
+    int r = cla_exec(c, (c->cycles < other ? c->cycles : other - 1) - a->t0);
     if (r < 0 || a->running != task) return;
     if (r == 0) { a->end_t = a->t0 + c->run.steps; return; }
     if (r == 2) {
@@ -282,12 +295,18 @@ static void cla_advance(Core *c) {
     }
     uint64_t n = (uint64_t)c->run.steps;
     a->task_counts[task]++;
-    a->task_cycles[task] += n;
+    a->task_cycles[task] += n > (uint64_t)a->before ? n - (uint64_t)a->before : 0;
     if (n > a->task_longest[task]) a->task_longest[task] = n;
     a->running = 0;
     a->mirun = 0;
     pie_raise(c, 11, task);
-    cla_dispatch(c);
+    cla_dispatch(c, a->t0 + (int64_t)n - 1);
+}
+
+static void cla_clear_load(Core *c) {
+    NCla *a = &c->fp->cla;
+    memset(a->task_longest, 0, sizeof a->task_longest);
+    a->before = a->running ? later(0, (a->stopped ? a->stop_t : c->cycles) - a->t0 + 1) : 0;
 }
 
 static uint32_t cla_read(Core *c, uint32_t off) {
@@ -314,10 +333,11 @@ static uint32_t cla_read(Core *c, uint32_t off) {
 
 static void cla_write(Core *c, uint32_t off, uint32_t v) {
     NCla *a = &c->fp->cla;
+    if (fp_overdue(c) < 0) return;
     if (off == 0x22) { cla_force(c, v & 0xFF); return; }
     if (off == 0x23) { a->mifr &= ~v; return; }
     if (off == 0x24) { a->miovf &= ~v; return; }
-    if (off == 0x25) { a->mier = v & 0xFF; cla_dispatch(c); return; }
+    if (off == 0x25) { a->mier = v & 0xFF; cla_dispatch(c, c->cycles); return; }
     if (off == 0x10) {
         if (v & 3) {               /* either reset stops the task */
             a->mier = a->mirun = 0;
@@ -740,7 +760,7 @@ static int ep_boundary(Core *c, NEpwm *e, int kind, int64_t t);
 static void ep_sync_in(Core *c, NEpwm *e, int64_t now) {
     uint32_t t = e->regs[0x00];
     if (!(t & 0x4) || e->stopped) return;
-    if (e->ev_t <= now && ep_boundary(c, e, e->ev_kind, e->ev_t) < 0) return;  /* its turning point now comes first */
+    while (e->ev_t <= now) if (ep_boundary(c, e, e->ev_kind, e->ev_t) < 0) return;     /* its turning points come first */
     ep_catch_up_at(e, now);
     int64_t phs = e->regs[0x03];
     int dir = 1;
@@ -987,9 +1007,13 @@ static int ep_write_inner(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
 }
 
 static int ep_write(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
-    /* a turning point inside this instruction, before the write (it waited): it must not be lost */
-    while (e->ev_t <= c->cycles && !e->stopped)
-        if (ep_boundary(c, e, e->ev_kind, e->ev_t) < 0) return -1;
+    /* turning points inside this instruction, before the write (they waited), must not be lost, nor overtake what
+       else happened meanwhile; a CLA task itself is not past the later events */
+    if (fp_overdue(c) < 0) return -1;
+    while (e->ev_t <= c->cycles) {
+        fp_recalc(c);
+        if (fp_due_until(c, e->ev_t) < 0) return -1;
+    }
     ep_catch_up(c, e);
     /* shadow loads wait for a turning point still to come */
     if (off == 0x05 || off == 0x07 || off == 0x09 || off == 0x0A) ep_anchor_now(c, e);
@@ -1047,16 +1071,16 @@ static int fp_io_write(Core *c, uint32_t a, uint32_t v) {
     }
 }
 
-/* the timed events that are due; 0, or -1 on a Python error */
-static int fp_due(Core *c) {
+/* the timed events that are due up to a cycle; 0, or -1 on a Python error */
+static int fp_due_until(Core *c, int64_t until) {
     Fp *f = c->fp;
     /* mostly it is the running CLA task that goes on (its registers' writes set the other events themselves) */
-    while (f->cla.end_t <= c->cycles && f->cla.end_t < f->other && !f->cla.stopped) {
+    while (f->cla.end_t <= until && f->cla.end_t < f->other && !f->cla.stopped) {
         cla_advance(c);
         if (c->err) return -1;
         f->next = f->cla.end_t < f->other ? f->cla.end_t : f->other;
     }
-    for (long guard = 0; guard < (1L << 20) && f->next <= c->cycles; guard++) {
+    for (long guard = 0; guard < (1L << 20) && f->next <= until; guard++) {
         /* the earliest first; on a tie: ePWMs, ADC EOCs, conversion, CLA end */
         int64_t best = FP_NONE_T; int what = -1;
         for (int k = 1; k <= 7; k++) if (f->ep[k].ev_t < best) { best = f->ep[k].ev_t; what = k; }
@@ -1065,7 +1089,7 @@ static int fp_due(Core *c) {
             if (f->adc.conv_t < best) { best = f->adc.conv_t; what = 200; }
         }
         if (!f->cla.stopped && f->cla.end_t < best) { best = f->cla.end_t; what = 300; }
-        if (what < 0 || best > c->cycles) { fp_recalc(c); break; }
+        if (what < 0 || best > until) { fp_recalc(c); break; }
         int was = c->spin ? c->spin->event : 0;
         if (c->spin) c->spin->event = 1;      /* what events read and write is not part of a pass */
         int rc = 0;
@@ -1088,3 +1112,5 @@ static int fp_due(Core *c) {
     }
     return c->err ? -1 : 0;
 }
+
+static int fp_due(Core *c) { return fp_due_until(c, c->cycles); }

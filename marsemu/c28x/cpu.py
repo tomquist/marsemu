@@ -58,7 +58,7 @@ class C28x:
         self._core = None
         #: what holds up the instructions, and how long the interrupt handlers take
         self.pipe = Pipeline(self)
-        self.load = Load(clock)
+        self.handler_load = Load(clock)
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -105,7 +105,7 @@ class C28x:
 
     def _pipe_reset(self) -> None:
         self.pipe.reset()
-        self.load.stack.clear()
+        self.handler_load.stack.clear()
 
     def set_flash(self, page: int, random: int, otp: int, pipe: int) -> None:
         """The flash's wait states and FOPT.ENPIPE."""
@@ -373,13 +373,13 @@ class C28x:
         self._entered(k, self.pc)
 
     def _entered(self, k: int, vec: int) -> None:
-        self.load.enter(k, vec)
+        self.handler_load.enter(k, vec)
 
     def load_rows(self, clear: bool = False) -> list:
         """(handler, CPU interrupt, count, own cycles, longest) since the last clear."""
-        rows = [(vec, *h) for vec, h in self.load.handlers.items()]
+        rows = [(vec, *h) for vec, h in self.handler_load.handlers.items()]
         if clear:
-            self.load.clear()
+            self.handler_load.clear()
         return rows
 
     def iret(self) -> None:
@@ -402,7 +402,7 @@ class C28x:
         self.st0 = v & M16
         self.xt = (self.xt & M16) | (v & 0xFFFF0000)
         self.sp = (self.sp - 1) & M16
-        self.load.leave(CYCLES["IRET"])
+        self.handler_load.leave(CYCLES["IRET"])
 
     def trap(self, k: int, ret: int, as_intr: bool) -> None:
         if k == V_ILLEGAL:
@@ -485,6 +485,8 @@ class C28x:
                 self.rpt_i = 0
                 self.rpt_last = True
                 clock.cycles += t.cycles - 1
+                if t.wr:
+                    pipe.wrote(t.wr, 0)
         self.insn_count += n
         return clock.cycles - start
 
