@@ -114,8 +114,8 @@ Measured on shipped images, from 3 to 9 s after the start, without any device mo
 | Venus E Mini control | 309 | 2.5 | 8 % |
 | Jupiter C Plus control | 144 | 1.5 | 10 % |
 | CT002, CT003 | 124, 122 | 2.3, 2.2 | 100 % |
-| Venus E 3.0 BMS | 115 | 2.5 | 5 % |
-| Venus C/E BMS | 216 | 2.6 | 6 % |
+| Venus E 3.0 BMS | 115 | 2.6 | 5 % |
+| Venus C/E BMS | 216 | 2.7 | 6 % |
 | Venus E 3.0 inverter board | 1210 | 2.9 | 3 % |
 | Venus E Mini DC/DC, inverter board | 269, 276 | 2.0, 1.9 | 100 % |
 

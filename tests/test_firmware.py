@@ -64,6 +64,14 @@ if EXTRA:
         "VNSEMINI-0/Control/309", "JPLS-8H/144", "VNSE3-0/BMS/115")]
 
 
+def _own_race(name, v):
+    """The Venus A 147 reads its I2C bus with polling in a task, and does not keep others out.  When the tick of its RTOS
+    comes during a read, a task that sends some 30 characters with polling (2.7 ms at 115200 baud) goes first, and the
+    last byte comes before the acknowledge is off.  Whether a tick hits a read depends on the phase of the two."""
+    return name == "VNSA-0-Control-147" and v["kind"] == "i2c" and "ACKEN not cleared in time" in v["text"] \
+        and v["count"] == 1
+
+
 @pytest.mark.firmware
 @pytest.mark.parametrize("seed", [0, 1])
 @pytest.mark.parametrize("name,pattern", STRICT, ids=[c[0] for c in STRICT])
@@ -74,7 +82,7 @@ def test_shipped_firmware_passes_strict_mode(name, pattern, seed):
         pytest.skip(f"firmware not available: {pattern}")
     emu = Emulator(files[0], strict=True, strict_seed=seed)
     emu.run(seconds=20)
-    assert [v for v in emu.machine.violations() if not v["note"]] == []
+    assert [v for v in emu.machine.violations() if not v["note"] and not _own_race(name, v)] == []
     assert emu.machine.fault is None and emu.machine.reset_count == 1
 
 
@@ -570,7 +578,8 @@ def test_venus_ce_power_stage_syncs_and_connects():
     m = v.control.machine
     phase = lambda: next(iter(meter.reports.values()), ("", ""))[0]
     try:
-        v.run(60, until=lambda: v.stage.relay_closed())
+        # it starts at 47 s, goes back after a second and tries again; seen from 1 to more than 11 s later
+        v.run(75, until=lambda: v.stage.relay_closed())
         assert v.stage.relay_closed(), f"grid relay never closed: {v.status()}"
         v.run(5)
         assert 400 < v.stage.vbus < 470, "DC bus charged by the LLC"
@@ -834,6 +843,16 @@ class _MicroBench:
             self.can.inject(0x00014110, b"", True)
             self.emu.run(0.49)
 
+    def trip(self, name):
+        """Between two interrupts: a trip that comes within the control loop's is reported without what tripped
+        (see :mod:`marsemu.plant.protection`)."""
+        for _ in range(100):
+            if not self.m.nvic.active:
+                break
+            self.emu.run(3e-6)
+        assert not self.m.nvic.active
+        self.plant.override(name)
+
     def block(self):
         return b"".join(self.telemetry.get(k, bytes(8)) for k in range(1, 7))
 
@@ -991,7 +1010,7 @@ def test_venus_d_micro_firmware_resets_a_hardware_trip_and_starts_again():
     b.power = 1000
     b.run(10)
     assert b.state() == 0xCE and b.plant.status()["ac_w"] > 900
-    b.plant.override("grid_overcurrent")
+    b.trip("grid_overcurrent")
     st = b.plant.status()
     assert not st["bridge"] and st["llc_drive"] == [0, 0], "off before the firmware knows"
     b.run(2)
@@ -1012,7 +1031,7 @@ def test_venus_e3_micro_firmware_tells_the_hardware_trips_apart(name, bit):
     b.power = 1000
     b.run(10)
     assert b.plant.bridge_on()
-    b.plant.override(name)
+    b.trip(name)
     b.run(1)
     assert struct.unpack_from("<I", b.block(), 12)[0] == 0x10 | bit
 
