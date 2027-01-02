@@ -38,6 +38,8 @@ class Nvic(Peripheral):
 
     # ------------------------------------------------------------------ state
     def reset(self):
+        for e in reversed(getattr(self, "active", [])[:]):
+            self.left(e)                # the reset ends its run
         super().reset()
         self.enabled = [False] * NUM_EXC
         for e in (NMI, HARDFAULT, SVCALL, PENDSV, SYSTICK, DEBUGMON):
@@ -164,15 +166,20 @@ class Nvic(Peripheral):
         return self.irq_names.get(exc - 16, f"IRQ{exc - 16}")
 
     # ------------------------------------------------------------ how long handlers run
-    def _count_own(self) -> int:
+    def count_own(self) -> int:
+        """The running handler gets its time up to now."""
         now = self.m.now()
         if self.active and self.active[-1] in self.usage:
             self.usage[self.active[-1]].own += now - self._mark
         self._mark = now
         return now
 
+    def reset_usage(self) -> None:
+        self.count_own()
+        self.usage = {e: Usage() for e in self.active}
+
     def entered(self, exc: int) -> None:
-        now = self._count_own()
+        now = self.count_own()
         u = self.usage.get(exc) or self.usage.setdefault(exc, Usage())
         u.count += 1
         u.wait = max(u.wait, now - self.pending.since.pop(exc, now))
@@ -182,7 +189,7 @@ class Nvic(Peripheral):
         self.irq_count[exc] += 1
 
     def left(self, exc: int) -> None:
-        now = self._count_own()
+        now = self.count_own()
         i = self.active.index(exc)
         del self.active[i]
         u = self.usage.get(exc)

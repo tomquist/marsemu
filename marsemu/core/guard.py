@@ -170,7 +170,8 @@ class Guard:
 
     def changed(self, off: int, size: int) -> None:
         """The flash's content changed there: also the time of an instruction that starts before or comes next."""
-        first, end = max(0, off // 2 - 1), min((off + size + 1) // 2 + 1, len(self._insns) // INSN_SIZE)
+        # the last halfword that changed may begin a wide instruction: + 2
+        first, end = max(0, off // 2 - 1), min((off + size + 1) // 2 + 2, len(self._insns) // INSN_SIZE)
         self._keep_last(first * INSN_SIZE, end * INSN_SIZE)
         ctypes.memset(ctypes.addressof(self._insns) + first * INSN_SIZE, 0, (end - first) * INSN_SIZE)
 
@@ -318,24 +319,25 @@ class Average:
     def __init__(self, uc, cpi: float):
         self.counter, self.cpi = Counter(uc), cpi
         self.ok = self.counter.ok
-        self._cycles = 0                        # up to the last start
-        self._insns = 0
+        self._cycles = 0                        # outside of instructions
+        self._insns = 0                         # up to the last start
+        self._limit = 0                         # of the last start; Unicorn's counter ends one higher
         self._count = 0                         # instructions of the last start, if Unicorn's counter was not found
         self.expired = False
 
     def _done(self) -> int:
         """Instructions of the last start, or the running one."""
-        return self.counter.value() if self.ok else self._count
+        return min(self.counter.value(), self._limit) if self.ok else self._count
 
     def total(self) -> int:
-        return self._cycles + int(self._done() * self.cpi)
+        return self._cycles + int(self.insns * self.cpi)
 
     @property
     def insns(self) -> int:
         return self._insns + self._done()
 
     def _take_over(self) -> None:
-        self._cycles, self._insns = self.total(), self.insns
+        self._insns = self.insns
         self._count = 0
         if self.ok:
             self.counter.clear()
@@ -345,7 +347,6 @@ class Average:
 
     def add_emulated(self, pc: int, size: int, cycles: int) -> None:
         self._insns += 1
-        self.add(round(self.cpi))
 
     def jumped(self, pc: int) -> None:
         pass
@@ -357,7 +358,7 @@ class Average:
 
     def start(self, pc: int, until: int, cycles: int) -> None:
         self._take_over()
-        count = max(1, int(cycles / self.cpi))
+        self._limit = count = max(1, int(cycles / self.cpi))
         try:
             self.counter.start(pc, until, count)
         finally:

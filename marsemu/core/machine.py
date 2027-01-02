@@ -1029,24 +1029,26 @@ class Machine:
     def now(self) -> int:
         """The clock's cycles, from inside a peripheral access including those
         of the running slice, which :attr:`clock` gets at its end."""
-        if not self.running:
+        if not (self.running or self.stepping):
             return self.clock.cycles
         return self.clock.cycles + self._time(self.counter.total()) - self._time(self._slice_from)
 
     def begin_slice(self) -> None:
         """The CPU is about to run: :meth:`end_slice` takes the time over."""
-        self._slice_from = self.counter.total()
+        self._slice_from, self._insns_from = self.counter.total(), self.counter.insns
 
     def end_slice(self) -> None:
         if self._early and not self.guard:
             self.counter.stopped_early()
-        took = max(1, self._time(self.counter.total()) - self._time(self._slice_from))
+        took = self._time(self.counter.total()) - self._time(self._slice_from)
+        if self.counter.insns == self._insns_from:      # nothing ran: time must go on all the same
+            took = max(1, took)
         self.clock.advance(took)
         self.busy_cycles += took
 
     def charge(self, cycles: int) -> None:
         """The CPU spends ``cycles`` of its own on something else than an instruction."""
-        if self.running:                # the slice has them
+        if self.running or self.stepping:       # the slice has them
             self.counter.add(cycles)
             return
         t = self._time(self.counter.total())
@@ -1065,6 +1067,7 @@ class Machine:
         t0, busy0, cpu0, insns0 = self._load_from
         t, us = max(1, self.clock.cycles - t0), 1e6 / self.clock.hz
         nv, insns = self.nvic, self.counter.insns - insns0
+        nv.count_own()
         return {"load": (self.busy_cycles - busy0) / t, "seconds": t / self.clock.hz,
                 "cycles_per_instruction": (self.counter.total() - cpu0) / insns if insns else 0.0,
                 "interrupts": {nv.name_of(e): {
@@ -1074,7 +1077,7 @@ class Machine:
     def reset_cpu_load(self) -> None:
         """:meth:`cpu_load` starts anew, e.g. once the firmware has started up."""
         self._load_from = self.clock.cycles, self.busy_cycles, self.counter.total(), self.counter.insns
-        self.nvic.usage.clear()
+        self.nvic.reset_usage()
 
     def flash_busy(self, cycles: int, lo: int, hi: int) -> int:
         """The flash from offset ``lo`` to ``hi`` cannot be read for ``cycles``
