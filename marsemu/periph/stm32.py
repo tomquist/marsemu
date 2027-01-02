@@ -37,6 +37,7 @@ class RccStm32(n32.Rcc):
     """What the clock trees of the STM32G4 and F0 have in common."""
 
     BACKUP_LOCK, SW_NAME = "PWR DBP", "SW"
+    APB_BRIDGE = 1                  # AN2548, 5.1.2
     #: blocks on APB2 (the rest of those that ask are on APB1)
     APB2 = ("USART1", "SPI1", "SPI4", "TIM1", "TIM8", "TIM15", "TIM16", "TIM17", "TIM20", "SAI", "ADC1")
 

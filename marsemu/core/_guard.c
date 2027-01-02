@@ -62,6 +62,7 @@ enum {
     OTHER_UNIT = 4,     /* (part of) it is in another unit of the flash than the instruction before it */
     STORE = 8,
     SLOW = 16,          /* not for the short way in on_insn */
+    SINGLY = 32,        /* LDR, STR, LDREX, STREX: pipelined behind a load */
 };
 
 /* what is known about the instruction at an address */
@@ -100,7 +101,8 @@ struct cache {
 
 struct guard {
     uint64_t now, limit;        /* the CPU's cycles so far, and when to stop */
-    uint64_t insns;             /* instructions so far */
+    uint64_t insns;             /* instructions so far, */
+    uint64_t from;              /* and when the CPU was started: it does at least one */
     uint64_t bus_free;          /* when the store in the write buffer is done */
     uint32_t next;              /* the address behind the last instruction */
     uint32_t armed;
@@ -330,6 +332,7 @@ static void know16(struct insn *e, uint32_t hw, uint32_t m0)
         } else if ((hw & 0xf600) == 0xb400) {
             e->how = STACK;
             e->cycles = 1 + n;
+            e->base = 13;
             if ((hw & 0xff00) == 0xbd00)
                 e->refill = loaded;
         } else if ((hw & 0xff00) == 0xbf00 && hw & 15) {
@@ -372,11 +375,14 @@ static void know32(struct insn *e, uint32_t hw, uint32_t hw2, uint32_t m0)
         e->shift = hw2 >> 4 & 1;
     } else if ((hw & 0xfe40) == 0xe840) {       /* LDREX STREX: as LDR */
         e->how = SEVERAL;
+        e->flags |= SINGLY;
         e->cycles = 2;
         if (hw & 0x10)
             e->loaded = hw2 >> 12;
     } else if ((hw & 0xec00) == 0xec00) {
         e->how = FPU;
+        if ((hw & 0xfe00) != 0xec00 || (hw & 0xffe0) == 0xec40)
+            e->base = NONE;                     /* no memory access */
     } else if ((hw & 0xfe00) == 0xf800) {
         if (hw & 0x10 && hw2 >> 12 == 15 && !(hw & 0x40))
             return;                             /* a memory hint */
@@ -437,6 +443,8 @@ static void know(const struct guard *g, struct insn *e, const struct region *r, 
         know32(e, hw, hw2, g->m0);
     else
         know16(e, hw, g->m0);
+    if (e->how == MEMORY || e->how == LITERAL || (e->how == STACK && e->size == 2 && hw >> 13 == 4))
+        e->flags |= SINGLY;
     if (e->how != PLAIN && e->how != MEMORY && e->how != STACK)
         e->flags |= SLOW;
     if (!r->insns || (off - 1) >> g->unit != (off + e->size - 1) >> g->unit)
@@ -447,17 +455,16 @@ static void know(const struct guard *g, struct insn *e, const struct region *r, 
     e->flags |= KNOWN;
 }
 
-/* One cycle less for a load or store right behind a load, one more if its address was computed by the
- * instruction before (M4 TRM, 3.3.3).  An IT is folded onto a 16-bit instruction before it (table). */
+/* One cycle less for a single load or store right behind a load, one more for any whose address was computed by
+ * the instruction before (M4 TRM, 3.3.3).  An IT is folded onto a 16-bit instruction before it (table). */
 static int pairing(const struct guard *g, const struct insn *e, const struct insn *last)
 {
     if (e->how == ITBLOCK)
         return last->size == 2 ? -1 : 0;
-    if (g->m0 || (e->how != MEMORY && e->how != LITERAL && !(e->how == STACK && e->cycles <= 2 && e->size == 2)
-                  && !(e->how == SEVERAL && e->cycles == 2 && e->size == 4)))
+    if (g->m0 || e->how == PLAIN || e->how == BARRIER || e->how == DIVISION)
         return 0;
     if (last->loaded != NONE)
-        return e->cycles > 1 && last->loaded != e->base && last->loaded != e->index ? -1 : 0;
+        return e->flags & SINGLY && e->cycles > 1 && last->loaded != e->base && last->loaded != e->index ? -1 : 0;
     return last->result != NONE && (last->result == e->base || last->result == e->index);
 }
 
@@ -537,7 +544,7 @@ static void fetch_slowly(struct guard *g, uint32_t pc)
 /* an access to n words at addr, which takes "cycles" without wait states */
 static void data(struct guard *g, uint32_t addr, uint32_t n, int store, uint32_t cycles)
 {
-    uint32_t off, div, i, unit, waits, busy;
+    uint32_t off, div, i, unit, waits, busy, modify = 0;
     uint64_t t;
 
     if (g->bus_free > g->now)                   /* the write buffer has one entry (M4 TRM, 3.5) */
@@ -565,15 +572,17 @@ static void data(struct guard *g, uint32_t addr, uint32_t n, int store, uint32_t
         g->now += waits;
         return;
     }
-    if ((addr & 0x1e000000) == 0x02000000)      /* bit-band alias */
+    if ((addr & 0x1e000000) == 0x02000000) {    /* bit-band alias: a store reads and writes (M4 TRM, 3.7.1) */
         addr = addr >> 5 & 0xfffff;
+        modify = !!store;
+    }
     addr &= 0x1fffffff;
     if (addr >= 0x18000)                        /* on the AHB */
         return;
     /* A transfer on an APB: from the next edge of its clock on two of its cycles, and what the bridge adds if the
      * AHB is faster.  The instruction's own cycles have one per word for the bus already. */
     div = g->apb[addr >= 0x10000];
-    busy = (div - (t + 1) % div) % div + 2 * div * n + (div > 1 ? g->bridge : 0);
+    busy = (div - (t + 1) % div) % div + 2 * div * (n + modify) + (div > 1 ? g->bridge : 0);
     if (!store || g->m0) {
         g->now += busy - n;
     } else {                                    /* the last word waits in the write buffer */
@@ -623,7 +632,7 @@ static void fpu(void *uc, struct guard *g, uint32_t pc, uint32_t hw, uint32_t hw
     last = g->fp_insn + 1 == g->insns ? g->fp_result : NONE;
     if ((hw & 0xfe00) == 0xec00) {
         if ((hw & 0xffe0) == 0xec40) {          /* VMOV of two registers */
-            g->now += 2;
+            g->now += 2 + (hw & 0x10 && last != NONE && last - m < 2);
             return;
         }
         one = (hw & 0x120) == 0x100;            /* VLDR VSTR; else several */
@@ -650,13 +659,15 @@ static void fpu(void *uc, struct guard *g, uint32_t pc, uint32_t hw, uint32_t hw
         break;
     case 4:                                     /* VDIV: integer instructions go on meanwhile */
         uses = last == n || last == m;
+        result = d;
         g->fp_free = g->now + uses + 14;
         break;
     default:
         uses = hw2 & 0x40 && (last == m || ((hw & 14) == 4 && last == d));
-        if ((hw & 15) == 1 && (hw2 & 0xc0) == 0xc0)             /* VSQRT */
+        if ((hw & 15) == 1 && (hw2 & 0xc0) == 0xc0) {           /* VSQRT */
+            result = d;
             g->fp_free = g->now + uses + 14;
-        else if (hw2 & 0x40 && ((hw & 15) == 2 || (hw & 15) == 3 || (hw & 15) >= 7))            /* VCVT */
+        } else if (hw2 & 0x40 && ((hw & 15) == 2 || (hw & 15) == 3 || (hw & 15) >= 7))            /* VCVT */
             result = d;
     }
     g->now += cycles + uses;
@@ -719,6 +730,7 @@ static void execute(void *uc, struct guard *g, struct insn *e, uint32_t pc, cons
         g->now += divide(uc, g, hw, p[2] | p[3] << 8);
         break;
     case FPU:
+        g->now += cycles - e->cycles;
         fpu(uc, g, pc, hw, p[2] | p[3] << 8);
         break;
     }
@@ -849,7 +861,7 @@ static __attribute__((noinline)) void any_insn(void *uc, struct guard *g, uint32
         }
     if (!follows)
         jumped(g, r, pc);
-    if (g->now >= g->limit) {
+    if (g->now >= g->limit && g->insns != g->from) {
         g->stop(uc);
         g->expired = 1;
         if (!in_block(g, pc)) {
@@ -905,6 +917,8 @@ static __attribute__((noinline)) void any_insn(void *uc, struct guard *g, uint32
             for (i = 0; i < g->watches; i++)
                 if (g->watch[i] == pc && g->visit(pc))
                     goto later;
+        if (!(e->flags & KNOWN))                /* visit() has changed something nearby */
+            know(g, e, r, pc, hw, hw2);
         hit = check(uc, g, e, pc, hw, hw2, &addr, &known);
         if (hit) {
             g->hit = hit;

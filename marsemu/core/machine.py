@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from collections import deque
 import logging
+import math
 import re
 import struct
 from typing import Callable, Dict, List, NamedTuple, Optional
@@ -346,6 +347,9 @@ class Machine:
 
     def write(self, addr: int, data: bytes) -> None:
         self.uc.mem_write(addr, bytes(data))
+        off = addr - self.flash_base if addr >= self.flash_base else addr
+        if off < self.flash_size and not (off == addr and self._at_zero_sram):
+            self.flash_changed(off, len(data))
 
     def r32(self, addr: int) -> int:
         return struct.unpack("<I", self.read(addr, 4))[0]
@@ -559,7 +563,7 @@ class Machine:
         self.reset_count += 1
         self._rescan_unmask_exits()
         if self.guard:
-            self.guard.forget()
+            self.guard.reset()
         self._vectors.clear()
         for p in self.bus.peripherals.values():
             p.system_reset(why) if why else p.reset()
@@ -1032,6 +1036,8 @@ class Machine:
         self._slice_from = self.counter.total()
 
     def end_slice(self) -> None:
+        if self._early and not self.guard:
+            self.counter.stopped_early()
         took = max(1, self._time(self.counter.total()) - self._time(self._slice_from))
         self.clock.advance(took)
         self.busy_cycles += took
@@ -1122,7 +1128,7 @@ class Machine:
         sleeps instead, and the counters get what the turns take off.  An interrupt
         that is masked, or not urgent enough for the running handler, doesn't end that."""
         if turns > 0 and self.running and not self._early:
-            self.stall(int(turns * period), load=True)
+            self.stall(math.ceil(turns * period), load=True)
             regs = counter if isinstance(counter, tuple) else () if counter is None else (counter,)
             self._skip = (self.now(), period, turns, regs, words)
 

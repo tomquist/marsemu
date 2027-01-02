@@ -52,7 +52,7 @@ class _Cache(ctypes.Structure):
 
 class _State(ctypes.Structure):
     _fields_ = [("now", ctypes.c_uint64), ("limit", ctypes.c_uint64), ("insns", ctypes.c_uint64),
-                ("bus_free", ctypes.c_uint64), ("next", ctypes.c_uint32), ("armed", ctypes.c_uint32),
+                ("from_", ctypes.c_uint64), ("bus_free", ctypes.c_uint64), ("next", ctypes.c_uint32), ("armed", ctypes.c_uint32),
                 ("last", ctypes.c_void_p), ("env", ctypes.c_void_p),
                 ("hit", ctypes.c_uint32), ("addr", ctypes.c_uint32), ("skip", ctypes.c_uint32), ("mem", _Region * 4),
                 ("watch", ctypes.c_uint32 * 16), ("watches", ctypes.c_uint32),
@@ -148,13 +148,30 @@ class Guard:
         self.state.mem[1].speed = NO_WAIT if m0 else SYSTEM_BUS         # it has one bus
         self.forget()
 
+    def reset(self) -> None:
+        """A system reset: nothing is under way any more.  The caches are taken for empty."""
+        s = self.state
+        s.bus_free = s.fp_free = s.pre_ready = s.pre_unit = s.data_unit = s.lazy = s.it_at = s.it_state = 0
+        s.fp_result = 0xFF
+        self.flush(True, True)
+        self.forget()
+
     def forget(self) -> None:
         """Anything in the flash may have changed."""
+        self._keep_last(0, len(self._insns))
         ctypes.memset(self._insns, 0, len(self._insns))
+
+    def _keep_last(self, first: int, end: int) -> None:
+        """What is known about the last instruction, which the next one depends on, outlives its entry."""
+        s, base = self.state, ctypes.addressof(self._insns)
+        if first <= (s.last or 0) - base < end:
+            ctypes.memmove(s.fleeting, s.last, INSN_SIZE)
+            s.last = ctypes.addressof(s.fleeting)
 
     def changed(self, off: int, size: int) -> None:
         """The flash's content changed there: also the time of an instruction that starts before or comes next."""
         first, end = max(0, off // 2 - 1), min((off + size + 1) // 2 + 1, len(self._insns) // INSN_SIZE)
+        self._keep_last(first * INSN_SIZE, end * INSN_SIZE)
         ctypes.memset(ctypes.addressof(self._insns) + first * INSN_SIZE, 0, (end - first) * INSN_SIZE)
 
     def move(self, i: int, base: int, size: int, buf, speed: int = NO_WAIT, offset: int = 0) -> None:
@@ -218,9 +235,9 @@ class Guard:
         return bool(self.state.expired)
 
     def start(self, pc: int, until: int, cycles: int) -> None:
-        """Runs the CPU; the last instruction can start up to ``cycles`` from now."""
+        """Runs the CPU for at least one instruction; the last one can start up to ``cycles`` from now."""
         s = self.state
-        s.expired, s.limit = 0, s.now + cycles
+        s.expired, s.limit, s.from_ = 0, s.now + cycles, s.insns
         try:
             self.uc.emu_start(pc, until)
         finally:
@@ -296,6 +313,8 @@ class Guard:
 class Average:
     """Stands in for :class:`Guard` without the C extension: every instruction takes ``cpi`` cycles."""
 
+    EARLY = 128
+
     def __init__(self, uc, cpi: float):
         self.counter, self.cpi = Counter(uc), cpi
         self.ok = self.counter.ok
@@ -330,6 +349,11 @@ class Average:
 
     def jumped(self, pc: int) -> None:
         pass
+
+    def stopped_early(self) -> None:
+        """A peripheral ended the last start before its time.  Without a count of instructions: an estimate."""
+        if not self.ok:
+            self._count = min(self._count, max(1, int(self.EARLY / self.cpi)))
 
     def start(self, pc: int, until: int, cycles: int) -> None:
         self._take_over()

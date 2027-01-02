@@ -73,6 +73,8 @@ M4 = [
     ("ldr, other ldr", "680a 684b", 3), ("ldr, str", "680a 604b", 3), ("ldr, its address used", "6809 680b", 4),
     ("address computed before", "3100 680a", 4), ("ldr, adds, ldr", "680a 3401 684b", 5),
     ("ldr unaligned word", "f8d1 2001", 4), ("ldr at a halfword", "f8d1 2002", 3),
+    ("address computed before an ldm", "3100 c91c", 6), ("address computed before an ldrd", "3100 e9d1 2300", 5),
+    ("stack pointer moved before a push", "b081 b41e", 7), ("ldr, pop 1", "680a bc08", 4),
     ("it taken, folded", "bf00 bf18 3401", 2), ("it behind 32 bits", "eb04 0405 bf18 3401", 3),
     ("it, two skipped", "bf04 3401 3401", 3),
 ]
@@ -121,8 +123,9 @@ def test_a_division_takes_2_to_12_cycles(n, d, lo, hi):
 
 FPU = [
     ("vadd", "ee30 0a81", 1), ("vmul", "ee20 0a81", 1), ("vmla", "ee00 0a81", 3), ("vfma", "eea0 0a81", 3),
-    ("vdiv alone", "ee80 0a81", 1), ("vdiv, used", "ee80 0a81 ee30 1a01", 15), ("vdiv, adds, vadd", "ee80 0a81 3401 3401 ee32 1a22", 15),
-    ("vsqrt, vadd", "eeb1 0ac1 ee32 1a22", 15), ("vadd, result used", "ee30 0a81 ee30 1a01", 3), ("vadd, not used", "ee30 0a81 ee32 1a22", 2),
+    ("vdiv alone", "ee80 0a81", 1), ("vdiv, used", "ee80 0a81 ee30 1a01", 16), ("vdiv, not used", "ee80 0a81 ee32 1a22", 15), ("vdiv, adds, vadd", "ee80 0a81 3401 3401 ee32 1a22", 15),
+    ("vsqrt, vadd", "eeb1 0ac1 ee32 1a22", 15), ("vsqrt, used", "eeb1 0ac1 ee30 1a01", 16),
+    ("address computed before a vldr", "3100 ed91 0a00", 4), ("vadd, vmov r, r, s, s", "ee30 0a81 ec53 2a10", 4), ("vadd, result used", "ee30 0a81 ee30 1a01", 3), ("vadd, not used", "ee30 0a81 ee32 1a22", 2),
     ("vldr", "ed91 0a00", 2), ("vldr d", "ed91 0b00", 3), ("vstr", "ed81 0a00", 2), ("vldm 4", "ec91 0a04", 5),
     ("vmov s, r", "ee00 4a10", 2), ("vcvt", "eeb8 0ae0", 1),
 ]
@@ -206,6 +209,28 @@ def test_changed_code_is_timed_anew():
     assert took(m, size=4) == 3
 
 
+@pytest.mark.parametrize("alias", [0, 0x08000000])
+def test_code_written_from_python_is_timed_anew(alias):
+    """As a debugger does."""
+    m = machine("3401 3401 e7fc")
+    m.run(cycles=100)
+    m.write(AT - 0x08000000 + alias, hw("680a 680a"))
+    m.set_reg("r1", RAM)
+    t, n = m.guard.total(), m.guard.insns
+    m.run(cycles=3000)
+    assert (m.guard.total() - t) / (m.guard.insns - n) == pytest.approx(5 / 3, rel=0.01)
+
+
+def test_the_last_instruction_is_remembered_when_its_entry_goes():
+    """The next one's time depends on it, and is kept."""
+    m = machine("2901 680a", regs={"r1": RAM})
+    m.guard.start(AT | 1, 1, 1)
+    m.guard.changed(0x400, 2)
+    t = m.guard.total()
+    m.guard.start(AT + 2 | 1, 1, 1)
+    assert m.guard.total() - t == 2
+
+
 def test_the_n32s_flash_registers_set_the_speed():
     m = machine(NOPS)
     ctl = m.bus.get("FLASH")
@@ -258,6 +283,16 @@ def test_loads_from_a_peripheral_wait_for_its_bus():
     assert took(m, size=2) == t[1, "load"]
 
 
+def test_a_store_to_a_bit_band_alias_is_two_transfers():
+    """M4 TRM, 3.7.1: a read and a write on the bus; the CPU goes on meanwhile."""
+    t = {}
+    for addr in (0x40000024, 0x42000000 + 0x24 * 32):
+        m = machine("600a f3bf 8f4f", regs={"r1": addr})
+        m.guard.apb(4, 1)
+        t[addr] = took(m, size=6)
+    assert t[0x42000000 + 0x24 * 32] - t[0x40000024] == 8
+
+
 def test_a_dsb_waits_for_the_write_buffer():
     m = machine("600a f3bf 8f4f", regs={"r1": 0x40000024})
     m.guard.apb(4, 2)
@@ -268,8 +303,13 @@ def test_the_clock_set_up_gives_the_apb_dividers():
     m = machine(NOPS)
     m.bus.get("RCC").write32(4, 0x2805250A)
     assert list(m.guard.state.apb) == [4, 2]
+    assert m.guard.state.bridge == 2
     m.reset()
     assert list(m.guard.state.apb) == [1, 1]
+    for build, off, cfg, apb in ((g4, 8, 0x3000, [4, 8]), (f0, 4, 0x500, [4, 4])):
+        m = machine(NOPS, build=build)
+        m.bus.get("RCC").write32(off, m.bus.get("RCC").read32(off) | cfg | (0x500 if off == 8 else 0))
+        assert (list(m.guard.state.apb), m.guard.state.bridge) == (apb, 1)
 
 
 # ---------------------------------------------------------------- exceptions
@@ -302,6 +342,16 @@ def test_lazy_stacking_costs_its_time_at_the_first_fpu_instruction():
     m = svc(fp=True)
     m.nvic.write32(0xEF34, 0x80000000)                           # FPCCR.LSPEN off
     assert took(m, end=HANDLER) == 1 + 29
+
+
+def test_a_reset_ends_what_was_under_way():
+    m = svc(fp=True, handler="e7fe")
+    m.bus.get("FLASH").write32(0, 0xB4)
+    m.run(cycles=200)
+    s = m.guard.state
+    assert s.lazy and any(s.icache.tag)
+    m.reset()
+    assert not s.lazy and not s.fp_free and not s.bus_free and not any(s.icache.tag)
 
 
 def test_a_pending_interrupt_follows_without_unstacking():
@@ -360,6 +410,18 @@ def test_without_the_c_extension_instructions_take_the_average(monkeypatch):
     assert m.cpu_load()["cycles_per_instruction"] == pytest.approx(2.5, rel=0.01)
 
 
+def test_without_a_count_an_early_stop_is_not_a_whole_slice(monkeypatch):
+    """Unicorn's own counter may not be found either."""
+    monkeypatch.setattr(G, "ON_INSN", None)
+    monkeypatch.setattr("marsemu.core.ucount.counter_offset", lambda: None)
+    m = machine("e7fe", vectors={14: (HANDLER, hw("e7fe"))}, cpi=2)
+    m.load_flash(hw("6008 e7fe"), 0x400)                    # str r0,[r1]: PENDSVSET
+    m.reset()
+    m.set_reg("r0", 1 << 28), m.set_reg("r1", 0xE000ED04)
+    m.run(cycles=100_000, until=lambda: m.nvic.active)
+    assert m.nvic.active == [14] and m.clock.cycles < 1.5 * m.slice_cycles       # that of the handler
+
+
 def test_the_cpu_speed_option():
     import argparse
     from marsemu.debugopts import add_debug_options, emulator_options
@@ -389,3 +451,30 @@ def test_a_time_out_of_a_shipped_driver_outlasts_a_byte():
     m.run(cycles=3000)
     turn = seen[20] - seen[19]
     assert 3000 * turn / 144e6 > 9 / 20e3 and turn == seen[30] - seen[29]
+
+
+# ---------------------------------------------------------------- debugger
+def gdb(m):
+    from marsemu.analysis.gdbstub import GdbServer
+    g = GdbServer.__new__(GdbServer)
+    g.m, g.bps, g.wps = m, {}, {}
+    return g
+
+
+def test_a_debugger_steps_off_a_breakpoint_at_a_branch():
+    m = machine("3401 e001 3401 3401 e7fe")
+    g = gdb(m)
+    g._add_bp(AT + 2)
+    m.run(cycles=100)
+    assert m.pc == AT + 2
+    g._step()
+    assert m.pc == AT + 8
+
+
+def test_a_step_into_a_fault_counts_the_entry_once():
+    m = machine("fbb0 f1f2", vectors={6: (HANDLER, hw("4770"))}, regs={"r2": 0})
+    m.nvic.write32(0xED14, 0x210)                               # DIV_0_TRP
+    m.nvic.write32(0xED24, 1 << 18)
+    t = m.clock.cycles
+    gdb(m)._step()
+    assert m.pc == HANDLER and 12 <= m.clock.cycles - t <= 14

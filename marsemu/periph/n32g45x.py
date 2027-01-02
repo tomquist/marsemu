@@ -26,9 +26,6 @@ from ..core.strict import CLOCK_MAPS
 log = logging.getLogger("emu.periph")
 
 _DB = json.load(open(os.path.join(os.path.dirname(__file__), "..", "data", "n32g45x.json")))["peripherals"]
-#: HCLK cycles that a transfer over the bridge to a slower APB takes besides the APB's own: not documented, and with
-#: less a shipped I2C driver would time out on each byte (docs/internals.md, "Instruction times")
-APB_BRIDGE = 2
 
 
 def regnames(name: str) -> Dict[int, str]:
@@ -102,6 +99,9 @@ class Rcc(Base):
     CFG, SYSCLK = 0x04, ("HSI", "HSE", "PLL", "")
     #: how the vendor calls the registers that the backup domain hangs on
     BDCR_NAME, BACKUP_LOCK = "BDCTRL", "PWR_CTRL.DBKP"
+    #: HCLK cycles that a transfer over the bridge to a slower APB takes besides the APB's own: not documented, and
+    #: with less a shipped I2C driver would time out on each byte (docs/internals.md, "Instruction times")
+    APB_BRIDGE = 2
     #: frequency of the board's crystal
     hse_hz = 8_000_000
     #: oscillator -> register, its enable and ready bits there, and the bit of its ready flag in CLKINT
@@ -164,7 +164,7 @@ class Rcc(Base):
     def _set_apb(self) -> None:
         """Accesses to peripherals wait for the clock of their APB."""
         if self.m.guard:
-            self.m.guard.apb(*(1 if p < 4 else 2 << p - 4 for p in self._ppre()), bridge=APB_BRIDGE)
+            self.m.guard.apb(*(1 if p < 4 else 2 << p - 4 for p in self._ppre()), bridge=self.APB_BRIDGE)
 
     def _ppre(self) -> Tuple[int, int]:
         cfg = self.regs.get(self.CFG, 0)
