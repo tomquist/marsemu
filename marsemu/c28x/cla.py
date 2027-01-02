@@ -19,7 +19,6 @@ Encodings follow the TRM's CLA instruction set (SPRUI10 ch. 10).
 """
 from __future__ import annotations
 
-import heapq
 import logging
 import math
 import struct
@@ -229,10 +228,12 @@ class Cla(C28xPeripheral):
         self._dispatch()
 
     def iack(self, value: int) -> None:
+        self.m.peripherals_due()
         if self.r(0x10) & 0x4:   # MCTL.IACKE
             self.force(value & 0xFF)
 
-    def _dispatch(self) -> None:
+    def _dispatch(self, at: Optional[int] = None) -> None:
+        """Start the next task that is ready (``at``: when the one before ended)."""
         if self.running is not None:
             return
         ready = self.mifr & self.mier
@@ -249,17 +250,17 @@ class Cla(C28xPeripheral):
             self.faults += 1
             self._halt(PROG_BASE + (self.r(task - 1) & 0xFFF))
             return
-        self._t0 = self.m.clock.cycles + START
+        self._t0 = (self.m.clock.cycles if at is None else at) + START
         self._go = self._run_task(task)
         self._n = self._before = 0
-        self._end_ev = self.m.clock.at(self._t0, self._advance, "cla")
+        self._wait(self._t0)
 
     def _advance(self) -> None:
         """Run the task as far as its time has come, but not past another event that is due."""
-        self._end_ev = None
+        when, self._end_ev = self._end_ev.when, None
         clock = self.m.clock
         nd = clock.next_deadline()
-        now = self._now = (clock.cycles if nd is None or nd > clock.cycles else nd - 1) - self._t0
+        now = self._now = (clock.cycles if nd is None or nd > clock.cycles else max(nd - 1, when)) - self._t0
         cpu = self.m.cpu
         while not self._n:
             w32, cpu.w32, cpu.in_cla = cpu.w32, 0, 1
@@ -288,11 +289,7 @@ class Cla(C28xPeripheral):
         self._task_end()
 
     def _wait(self, when: int) -> None:
-        clock = self.m.clock
-        self._end_ev = clock.at(when, self._advance, "cla")
-        if when < clock.cycles:         # overdue too: still in its order among the others that are
-            self._end_ev.when = when
-            heapq.heapify(clock._q)
+        self._end_ev = self.m.clock.at(when, self._advance, "cla", late=True)
 
     def _halt(self, pc: int) -> None:
         """It halts there, with MIRUN set, until it is reset; the PIE gets the task's interrupt (TRM 10.4.4)."""
@@ -309,7 +306,7 @@ class Cla(C28xPeripheral):
         self.running = None
         self.mirun = 0
         self.m.pie.raise_irq(11, task)
-        self._dispatch()
+        self._dispatch(self._t0 + n - 1)
 
     def clear_longest(self) -> None:
         self.task_longest = [0] * 9
@@ -348,6 +345,8 @@ class Cla(C28xPeripheral):
         return self.read(off)
 
     def write(self, off, v):
+        if not self.m.cpu.in_cla:
+            self.m.peripherals_due()        # a task may have ended inside the instruction that writes
         if off == 0x22:   # MIFRC
             self.force(v & 0xFF)
             return
@@ -434,6 +433,7 @@ class Cla(C28xPeripheral):
             state, n, pc = _c28x.cla_run(core, self._now, entry)
             while not state:
                 yield n
+                self._in_core = True        # (a register read meanwhile took a copy; a reset in the task clears it)
                 state, n, pc = _c28x.cla_run(core, self._now)
             if state == 2:
                 self.faults += 1

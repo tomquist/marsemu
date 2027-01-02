@@ -524,3 +524,84 @@ def test_a_cla_task_that_resets_the_cla_and_stops(kind):
     cla.write(0x22, 1)
     m.run(cycles=100)
     assert cla.read(0x26) == 0 and cla.task_counts[1] == 0
+
+
+@pytest.mark.parametrize("kind", CLAS)
+@pytest.mark.parametrize("words", [[NOP], [0xF6FF, NOP]])
+def test_a_queued_cla_task_starts_when_the_one_before_ended(kind, words):
+    """Whatever the CPU does meanwhile (RPT #255 || NOP)."""
+    m, cla = cla_machine([MNOP] * 9 + [MSTOP], kind)
+    m.cpu.mem[RAM:RAM + len(words)] = array("H", words)
+    cla.write(0x22, 1)
+    cla.write(0x22, 1)
+    m.run(cycles=40)
+    assert cla.task_counts[1] == 2 and cla.read(0x26) == 0
+
+
+@pytest.mark.parametrize("kind", CLAS)
+def test_a_task_forced_after_the_end_of_another_starts_from_there(kind):
+    """RPT #99 || MOV @MIFRC,AL: each of the writes comes at its own cycle."""
+    m, cla = cla_machine([MNOP] * 9 + [MSTOP], kind)
+    c = m.cpu
+    c.mem[RAM:RAM + 2] = array("H", [0xF663, MOV_MEM_AL | 0x22])
+    c.dp, c.acc = 0x1400 >> 6, 1
+    m.run(cycles=100)
+    assert cla.task_counts[1] == 6                                  # 1 + 99 cycles, 15 each
+
+
+@pytest.mark.parametrize("kind", CLAS)
+def test_a_cla_register_read_inside_a_task_changes_nothing(kind):
+    """MMOVXI MR0,#1 ; MMOV16 @0x1500,MR0 ; MMOVXI MR0,#2 ; MSTOP, then a task that stores MR0."""
+    store = (0x75C0, 0x1500)
+    m, cla = cla_machine([(0x7880, 1)] + [MNOP] * 20 + [store, (0x7880, 2), MSTOP, store, MSTOP], kind)
+    cla.write(1, 2 * 24)        # MVECT2
+    cla.write(0x25, 3)
+    cla.write(0x22, 1)
+    m.run(cycles=15)
+    assert cla.read(0x26) == 1 and cla.read(0x30) in (0, 1)
+    m.run(cycles=40)
+    cla.write(0x22, 2)
+    m.run(cycles=40)
+    assert cla.task_counts[2] == 1 and m.cpu.rd16(0x1500) == 2
+
+
+@pytest.mark.parametrize("peripherals", [False, True])
+def test_events_inside_an_instruction_that_writes_an_epwm_keep_their_order(peripherals):
+    """RPT #120 || MOV @ETCLR,AL: a conversion ends in it before ePWM1 turns."""
+    m = machine([0xF678, MOV_MEM_AL | 0x1C], native=peripherals, peripherals=peripherals)
+    seen = []
+    m.adc.int_listeners.append(lambda n: seen.append("ADC"))
+    pwm = m.epwm[1]
+    pwm.boundary_listeners.append(lambda e, kind: seen.append(kind))
+    pwm.write(5, 99)
+    pwm.write(0, 0)                                                 # up, TBCLK = SYSCLKOUT
+    m.adc.write(0x8, 0x20)                                          # ADCINT1 <- EOC0
+    m.adc.write(0x20, 6)
+    m.adc.write(0x1A, 1)
+    m.cpu.dp, m.cpu.acc = 0x6800 >> 6, 0
+    m.run(cycles=100)
+    assert seen == ["ADC", "prd", "zero"]
+
+
+@pytest.mark.parametrize("peripherals", [False, True])
+def test_a_slave_epwm_loses_no_events_in_an_instruction_that_writes_its_master(peripherals):
+    """RPT #255 || MOV @ETCLR,AL, twice: as many starts of conversion as with short instructions."""
+    socas = []
+    for words in ([0xF6FF, MOV_MEM_AL | 0x1C] * 2, [NOP]):
+        m = machine(words, native=peripherals, peripherals=peripherals)
+        m.cpu.mem[RAM + len(words):RAM + 600] = array("H", [NOP] * (600 - len(words)))
+        master, slave = m.epwm[1], m.epwm[2]
+        slave.write(5, 24)
+        slave.write(0x19, 0x0900)                                   # SOCA at zero
+        slave.write(0x1A, 0x0100)
+        slave.write(3, 1)
+        slave.write(0, 0x4)                                         # PHSEN
+        master.boundary_listeners.append(lambda e, kind: None)
+        master.write(5, 99)
+        master.write(0, 0x10)                                       # SYNCO at zero
+        m.cpu.dp, m.cpu.acc = 0x6800 >> 6, 0
+        m.run(cycles=512)
+        m.cpu.run(max(0, 514 - m.clock.cycles))
+        m.run(cycles=1)
+        socas.append(slave.socas)
+    assert socas[0] == socas[1] > 15

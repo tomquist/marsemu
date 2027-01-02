@@ -281,7 +281,7 @@ class Epwm(C28xPeripheral):
         self._ev_kind = kind
         self._ev_t = self.anchor_t + dt * div
         self._ev = self.m.clock.at(self._ev_t, lambda k=kind, t=self._ev_t: self._boundary(k, t),
-                                   f"{self.name}-{kind}")
+                                   f"{self.name}-{kind}", late=True)
 
     def _boundary(self, kind: str, t: int) -> None:
         """The counter turned at ``t``.  The CPU may have been inside an
@@ -312,8 +312,8 @@ class Epwm(C28xPeripheral):
         t = self.r(0x00)
         if not t & 0x4 or self.stopped:   # PHSEN
             return
-        if self._ev is not None and self._ev_t <= now:
-            self._ev.cancel()       # its own turning point at the same time comes first
+        while self._ev is not None and self._ev_t <= now:
+            self._ev.cancel()       # its own turning points until then come first
             self._boundary(self._ev_kind, self._ev_t)
         self._catch_up(now)
         phs = self.r(0x03)
@@ -527,10 +527,12 @@ class Epwm(C28xPeripheral):
             up = up._master()
 
     def write(self, off, v):
-        # a turning point inside this instruction, before the write (it waited): it must not be lost
-        while self._ev is not None and self._ev_t <= self.m.clock.cycles and not self.stopped:
-            self._ev.cancel()
-            self._boundary(self._ev_kind, self._ev_t)
+        # turning points inside this instruction, before the write (they waited), must not be lost, nor overtake
+        # what else happened meanwhile; a CLA task itself is not past the later events
+        if not self.m.cpu.in_cla:
+            self.m.peripherals_due()
+        while self._ev is not None and self._ev_t <= self.m.clock.cycles:
+            self.m.peripherals_due(self._ev_t)
         self._catch_up()
         if off in (0x05, 0x07, 0x09, 0x0A):
             self._anchor_now()      # shadow loads wait for a turning point still to come
