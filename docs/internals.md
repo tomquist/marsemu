@@ -407,11 +407,10 @@ exit, with exit code 3; a whole device with a halted MCU still exits with 1):
   counting in a running timer. Input capture, a slave mode or a break input is a note: nothing drives them.
 
 An empty list is no proof that a firmware works on a device. Not covered: the MPU, DMA to a peripheral without a clock,
-the clocks and set-up of the external memory and the QSPI window, the
-front end's open-wire detection and ship mode, what holds its CTL, CHGD, DSGD and ALARM pins on the
-B2500's board, a slave that holds SDA low after
-a transfer the MCU broke off, a UART's
-transmit requests switched off during a block, the idle frame it sends when its transmitter goes on, and
+the clocks and set-up of the external memory and the QSPI window, the front end's open-wire detection and ship mode,
+what holds its CTL, CHGD, DSGD and ALARM pins on the B2500's board, a slave that holds SDA low after a transfer the
+MCU broke off, a UART's transmit requests switched off during a block, the idle frame it sends when its transmitter
+goes on, and
 everything the plant models simplify. On
 a whole device the battery, inverter and DC/DC boards are as strict as the control board, and the list names the board
 (`sim.violations()` once the device is closed), and what damaged the battery's cells ([devices](devices.md)); so is the

@@ -560,7 +560,8 @@ def test_fdcan_and_i2c_of_the_g4():
     m = machine("g4")
     i2c = m.bus.get("I2C1")
     started = []
-    i2c.devices[0x50] = SimpleNamespace(start=lambda rd: started.append(rd) or True, stop=lambda: None, write=lambda b: True)
+    i2c.devices[0x50] = SimpleNamespace(start=lambda rd: started.append(rd) or True, stop=lambda: None, write=lambda b: True,
+                                        clocked=lambda hz: None)
     i2c.write32(0x10, 0x10909CEC)
     i2c.write32(0x00, 1)
     i2c.write32(0x04, 0x50 << 1 | 1 << 16 | 1 << 13)
