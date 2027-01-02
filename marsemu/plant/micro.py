@@ -508,6 +508,7 @@ class MicroPlant(TripFaults):
             else:
                 v_br = v_node
                 i = 0.0
+            self.limit.idle(i, self.io.grid_a_per_count)
         if not grid:
             v_node += (i - i_load) * ts / s.c_out_f
         self.i = i

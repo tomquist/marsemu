@@ -54,7 +54,8 @@ class PinMux:
         self.used: Dict[str, set] = {}
         #: signal -> pin as the board wires it, where known (see :mod:`marsemu.wiring`)
         self.board: Dict[str, str] = {}
-        self._pending: Dict[str, object] = {}
+        #: signal -> (what the check is about, its event)
+        self._pending: Dict[str, tuple] = {}
         self._logged: set = set()
 
     # -- what the registers' models tell
@@ -110,7 +111,7 @@ class PinMux:
         """Whether an open-drain bus (I2C: SCL, SDA) works: each line goes out and comes in."""
         ok = self._groups.get(signals)
         if ok is None:
-            ok = self._groups[signals] = (all([self.out(s) for s in signals]),)
+            ok = self._groups[signals] = (all([self.out(s) for s in signals]) and all([self.into(s) for s in signals]),)
         return ok[0]
 
     def _find(self, signal: str, inward: bool) -> Found:
@@ -127,12 +128,9 @@ class PinMux:
 
     def _wait(self, signal: str, inward: bool = True, note: bool = False) -> None:
         """A signal without a pin: a violation if the firmware does not set the pin up soon, nor turns an output off."""
-        if signal in self._pending:
-            return
         resets = self.m.reset_count
 
         def check():
-            del self._pending[signal]
             if self.m.reset_count != resets:        # a reset took the pins away since: look again
                 (self._in if inward else self._out).pop(signal, None)
                 self._groups.clear()
@@ -147,7 +145,20 @@ class PinMux:
                     self._groups.clear()
             elif inward:
                 self.report(f"{signal} late", f"{signal}: something came in before its pin was set up; it is lost", note=True)
-        self._pending[signal] = self.m.clock.after_ms(GRACE_MS, check, "pins")
+        self._later(signal, resets, check)
+
+    def _later(self, signal: str, about, check) -> None:
+        """``check`` after the grace period.  One that waits stays if it is ``about`` the same, else it is replaced."""
+        was = self._pending.get(signal)
+        if was is not None:
+            if was[0] == about:
+                return
+            was[1].cancel()
+
+        def run():
+            del self._pending[signal]
+            check()
+        self._pending[signal] = about, self.m.clock.after_ms(GRACE_MS, run, "pins")
 
     def report(self, key: str, text: str, note: bool = False) -> None:
         if self.m.strict:
@@ -247,7 +258,7 @@ class CortexPins(PinMux):
 
     def quad(self, name: str) -> bool:
         """Whether what a QSPI block sends gets to its flash: select, clock and the first data line."""
-        return self.bus(name + "_NSS", name + "_CLK", name + "_IO0")
+        return all([self.out(name + s) for s in ("_NSS", "_CLK", "_IO0")])
 
     # -- analog inputs and outputs
     def analog(self, adc, seq) -> Optional[Dict[int, int]]:
@@ -286,11 +297,8 @@ class CortexPins(PinMux):
 
     def check_analog(self, pin: str, signal: str) -> None:
         """:meth:`analog_pin` once the firmware had the time to set the pin up."""
-        if self.m.strict and signal not in self._pending:
-            def check():
-                del self._pending[signal]
-                self.analog_pin(pin, signal)
-            self._pending[signal] = self.m.clock.after_ms(GRACE_MS, check, "pins")
+        if self.m.strict:
+            self._later(signal, pin, lambda: self.analog_pin(pin, signal))
 
     def state(self, p, n: int) -> str:
         """``analog``, ``input``, ``output`` or ``alternate``."""

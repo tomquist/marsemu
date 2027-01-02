@@ -252,6 +252,7 @@ class PowerStage(TripFaults):
                 i = i0 + (v_inv - v_grid - s.r_ohm * i0) * ts / s.l_h
         else:
             i = 0.0
+            self.limit.idle(i, self._gain_i)
         self.i = i
         i_dc = (v_inv * i / vbus) if bridge else 0.0     # out of the bus
 
