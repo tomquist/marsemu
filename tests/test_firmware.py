@@ -1888,6 +1888,11 @@ def test_hmi_connects_to_the_grid_and_feeds_in():
     pv = [(f.energy - e) / 10 for f, e in zip(h.plant.inputs, e0)]
     # the firmware's MPPT works both strings (not yet at their maximum: see docs/devices.md)
     assert pv[0] > 0.5 * 300 and pv[1] > 0.3 * 250, pv
+    # a message that arrives within some 20 ms of its first own one (cd=54, 1 s after it subscribed) makes it deaf
+    # for good, whatever the instructions take (docs/internals.md)
+    h.run(30, until=lambda: pubs)
+    assert pubs
+    h.run(1)
     # the start time of the firmware's receive timeout is never initialised: with the random RAM of strict
     # mode it drops the first message after power-on (docs/internals.md)
     for _ in range(2):

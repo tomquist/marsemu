@@ -11,7 +11,7 @@ from setuptools import Extension, setup
 
 setup(ext_modules=[Extension("marsemu.c28x._c28x", ["marsemu/c28x/_c28x.c"], optional=True,
                              depends=["marsemu/c28x/_c28x_exec.h", "marsemu/c28x/_c28x_keys.h",
-                                      "marsemu/c28x/_cla.h", "marsemu/c28x/_f2803x.h",
+                                      "marsemu/c28x/_cla.h", "marsemu/c28x/_timing.h", "marsemu/c28x/_f2803x.h",
                                       "marsemu/c28x/_f2803x_api.h"],
                              extra_compile_args=["-O3"]),
                    Extension("marsemu.bk7231n._blocks", ["marsemu/bk7231n/_blocks.c"], optional=True),

@@ -233,8 +233,17 @@ class Flash(C28xPeripheral):
         super().__init__(m, name, base, size)
         self.reset_values = {6: 0x0F0F, 7: 0x001F}
 
+    def reset(self):
+        super().reset()
+        self._timing()
+
+    def _timing(self) -> None:
+        bank = self.r(0x6)
+        self.m.cpu.set_flash(bank >> 8 & 0xF, bank & 0xF, self.r(0x7) & 0x1F, self.r(0x0) & 1)
+
     def write(self, off, v):
         super().write(off, v)
+        self._timing()
         self.m.sysctrl.recheck()
 
 
@@ -277,6 +286,7 @@ class Pie(C28xPeripheral):
     """Peripheral interrupt expansion (0x0CE0): 12 groups of 8 interrupts
     multiplexed onto CPU INT1..INT12, vectors in the PIE RAM at 0x0D00."""
 
+    names = PIE_NAMES
     reg_names = {0: "PIECTRL", 1: "PIEACK", **{2 + 2 * i: f"PIEIER{i + 1}" for i in range(12)},
                  **{3 + 2 * i: f"PIEIFR{i + 1}" for i in range(12)}}
 
@@ -287,7 +297,10 @@ class Pie(C28xPeripheral):
         self.ack = 0
         self.ctrl = 0
         self.counts: Dict[tuple, int] = {}
+        #: interrupts raised while the one before was still waiting
+        self.overruns: Dict[tuple, int] = {}
         m.cpu.vector_hook = self.vector
+        m.cpu.pie_on = lambda: self.ctrl & 1
 
     def reset(self):
         super().reset()
@@ -298,7 +311,10 @@ class Pie(C28xPeripheral):
 
     def raise_irq(self, group: int, idx: int) -> None:
         """Peripheral interrupt INTgroup.idx (both 1-based)."""
-        self.ifr[group] |= 1 << (idx - 1)
+        bit = 1 << (idx - 1)
+        if self.ifr[group] & self.ier[group] & bit:
+            self.overruns[(group, idx)] = self.overruns.get((group, idx), 0) + 1
+        self.ifr[group] |= bit
         self._update(group)
 
     def clear_irq(self, group: int, idx: int) -> None:
@@ -488,6 +504,9 @@ class CpuTimers(C28xPeripheral):
         if i > 2:
             return super().write(off, v)
         t = self.t[i]
+        if t["ev"] and t["ev"].when <= self.m.clock.cycles:
+            t["ev"].cancel()        # it ran out inside this instruction, before the write: not to be lost
+            self._expire(i)
         if r == 2:
             t["prd"] = (t["prd"] & 0xFFFF0000) | v
         elif r == 3:

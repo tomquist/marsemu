@@ -25,7 +25,7 @@ enum { K_ZERO = 0, K_PRD = 1 };
 
 typedef struct {
     uint32_t ier[13], ifr[13], ack, ctrl;
-    uint64_t counts[13][9];
+    uint64_t counts[13][9], overruns[13][9];
     uint16_t regs[0x20];
 } NPie;
 
@@ -60,6 +60,7 @@ typedef struct {
     uint16_t socctl[16];
     uint16_t result[16];
     uint32_t pending, intflg, intovf;
+    uint64_t overruns[10];      /* ADCINTn: conversions that ended with its flag still set */
     int rr;
     int64_t busy_until, conv_t;
     NEoc eoc[8];
@@ -85,8 +86,9 @@ typedef struct {
     uint16_t regs[0x80];
     uint32_t mifr, miovf, mier, mirun;
     int running;
-    uint64_t task_counts[9], task_cycles[9];
-    int64_t end_t;
+    uint64_t task_counts[9], task_cycles[9], task_longest[9], overruns[9];
+    int64_t t0;                 /* when the running task's first instruction is in D2 */
+    int64_t end_t;              /* when the running task goes on (an access others see) or ends */
     uint64_t faults;
     int64_t last_unknown;
     int stopped;                /* no clock (strict mode: PCLKCR3), since stop_t */
@@ -99,7 +101,7 @@ struct Fp {
     NAdc adc;
     NCla cla;
     uint8_t route[0x200];       /* IO page (a >> 6, a < 0x8000) -> FP_* (0: Python) */
-    int64_t next;
+    int64_t next, other;        /* the next event; the next one but the CLA's */
     int trace;                  /* tracers: IO goes through the Python objects */
     PyObject *boundary_cb;      /* fn(k, kind) */
     PyObject *tz_cb;            /* fn(k) */
@@ -119,6 +121,7 @@ static void fp_recalc(Core *c) {
         if (f->adc.conv_t < n) n = f->adc.conv_t;
         for (int i = 0; i < f->adc.neoc; i++) if (f->adc.eoc[i].t < n) n = f->adc.eoc[i].t;
     }
+    f->other = n;
     if (!f->cla.stopped && f->cla.end_t < n) n = f->cla.end_t;
     f->next = n;
 }
@@ -139,7 +142,10 @@ static void pie_update(Core *c, int g) {
 }
 
 static void pie_raise(Core *c, int g, int i) {
-    c->fp->pie.ifr[g] |= 1u << (i - 1);
+    NPie *p = &c->fp->pie;
+    uint32_t bit = 1u << (i - 1);
+    if (p->ifr[g] & p->ier[g] & bit) p->overruns[g][i]++;
+    p->ifr[g] |= bit;
     pie_update(c, g);
 }
 
@@ -194,7 +200,9 @@ static void pie_write(Core *c, uint32_t off, uint32_t v) {
 }
 
 /* ===================================================================== CLA */
-static int cla_exec(Core *c, uint32_t entry, long *steps_out, long *unknown_out);
+static int cla_exec(Core *c, int64_t now);
+static void cla_begin(Core *c, uint32_t entry);
+#define CLA_START_ 6
 static void cla_dispatch(Core *c);
 
 static void cla_force(Core *c, uint32_t bits) {
@@ -202,6 +210,7 @@ static void cla_force(Core *c, uint32_t bits) {
     if (a->stopped) return;
     uint32_t ov = a->mifr & bits;
     a->miovf |= ov;
+    if (ov) for (int i = 0; i < 8; i++) a->overruns[i + 1] += ov >> i & 1;
     a->mifr |= bits & 0xFF;
     cla_dispatch(c);
 }
@@ -212,7 +221,7 @@ static void cla_stop(Core *c, int stopped) {
     if (a->stopped == stopped) return;
     a->stopped = stopped;
     if (stopped) a->stop_t = c->cycles;
-    else if (a->end_t != FP_NONE_T) a->end_t += c->cycles - a->stop_t;
+    else if (a->end_t != FP_NONE_T) { a->end_t += c->cycles - a->stop_t; a->t0 += c->cycles - a->stop_t; }
     fp_recalc(c);
 }
 
@@ -233,15 +242,13 @@ static void cla_peripheral_irq(Core *c, int adc, int n) {
     if ((adc == 1 && s == 0) || (adc == 0 && s == 2 && n <= 7)) cla_force(c, 1u << (n - 1));
 }
 
-static void cla_task_end(Core *c) {
+/* the running task halts there, with MIRUN set, until it is reset; the PIE gets its interrupt */
+static void cla_halt(Core *c, uint32_t pc) {
     NCla *a = &c->fp->cla;
-    a->end_t = FP_NONE_T;
-    int task = a->running;
-    a->running = 0;
-    a->mirun = 0;
-    if (task) pie_raise(c, 11, task);
-    cla_dispatch(c);
-    fp_recalc(c);
+    a->faults++; a->last_unknown = (long)pc;
+    a->task_counts[a->running]++;
+    strict_cb(c, ST_CLA_ILLEGAL, (long)pc, a->running, 0);
+    pie_raise(c, 11, a->running);
 }
 
 static void cla_dispatch(Core *c) {
@@ -254,28 +261,33 @@ static void cla_dispatch(Core *c) {
     a->mifr &= ~bit;
     a->mirun = bit;
     a->running = task;
-    long steps = 0, unknown = -1;
     uint32_t entry = 0x9000 + (a->regs[task - 1] & 0xFFF);
-    if (c->attr && !(a->regs[0x11] & 1)) unknown = (long)entry;       /* PROGE = 0: no program to fetch */
-    else if (cla_exec(c, entry, &steps, &unknown) < 0) return;
-    if (unknown >= 0) {
-        a->faults++; a->last_unknown = unknown;
-        if (c->attr) {
-            /* it halts there, with MIRUN set, until it is reset; the PIE gets the task's interrupt */
-            a->task_counts[task]++;
-            strict_cb(c, ST_CLA_ILLEGAL, unknown, task, 0);
-            pie_raise(c, 11, task);
-            return;
-        }
-    }
-    a->task_counts[task]++;
-    a->task_cycles[task] += (uint64_t)steps;
-    if (!((c->fp->pie.ier[11] >> (task - 1)) & 1) && !(a->mifr & a->mier)) {
-        cla_task_end(c);
-        return;
-    }
-    a->end_t = c->cycles + (steps + 4 > 1 ? steps + 4 : 1);
+    if (c->attr && !(a->regs[0x11] & 1)) { cla_halt(c, entry); return; }      /* PROGE = 0: no program to fetch */
+    cla_begin(c, entry);
+    a->t0 = a->end_t = c->cycles + CLA_START_;
     fp_recalc(c);
+}
+
+/* run the task as far as its time has come */
+static void cla_advance(Core *c) {
+    NCla *a = &c->fp->cla;
+    int task = a->running;
+    a->end_t = FP_NONE_T;
+    int r = cla_exec(c, c->cycles - a->t0);
+    if (r < 0 || a->running != task) return;
+    if (r == 0) { a->end_t = a->t0 + c->run.steps; return; }
+    if (r == 2) {
+        if (c->attr) { cla_halt(c, c->run.pc); return; }
+        a->faults++; a->last_unknown = (long)c->run.pc;
+    }
+    uint64_t n = (uint64_t)c->run.steps;
+    a->task_counts[task]++;
+    a->task_cycles[task] += n;
+    if (n > a->task_longest[task]) a->task_longest[task] = n;
+    a->running = 0;
+    a->mirun = 0;
+    pie_raise(c, 11, task);
+    cla_dispatch(c);
 }
 
 static uint32_t cla_read(Core *c, uint32_t off) {
@@ -511,6 +523,7 @@ static int adc_eoc(Core *c, NEoc *e) {
             uint32_t bit = 1u << (n - 1);
             if (d->intflg & bit) {
                 d->intovf |= bit;
+                d->overruns[n]++;
                 if (!((d->cont >> n) & 1)) continue;
             }
             d->intflg |= bit;
@@ -632,9 +645,8 @@ static void ep_turn(NEpwm *e, int64_t t, int kind) {
     ep_apply_loads(e, kind);
 }
 
-static void ep_catch_up(Core *c, NEpwm *e) {
+static void ep_catch_up_at(NEpwm *e, int64_t now) {
     if (e->ev_t != FP_NONE_T || !(e->cmpa_pend || e->cmpb_pend || e->prd_pend)) return;
-    int64_t now = c->cycles;
     for (int i = 0; i < 8; i++) {
         int64_t t; int kind = 0;
         ep_next_turn(e, &t, &kind);
@@ -646,11 +658,13 @@ static void ep_catch_up(Core *c, NEpwm *e) {
     ep_apply_loads(e, K_PRD);
 }
 
-static int64_t ep_counter(Core *c, NEpwm *e) {
-    ep_catch_up(c, e);
+static void ep_catch_up(Core *c, NEpwm *e) { ep_catch_up_at(e, c->cycles); }
+
+static int64_t ep_counter_at(NEpwm *e, int64_t now) {
+    ep_catch_up_at(e, now);
     int mode = ep_mode(e);
     if (mode == EP_FREEZE) return e->anchor_ctr;
-    int64_t ticks = pydiv(c->cycles - e->anchor_t, ep_div(e));
+    int64_t ticks = pydiv(now - e->anchor_t, ep_div(e));
     int64_t prd = e->prd, ct = e->anchor_ctr;
     if (mode == EP_UP) return prd == 0 ? 0 : pymod(ct + ticks, prd + 1);
     if (mode == EP_DOWN) return prd == 0 ? 0 : pymod(ct - ticks, prd + 1);
@@ -658,6 +672,8 @@ static int64_t ep_counter(Core *c, NEpwm *e) {
     int64_t pos = pymod((e->dir > 0 ? ct : 2 * prd - ct) + ticks, 2 * prd);
     return pos <= prd ? pos : 2 * prd - pos;
 }
+
+static int64_t ep_counter(Core *c, NEpwm *e) { return ep_counter_at(e, c->cycles); }
 
 static int ep_direction(Core *c, NEpwm *e) {
     int mode = ep_mode(e);
@@ -710,38 +726,40 @@ static void ep_schedule(Core *c, NEpwm *e) {
     fp_recalc(c);
 }
 
-static void ep_restart(Core *c, NEpwm *e, int64_t ctr, int dir) {
-    e->anchor_t = c->cycles;
+static void ep_restart_at(Core *c, NEpwm *e, int64_t ctr, int dir, int64_t now) {
+    e->anchor_t = now;
     e->anchor_ctr = ctr;
     e->dir = dir;
     ep_schedule(c, e);
 }
 
-static int ep_boundary(Core *c, NEpwm *e, int kind);
+static void ep_restart(Core *c, NEpwm *e, int64_t ctr, int dir) { ep_restart_at(c, e, ctr, dir, c->cycles); }
 
-static void ep_sync_in(Core *c, NEpwm *e) {
+static int ep_boundary(Core *c, NEpwm *e, int kind, int64_t t);
+
+static void ep_sync_in(Core *c, NEpwm *e, int64_t now) {
     uint32_t t = e->regs[0x00];
     if (!(t & 0x4) || e->stopped) return;
-    if (e->ev_t <= c->cycles && ep_boundary(c, e, e->ev_kind) < 0) return;  /* its turning point now comes first */
-    ep_catch_up(c, e);
+    if (e->ev_t <= now && ep_boundary(c, e, e->ev_kind, e->ev_t) < 0) return;  /* its turning point now comes first */
+    ep_catch_up_at(e, now);
     int64_t phs = e->regs[0x03];
     int dir = 1;
     if (ep_mode(e) == EP_UPDOWN) dir = (t & 0x2000) ? 1 : -1;
-    int64_t ct = e->prd ? (phs < e->prd ? phs : e->prd) : phs, was = ep_counter(c, e);
-    ep_restart(c, e, ct, dir);
+    int64_t ct = e->prd ? (phs < e->prd ? phs : e->prd) : phs, was = ep_counter_at(e, now);
+    ep_restart_at(c, e, ct, dir, now);
     /* the counter is at zero (or TBPRD), however it got there: shadow loads, interrupt, SOC */
     if (e->prd && ep_mode(e) != EP_FREEZE && (ct == 0 || ct == e->prd) && ct != was
-        && ep_boundary(c, e, ct == 0 ? K_ZERO : K_PRD) < 0)
+        && ep_boundary(c, e, ct == 0 ? K_ZERO : K_PRD, now) < 0)
         return;
     e->sync_mprd = e->idx > 1 ? ep_period_cycles(EP(c, e->idx - 1)) : 0;
     ep_sync_key(e, &e->sync_prd, &e->sync_phs, &e->sync_ctl);
     e->sync_valid = 1;
 }
 
-static void ep_sync_out(Core *c, NEpwm *e) {
+static void ep_sync_out(Core *c, NEpwm *e, int64_t now) {
     for (int k = e->idx + 1; k <= 7; k++) {
         NEpwm *n = EP(c, k);
-        ep_sync_in(c, n);
+        ep_sync_in(c, n, now);
         if (((n->regs[0x00] >> 4) & 3) != 0) break;
     }
 }
@@ -787,11 +805,12 @@ static int ep_event_trigger(Core *c, NEpwm *e, int kind) {
     return 0;
 }
 
-static int ep_boundary(Core *c, NEpwm *e, int kind) {
+/* t: when the counter turned; the CPU may have been inside an instruction, and the next turn is counted from it */
+static int ep_boundary(Core *c, NEpwm *e, int kind, int64_t t) {
     e->ev_t = FP_NONE_T;
-    ep_turn(e, c->cycles, kind);
+    ep_turn(e, t, kind);
     if (ep_event_trigger(c, e, kind) < 0) return -1;
-    if (kind == K_ZERO && ((e->regs[0x00] >> 4) & 3) == 1) ep_sync_out(c, e);
+    if (kind == K_ZERO && ((e->regs[0x00] >> 4) & 3) == 1) ep_sync_out(c, e, t);
     if (e->py_boundary && c->fp->boundary_cb) {
         sync_clock(c);
         PyObject *r = PyObject_CallFunction(c->fp->boundary_cb, "is", e->idx, kind == K_ZERO ? "zero" : "prd");
@@ -945,7 +964,7 @@ static int ep_write_inner(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
         int d = ep_direction(c, e);
         e->regs[0x00] = (uint16_t)(v & ~0x40u);
         ep_restart(c, e, ct, d);
-        if ((v & 0x40) && !(v & 0x30)) { ep_sync_in(c, e); ep_sync_out(c, e); }     /* SWFSYNC, passed on */
+        if ((v & 0x40) && !(v & 0x30)) { ep_sync_in(c, e, c->cycles); ep_sync_out(c, e, c->cycles); }     /* SWFSYNC, passed on */
         return 0;
     }
     case 0x1C: e->etflg &= ~v; return 0;
@@ -968,6 +987,9 @@ static int ep_write_inner(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
 }
 
 static int ep_write(Core *c, NEpwm *e, uint32_t off, uint32_t v) {
+    /* a turning point inside this instruction, before the write (it waited): it must not be lost */
+    while (e->ev_t <= c->cycles && !e->stopped)
+        if (ep_boundary(c, e, e->ev_kind, e->ev_t) < 0) return -1;
     ep_catch_up(c, e);
     /* shadow loads wait for a turning point still to come */
     if (off == 0x05 || off == 0x07 || off == 0x09 || off == 0x0A) ep_anchor_now(c, e);
@@ -1028,6 +1050,12 @@ static int fp_io_write(Core *c, uint32_t a, uint32_t v) {
 /* the timed events that are due; 0, or -1 on a Python error */
 static int fp_due(Core *c) {
     Fp *f = c->fp;
+    /* mostly it is the running CLA task that goes on (its registers' writes set the other events themselves) */
+    while (f->cla.end_t <= c->cycles && f->cla.end_t < f->other && !f->cla.stopped) {
+        cla_advance(c);
+        if (c->err) return -1;
+        f->next = f->cla.end_t < f->other ? f->cla.end_t : f->other;
+    }
     for (long guard = 0; guard < (1L << 20) && f->next <= c->cycles; guard++) {
         /* the earliest first; on a tie: ePWMs, ADC EOCs, conversion, CLA end */
         int64_t best = FP_NONE_T; int what = -1;
@@ -1042,7 +1070,7 @@ static int fp_due(Core *c) {
         if (c->spin) c->spin->event = 1;      /* what events read and write is not part of a pass */
         int rc = 0;
         if (what <= 7) {
-            rc = ep_boundary(c, EP(c, what), f->ep[what].ev_kind);
+            rc = ep_boundary(c, EP(c, what), f->ep[what].ev_kind, best);
         } else if (what < 200) {
             NEoc e = f->adc.eoc[what - 100];
             for (int j = what - 100 + 1; j < f->adc.neoc; j++) f->adc.eoc[j - 1] = f->adc.eoc[j];
@@ -1052,7 +1080,7 @@ static int fp_due(Core *c) {
         } else if (what == 200) {
             adc_convert(c);
         } else {
-            cla_task_end(c);
+            cla_advance(c);
         }
         if (c->spin) c->spin->event = was;
         if (rc < 0 || c->err) return -1;

@@ -33,9 +33,9 @@ def s32(v: int) -> int:
 
 
 class Insn:
-    __slots__ = ("addr", "size", "fn", "text", "flow", "repeatable", "target", "cycles", "key")
+    __slots__ = ("addr", "size", "fn", "text", "flow", "repeatable", "target", "timing", "key")
 
-    def __init__(self, addr, size, fn, text, flow=None, repeatable=False, target=None, cycles=1, key=""):
+    def __init__(self, addr, size, fn, text, flow=None, repeatable=False, target=None, timing=None, key=""):
         self.addr = addr
         self.size = size
         self.fn = fn
@@ -44,7 +44,8 @@ class Insn:
         self.flow = flow
         self.repeatable = repeatable
         self.target = target
-        self.cycles = cycles
+        #: see timing.Timing
+        self.timing = timing
         self.key = key
 
     def __repr__(self):
@@ -449,27 +450,27 @@ class Loc:
             return
         if size == 16:
             def rd(c):
-                return c.rd16(ea(c))
+                return c.xrd16(ea(c))
 
             def wr(c, v):
-                c.wr16(ea(c), v)
+                c.xwr16(ea(c), v)
 
             def rmw(c, f):
                 a = ea(c)
-                v = f(c.rd16(a))
-                c.wr16(a, v)
+                v = f(c.xrd16(a))
+                c.xwr16(a, v)
                 return v
         else:
             def rd(c):
-                return c.rd32(ea(c))
+                return c.xrd32(ea(c))
 
             def wr(c, v):
-                c.wr32(ea(c), v)
+                c.xwr32(ea(c), v)
 
             def rmw(c, f):
                 a = ea(c)
-                v = f(c.rd32(a))
-                c.wr32(a, v)
+                v = f(c.xrd32(a))
+                c.xwr32(a, v)
                 return v
         self.rd, self.wr, self.rmw = rd, wr, rmw
 

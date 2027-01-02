@@ -259,6 +259,7 @@ def test_cla_task_delay_slots_and_flags():
     cla.regs[1] = 0      # MVECT2
     cla.mier = 2
     cla.force(2)
+    m.run(cycles=30)
     assert b2f(tobits_(cla.mr[1])) == 3.0 and tobits_(cla.mr[2]) == 0
     m.clock.cycles += 100
     m.clock.run_due()
@@ -277,6 +278,7 @@ def test_cla_float_ops():
         m.cpu.mem[0x9001 + 2 * i] = msw
     cla.mier = 1
     cla.force(1)
+    m.run(cycles=10)
     assert math.isclose(b2f(tobits_(cla.mr[0])), -3.375)
     assert tobits_(cla.mr[1]) == (-3) & 0xFFFFFFFF
 

@@ -42,9 +42,35 @@ static const char *KEY_NAMES[] = {
 typedef struct {
     int16_t key;      /* internal key; -1 = not decoded */
     uint8_t size, flags;
-    uint8_t L, A, S, n, m, B, K, pad;
+    uint8_t L, A, S, n, m, B, K;
+    uint8_t cyc, taken; /* cycles; of a branch not taken, taken */
+    uint16_t use, wr;  /* address registers used in D2, written in E (timing.py) */
     uint32_t C;
 } Entry;
+
+/* what holds up the instructions (_timing.h) */
+typedef struct {
+    int64_t ar_until, ar_t[16];
+    uint32_t ar_mask;
+    uint32_t w_i;
+    int64_t w_until, pf_until, pf1_next;
+    struct { uint32_t a, n; int64_t t; } w[4];
+    uint32_t lim;              /* where fetching needs a look (fetch) */
+    uint32_t next;             /* the pc the last slice ended with */
+    int fl_on;
+    uint32_t fl_cur, row;
+    int64_t fl_t[4];
+    int page, random, otp, pipe;
+} Timing;
+
+/* how long the interrupt handlers take (_timing.h) */
+#define LOAD_HANDLERS 128
+#define LOAD_DEPTH 16
+typedef struct {
+    int n, depth;
+    struct { uint32_t vec; int k; uint64_t count, own; int64_t longest; } h[LOAD_HANDLERS];
+    struct { int i; int64_t t, inner; } st[LOAD_DEPTH];
+} Load;
 
 #define F_REPEAT 1
 #define F_HOOK 2
@@ -61,6 +87,17 @@ typedef struct {
     int nf, zf, tf, luf, lvf, rndf32, meallow;
     uint32_t mrpc;
 } Cla;
+
+/* the task that runs: what is in the CLA's pipeline besides its registers */
+typedef struct {
+    uint32_t pc, br_tgt;
+    uint32_t hist;             /* the flags of the last four instructions, a byte each */
+    uint8_t fl;                /* and now */
+    int npend, br_left;
+    int pend_n[2], pend_r[2];
+    uint32_t pend_v[2];
+    int64_t steps;             /* instructions done */
+} ClaRun;
 
 typedef struct Fp Fp;
 
@@ -110,7 +147,6 @@ enum { ST_ACCESS = 0, ST_MMEMCFG, ST_PIE, ST_VECTOR, ST_CLA_ILLEGAL, ST_ADC };
 
 typedef struct {
     PyObject_HEAD
-    Cla cla;
     Fp *fp;                /* native F2803x peripherals (_f2803x.h), or NULL */
     IoCache *ioc;          /* or NULL */
     Spin *spin;            /* polling loops skipped, or NULL */
@@ -153,6 +189,10 @@ typedef struct {
     PyObject *cb_iret;     /* unused: IRET is native */
     int16_t keymap[512];
     Entry *lo, *hi;
+    Timing tm;
+    Cla cla;
+    ClaRun run;
+    Load load;
 } Core;
 
 static PyObject *s_cycles, *s_read16, *s_write16;
@@ -350,6 +390,8 @@ static inline void wr32(Core *c, uint32_t a, uint32_t v) {
     c->w32 = 0;
 }
 
+#include "_timing.h"
+
 /* ------------------------------------------------------------ status */
 static inline uint32_t st0(Core *c) {
     return (uint32_t)(c->sxm | c->ovm << 1 | c->tc << 2 | c->c << 3 | c->z << 4 | c->n << 5 | c->v << 6 | c->pm << 7
@@ -540,15 +582,15 @@ static void reg32_set(Core *c, uint32_t L, uint32_t v) {
 
 static inline uint32_t rdl16(Core *c, uint32_t L) {
     int32_t a = ea(c, L, 16);
-    return a < 0 ? reg16_get(c, L) : rd16(c, (uint32_t)a);
+    return a < 0 ? reg16_get(c, L) : xrd16(c, (uint32_t)a);
 }
 static inline uint32_t rdl32(Core *c, uint32_t L) {
     int32_t a = ea(c, L, 32);
-    return a < 0 ? reg32_get(c, L) : rd32(c, (uint32_t)a);
+    return a < 0 ? reg32_get(c, L) : xrd32(c, (uint32_t)a);
 }
 static inline void wrl16(Core *c, uint32_t L, uint32_t v) {
     int32_t a = ea(c, L, 16);
-    if (a < 0) reg16_set(c, L, v); else wr16(c, (uint32_t)a, v);
+    if (a < 0) reg16_set(c, L, v); else xwr16(c, (uint32_t)a, v);
 }
 /* store with the @AX flag rule */
 static inline void st16(Core *c, uint32_t L, uint32_t v) {
@@ -557,7 +599,7 @@ static inline void st16(Core *c, uint32_t L, uint32_t v) {
 }
 static inline void st32(Core *c, uint32_t L, uint32_t v) {
     int32_t a = ea(c, L, 32);
-    if (a < 0) reg32_set(c, L, v); else wr32(c, (uint32_t)a, v);
+    if (a < 0) reg32_set(c, L, v); else xwr32(c, (uint32_t)a, v);
     if (L == 0xA9) nz32(c, v);
 }
 
@@ -567,40 +609,45 @@ static inline void ax_set(Core *c, int A, uint32_t v) {
     if (A) c->acc = (c->acc & M16) | (v << 16); else c->acc = (c->acc & 0xFFFF0000u) | v;
 }
 
-static inline void push16(Core *c, uint32_t v) { wr16(c, c->sp, v); c->sp = (c->sp + 1) & M16; }
-static inline uint32_t pop16(Core *c) { c->sp = (c->sp - 1) & M16; return rd16(c, c->sp); }
-static inline void push32(Core *c, uint32_t v) { wr32(c, c->sp, v); c->sp = (c->sp + 2) & M16; }
-static inline uint32_t pop32(Core *c) { c->sp = (c->sp - 2) & M16; return rd32(c, c->sp); }
+static inline void push16(Core *c, uint32_t v) { xwr16(c, c->sp, v); c->sp = (c->sp + 1) & M16; }
+static inline uint32_t pop16(Core *c) { c->sp = (c->sp - 1) & M16; return xrd16(c, c->sp); }
+static inline void push32(Core *c, uint32_t v) { xwr32(c, c->sp, v); c->sp = (c->sp + 2) & M16; }
+static inline uint32_t pop32(Core *c) { c->sp = (c->sp - 2) & M16; return xrd32(c, c->sp); }
 
 static inline uint32_t mul_ss(uint32_t a, uint32_t b) { return (uint32_t)(si16(a) * si16(b)); }
 
 /* ------------------------------------------------------------- interrupts */
+/* (the cycles of the context save and restore are in those of the interrupt and of IRET) */
+static inline void stack(Core *c, uint32_t v) { wr32(c, c->sp, v); c->sp = (c->sp + 2) & M16; }
+static inline uint32_t unstack(Core *c) { c->sp = (c->sp - 2) & M16; return rd32(c, c->sp); }
+
 static void iret(Core *c) {
-    c->pc = pop32(c) & M22;
-    uint32_t v = pop32(c);
+    c->pc = unstack(c) & M22;
+    uint32_t v = unstack(c);
     c->ier = v & M16; c->dbgstat = v >> 16;
-    v = pop32(c);
+    v = unstack(c);
     uint32_t keep = (uint32_t)(c->loop << 5 | c->idlestat << 7 | c->m0m1map << 11);
     set_st1(c, ((v & M16) & ~((1u << 5) | (1u << 7) | (1u << 11))) | keep);
     c->dp = v >> 16;
-    v = pop32(c);
+    v = unstack(c);
     c->xar[0] = (c->xar[0] & 0xFFFF0000u) | (v & M16);
     c->xar[1] = (c->xar[1] & 0xFFFF0000u) | (v >> 16);
-    c->p = pop32(c);
-    c->acc = pop32(c);
-    v = pop32(c);
+    c->p = unstack(c);
+    c->acc = unstack(c);
+    v = unstack(c);
     set_st0(c, v & M16);
     c->xt = (c->xt & M16) | (v & 0xFFFF0000u);
     c->sp = (c->sp - 1) & M16;
+    load_leave(c, 8);
 }
 
 /* --------------------------------------------------------------- decode */
 static int decode(Core *c, uint32_t a, Entry *out) {
     PyObject *r = PyObject_CallFunction(c->cb_decode, "k", (unsigned long)a);
     if (!r) return -1;
-    long vals[11];
-    if (!PyTuple_Check(r) || PyTuple_GET_SIZE(r) != 11) { Py_DECREF(r); PyErr_SetString(PyExc_TypeError, "decode"); return -1; }
-    for (int i = 0; i < 11; i++) vals[i] = PyLong_AsLong(PyTuple_GET_ITEM(r, i));
+    long vals[15];
+    if (!PyTuple_Check(r) || PyTuple_GET_SIZE(r) != 15) { Py_DECREF(r); PyErr_SetString(PyExc_TypeError, "decode"); return -1; }
+    for (int i = 0; i < 15; i++) vals[i] = PyLong_AsLong(PyTuple_GET_ITEM(r, i));
     Py_DECREF(r);
     int py_key = (int)vals[0];
     out->key = (py_key >= 0 && py_key < 512) ? c->keymap[py_key] : K_PY;
@@ -608,6 +655,8 @@ static int decode(Core *c, uint32_t a, Entry *out) {
     out->L = (uint8_t)vals[2]; out->A = (uint8_t)vals[3]; out->C = (uint32_t)vals[4]; out->S = (uint8_t)vals[5];
     out->n = (uint8_t)vals[6]; out->m = (uint8_t)vals[7]; out->B = (uint8_t)vals[8]; out->K = (uint8_t)vals[9];
     out->flags = (uint8_t)vals[10];
+    out->cyc = (uint8_t)vals[11]; out->taken = (uint8_t)vals[12];
+    out->use = (uint16_t)vals[13]; out->wr = (uint16_t)vals[14];
     if (out->flags & (F_HOOK | F_ILLEGAL | F_PY)) out->key = K_PY;
     return 0;
 }
@@ -714,6 +763,19 @@ static void spin_at(Core *c, uint32_t h, int branch) {
 }
 
 /* ------------------------------------------------------------- the loop */
+/* issue and execute one instruction, with its cycles */
+static inline int one(Core *c, Entry *e, uint32_t pc) {
+    /* (a copy: the instruction may overwrite itself) */
+    uint32_t wr = e->wr, cyc = e->cyc, taken = e->taken, nxt = (pc + e->size) & M22;
+    issue(c, e, pc);
+    c->pc = nxt;
+    if (exec1(c, e, pc) < 0 || c->err) return -1;
+    if (wr) ar_wrote(c, wr, cyc);
+    if (c->pc == nxt) c->cycles += cyc;
+    else { c->cycles += taken; c->tm.lim = 0; }
+    return 0;
+}
+
 static PyObject *Core_run(Core *c, PyObject *args) {
     long long budget;
     if (!PyArg_ParseTuple(args, "L", &budget)) return NULL;
@@ -728,6 +790,7 @@ static PyObject *Core_run(Core *c, PyObject *args) {
     c->err = 0;
     c->epoch++;
     spin_dirty(c);
+    if (c->pc != c->tm.next) c->tm.lim = 0;
     while (c->cycles < end) {
         if (c->fp && c->cycles >= c->fp->next) {
             if (fp_due(c) < 0 || c->err) goto fail;
@@ -743,6 +806,7 @@ static PyObject *Core_run(Core *c, PyObject *args) {
             if (bits) {
                 int k = __builtin_ctz(bits) + 1;
                 uint32_t vec;
+                int cyc;
                 c->ifr &= ~(1u << (k - 1));
                 if (c->spin) c->spin->rec = 0;      /* the handler is not part of a pass */
                 if (c->fp) {
@@ -750,81 +814,82 @@ static PyObject *Core_run(Core *c, PyObject *args) {
                     c->fp->exc_count++;
                     c->fp->int_count[k]++;
                     vec = pie_vector(c, k) & M22;
+                    cyc = (c->fp->pie.ctrl & 1) ? 9 : 8;
                 } else {
                     sync_clock(c);
                     /* Python acknowledges (PIE) and returns the vector; the context save is here */
                     PyObject *r = PyObject_CallFunction(c->cb_take, "i", k);
                     if (!r) goto fail;
-                    vec = (uint32_t)PyLong_AsUnsignedLongMask(r) & M22;
+                    vec = (uint32_t)PyLong_AsUnsignedLongMask(r);
                     Py_DECREF(r);
+                    cyc = (int)(vec >> 24);
+                    vec &= M22;
                 }
                 uint32_t ret = c->pc;
                 c->sp = (c->sp + 1) & M16;
-                push32(c, (c->xt & 0xFFFF0000u) | st0(c));
-                push32(c, c->acc);
-                push32(c, c->p);
-                push32(c, ((c->xar[1] & M16) << 16) | (c->xar[0] & M16));
-                push32(c, (c->dp << 16) | st1(c));
-                push32(c, (c->dbgstat << 16) | c->ier);
-                push32(c, ret);
+                stack(c, (c->xt & 0xFFFF0000u) | st0(c));
+                stack(c, c->acc);
+                stack(c, c->p);
+                stack(c, ((c->xar[1] & M16) << 16) | (c->xar[0] & M16));
+                stack(c, (c->dp << 16) | st1(c));
+                stack(c, (c->dbgstat << 16) | c->ier);
+                stack(c, ret);
                 if (k <= 16) c->ier &= ~(1u << (k - 1));
                 c->intm = 1; c->dbgm = 1; c->loop = 0; c->eallow = 0; c->idlestat = 0; c->idle_wait = 0;
+                if (vec != c->pc) c->tm.lim = 0;
                 c->pc = vec;
+                load_enter(c, k, vec);
+                c->cycles += cyc;
                 if (c->err) goto fail;
             }
         }
-        if (c->idle_wait && c->fp && c->fp->next < end && !c->halted) {
+        if (c->idle_wait | c->halted) {
+            if (c->halted || !c->fp || c->fp->next >= end) break;
             /* asleep: on to the next native event (it may wake the CPU) */
             if (c->fp->next > c->cycles) c->cycles = c->fp->next;
             continue;
         }
-        if (c->idle_wait || c->halted) break;
         uint32_t pc = c->pc;
         if ((int64_t)pc == c->wait_pc && c->wait_left) break;
         Entry tmp, *e = entry_for(c, pc);
         if (!e) { e = &tmp; e->key = -1; }
         if (e->key < 0 && decode(c, pc, e) < 0) goto fail;
-        uint32_t nxt = (pc + e->size) & M22;
-        c->pc = nxt;
-        if (exec1(c, e, pc) < 0 || c->err) goto fail;
+        if (one(c, e, pc) < 0) goto fail;
         n++;
-        if (c->pc != nxt) {
-            c->cycles += 3;
-            /* loops of the main program (interrupts enabled): handlers are not polled */
-            if (c->spin && c->pc < pc && !c->intm && !c->rpt_pending) spin_at(c, c->pc, 1);
-        }
+        /* loops of the main program (interrupts enabled): handlers are not polled */
+        if (c->pc < pc && c->spin && !c->intm && !c->rpt_pending) spin_at(c, c->pc, 1);
         if (c->rpt_pending) {
             c->rpt_pending = 0;
             uint32_t pc2 = c->pc;
             Entry tmp2, *e2 = entry_for(c, pc2);
             if (!e2) { e2 = &tmp2; e2->key = -1; }
             if (e2->key < 0 && decode(c, pc2, e2) < 0) goto fail;
-            c->pc = (pc2 + e2->size) & M22;
             uint32_t cnt = c->rptc;
-            if (e2->key == K_NOP && e2->L == 0) {
-                c->cycles += cnt + 1;
-            } else if ((e2->flags & F_REPEAT) && cnt) {
-                for (uint32_t i = 0; i <= cnt; i++) {
-                    c->rpt_i = (int)i; c->rpt_last = i == cnt;
-                    if (exec1(c, e2, pc2) < 0 || c->err) { c->rpt_i = 0; c->rpt_last = 1; goto fail; }
-                }
-                c->rpt_i = 0; c->rpt_last = 1;
-                c->cycles += cnt + 1;
-            } else {
-                if (exec1(c, e2, pc2) < 0 || c->err) goto fail;
-                c->cycles += 1;
-            }
             n++;
-            continue;
+            if (!(e2->flags & F_REPEAT) || !cnt) {
+                if (one(c, e2, pc2) < 0) goto fail;
+                continue;
+            }
+            issue(c, e2, pc2);
+            c->pc = (pc2 + e2->size) & M22;
+            if (e2->key == K_NOP && e2->L == 0) { c->cycles += cnt + 1; continue; }
+            for (uint32_t i = 0; i <= cnt; i++) {
+                c->rpt_i = (int)i; c->rpt_last = i == cnt;
+                if (exec1(c, e2, pc2) < 0 || c->err) { c->rpt_i = 0; c->rpt_last = 1; goto fail; }
+                c->cycles++;
+            }
+            c->rpt_i = 0; c->rpt_last = 1;
+            c->cycles += e2->cyc - 1;
         }
-        c->cycles += 1;
     }
     c->insn_count += n;
+    c->tm.next = c->pc;
     sync_clock(c);
     if (c->err) return NULL;
     return PyLong_FromLongLong(c->cycles - start);
 fail:
     c->insn_count += n;
+    c->tm.next = 0xFFFFFFFFu;
     {
         PyObject *et, *ev, *tb;
         PyErr_Fetch(&et, &ev, &tb);
@@ -869,6 +934,8 @@ static int Core_init(Core *c, PyObject *args, PyObject *kw) {
     }
     c->wait_pc = -1;
     c->rpt_last = 1;
+    c->tm.page = c->tm.random = 15; c->tm.otp = 31;
+    t_reset(c);
     return 0;
 }
 
@@ -922,6 +989,66 @@ static PyObject *Core_set_xar(Core *c, PyObject *args) {
 
 static PyObject *Core_iret(Core *c, PyObject *noargs) { iret(c); if (c->err) return NULL; Py_RETURN_NONE; }
 
+static PyObject *Core_t_reset(Core *c, PyObject *noargs) { t_reset(c); Py_RETURN_NONE; }
+
+static PyObject *Core_t_flash(Core *c, PyObject *args) {
+    Timing *t = &c->tm;
+    if (!PyArg_ParseTuple(args, "iiii", &t->page, &t->random, &t->otp, &t->pipe)) return NULL;
+    if (t->lim) t->lim = 1;            /* (the blocks may have another size) */
+    Py_RETURN_NONE;
+}
+
+/* an access of an instruction that runs in Python: what it waits is on the clock before it */
+static PyObject *t_access(Core *c, int64_t before) {
+    if (c->cycles != before) {
+        PyObject *v = PyLong_FromLongLong(c->cycles);
+        if (!v) return NULL;
+        int r = PyObject_SetAttr(c->clock, s_cycles, v);
+        Py_DECREF(v);
+        if (r < 0) return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *Core_t_read(Core *c, PyObject *args) {
+    unsigned long a, n;
+    int program;
+    if (!PyArg_ParseTuple(args, "kkp", &a, &n, &program)) return NULL;
+    int64_t before = c->cycles;
+    t_read(c, (uint32_t)a & M22, (uint32_t)n, program);
+    return t_access(c, before);
+}
+
+static PyObject *Core_t_write(Core *c, PyObject *args) {
+    unsigned long a, n;
+    if (!PyArg_ParseTuple(args, "kk", &a, &n)) return NULL;
+    int64_t before = c->cycles;
+    t_write(c, (uint32_t)a & M22, (uint32_t)n);
+    return t_access(c, before);
+}
+
+static PyObject *Core_load_enter(Core *c, PyObject *args) {
+    int k;
+    unsigned long vec;
+    if (!PyArg_ParseTuple(args, "ik", &k, &vec)) return NULL;
+    load_enter(c, k, (uint32_t)vec);
+    Py_RETURN_NONE;
+}
+
+/* load_state(clear) -> [(handler, CPU interrupt, count, own cycles, longest)] */
+static PyObject *Core_load_state(Core *c, PyObject *args) {
+    int clear;
+    if (!PyArg_ParseTuple(args, "p", &clear)) return NULL;
+    PyObject *l = PyList_New(c->load.n);
+    if (!l) return NULL;
+    for (int i = 0; i < c->load.n; i++)
+        PyList_SET_ITEM(l, i, Py_BuildValue("(kiKKL)", (unsigned long)c->load.h[i].vec, c->load.h[i].k,
+                                            (unsigned long long)c->load.h[i].count, (unsigned long long)c->load.h[i].own,
+                                            (long long)c->load.h[i].longest));
+    if (clear) c->load.n = c->load.depth = 0;
+    return l;
+}
+
 static PyObject *Core_supported(Core *c, PyObject *noargs) {
     PyObject *l = PyList_New(0);
     for (int k = 1; k < K_COUNT; k++) {
@@ -939,6 +1066,12 @@ static PyMethodDef Core_methods[] = {
     {"get_xar", (PyCFunction)Core_get_xar, METH_VARARGS, ""},
     {"set_xar", (PyCFunction)Core_set_xar, METH_VARARGS, ""},
     {"iret", (PyCFunction)Core_iret, METH_NOARGS, ""},
+    {"t_reset", (PyCFunction)Core_t_reset, METH_NOARGS, "nothing under way in the pipeline"},
+    {"t_flash", (PyCFunction)Core_t_flash, METH_VARARGS, "flash wait states: page, random, OTP; prefetch on"},
+    {"t_read", (PyCFunction)Core_t_read, METH_VARARGS, "a Python instruction reads n words"},
+    {"t_write", (PyCFunction)Core_t_write, METH_VARARGS, "a Python instruction writes n words"},
+    {"load_enter", (PyCFunction)Core_load_enter, METH_VARARGS, "a trap enters its handler"},
+    {"load_state", (PyCFunction)Core_load_state, METH_VARARGS, "time the interrupt handlers took"},
     {"supported", (PyCFunction)Core_supported, METH_NOARGS, "keys executed natively"},
     {NULL}
 };

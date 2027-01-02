@@ -46,23 +46,23 @@ def _shl(v, n, width):
 
 
 def _push16(c, v):
-    c.wr16(c.sp, v)
+    c.xwr16(c.sp, v)
     c.sp = (c.sp + 1) & M16
 
 
 def _pop16(c):
     c.sp = (c.sp - 1) & M16
-    return c.rd16(c.sp)
+    return c.xrd16(c.sp)
 
 
 def _push32(c, v):
-    c.wr32(c.sp, v)
+    c.xwr32(c.sp, v)
     c.sp = (c.sp + 2) & M16
 
 
 def _pop32(c):
     c.sp = (c.sp - 2) & M16
-    return c.rd32(c.sp)
+    return c.xrd32(c.sp)
 
 
 def _mul_ss(a, b):
@@ -281,9 +281,9 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
 
         def fn(c):
             a = lo.ea(c)
-            v = c.rd32(a)
+            v = c.xrd32(a)
             c.xt = v
-            c.wr32((a & ~1) + 2, v)
+            c.xwr32((a & ~1) + 2, v)
         return fn
     if key == "MOVW_DP":
         def fn(c):
@@ -424,13 +424,13 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
         lo = l16()
 
         def fn(c):
-            c.wr16(C, lo.rd(c))
+            c.xwr16(C, lo.rd(c))
         return fn
     if key == "MOV_LOC_ABS":
         lo = l16()
 
         def fn(c):
-            _store16(lo, c, c.rd16(C))
+            _store16(lo, c, c.xrd16(C))
         return fn
     if key == "MOVB_LOC_IMM_COND":
         lo, cond = l16(), cond_fn(f["K"])
@@ -448,7 +448,7 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
 
         def fn(c):
             a = lo.ea(c)
-            c.wr16((a + 1) & M22, c.rd16(a))
+            c.xwr16((a + 1) & M22, c.xrd16(a))
         return fn
     # ------------------------------------------------------------ 16-bit AX arithmetic / logic
     if key in ("ADD_AX_LOC", "SUB_AX_LOC", "AND_AX_LOC", "OR_AX_LOC", "XOR_AX_LOC"):
@@ -1192,9 +1192,9 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
 
         def fn(c):
             a = lo.ea(c)
-            t = c.rd16(a)
+            t = c.xrd16(a)
             c.xt = (c.xt & M16) | (t << 16)
-            c.wr16((a + 1) & M22, t)
+            c.xwr16((a + 1) & M22, t)
             acc_add(c, pshift(c))
         return fn
     if key in ("IMPYL_P", "IMPYL_ACC", "QMPYL_P", "QMPYL_ACC", "QMPYUL", "QMPYXUL", "IMPYXUL", "QMPYAL", "QMPYSL",
@@ -1249,7 +1249,7 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
         def fn(c):
             acc_add(c, pshift(c))
             a = lo.ea(c) if lo.ea is not None else None
-            t = c.rd16(a) if a is not None else lo.rd(c)
+            t = c.xrd16(a) if a is not None else lo.rd(c)
             c.xt = (c.xt & M16) | (t << 16)
             if key == "MAC_XAR7":
                 pa = (c.xar[7] + c.rpt_i) & M22 if post else c.xar[7] & M22
@@ -1257,9 +1257,9 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
                 pa = (C + c.rpt_i) & M22
             else:
                 pa = (0x3F0000 | C) + c.rpt_i
-            c.p = _mul_ss(t, c.rd16(pa))
+            c.p = _mul_ss(t, c.prd16(pa))
             if key == "XMACD" and a is not None:
-                c.wr16((a + 1) & M22, t)
+                c.xwr16((a + 1) & M22, t)
             if post and c.rpt_last:
                 c.xar[7] = (c.xar[7] + c.rpt_i + 1) & M32
         return fn
@@ -1270,7 +1270,7 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
         def fn(c):
             b = lo.rd(c)
             pa = (c.xar[7] + 2 * c.rpt_i) & M22 if post else c.xar[7] & M22
-            x = c.rd32(pa)
+            x = c.prd32(pa)
             if key == "IMACL":
                 r = c.acc + c.p
                 c.c = r >> 32
@@ -1382,7 +1382,7 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
     if key.startswith("PUSH_AR") or key.startswith("POP_AR"):
         pairs = {"AR1_AR0": (1, 0), "AR3_AR2": (3, 2), "AR5_AR4": (5, 4), "AR1H_AR0H": (1, 0)}
         hi, lo_ = pairs[key.split("_", 1)[1]]
-        high = "H_" in key
+        high = key.endswith("H")            # (every PUSH_ has an "H_")
 
         def fn(c):
             x = c.xar
@@ -1460,15 +1460,15 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
         def fn(c):
             pa = (c.xar[7] + c.rpt_i) & M22
             if key == "PREAD":
-                _store16(lo, c, c.rd16(pa))
+                _store16(lo, c, c.prd16(pa))
             else:
-                c.wr16(pa, lo.rd(c))
+                c.pwr16(pa, lo.rd(c))
         return fn
     if key == "XPREAD_PMA":
         lo = l16()
 
         def fn(c):
-            _store16(lo, c, c.rd16((0x3F0000 | C) + c.rpt_i))
+            _store16(lo, c, c.prd16((0x3F0000 | C) + c.rpt_i))
         return fn
     if key in ("XPREAD_AL", "XPWRITE_AL"):
         lo = l16()
@@ -1476,9 +1476,9 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
         def fn(c):
             pa = (0x3F0000 | (c.acc & M16)) + c.rpt_i
             if key == "XPREAD_AL":
-                _store16(lo, c, c.rd16(pa))
+                _store16(lo, c, c.prd16(pa))
             else:
-                c.wr16(pa, lo.rd(c))
+                c.pwr16(pa, lo.rd(c))
         return fn
     # ------------------------------------------------------------ status
     if key in ("SETC", "CLRC"):
@@ -1694,7 +1694,7 @@ def build(key: str, f: dict, addr: int, size: int):   # noqa: C901 - one big tab
 
         def fn(c):
             a = lo.ea(c) if lo.ea else None
-            v = c.rd16(a) if a is not None else lo.rd(c)
+            v = c.xrd16(a) if a is not None else lo.rd(c)
             r = v & C
             c.loop = 0
             nz16(c, r)
@@ -1784,22 +1784,22 @@ def _movb(key, L, A):
     def read_byte(c):
         if where is not None:
             a, hi = where(c)
-            v = c.rd16(a)
+            v = c.xrd16(a)
             return (v >> 8) if hi else (v & 0xFF)
         return lo.rd(c) & 0xFF
 
     def write_byte(c, b):
         if where is not None:
             a, hi = where(c)
-            v = c.rd16(a)
-            c.wr16(a, (v & 0xFF) | (b << 8) if hi else (v & 0xFF00) | b)
+            v = c.xrd16(a)
+            c.xwr16(a, (v & 0xFF) | (b << 8) if hi else (v & 0xFF00) | b)
         elif lo.reg:
             v = lo.rd(c)
             lo.wr(c, (v & 0xFF00) | b)
         else:
             a = lo.ea(c)
-            v = c.rd16(a)
-            c.wr16(a, (v & 0xFF00) | b)
+            v = c.xrd16(a)
+            c.xwr16(a, (v & 0xFF00) | b)
 
     if key == "MOVB_AX_LSB":
         def fn(c):

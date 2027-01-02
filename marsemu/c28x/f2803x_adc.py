@@ -76,6 +76,8 @@ class Adc(C28xPeripheral):
         #: listeners for ADCINTn: fn(n) (the CLA's task triggers)
         self.int_listeners: List[Callable[[int], None]] = []
         self.conversions = 0
+        #: per ADCINT, conversions that ended with its flag still set (ADCINTOVF): the interrupt is lost
+        self.overruns = [0] * 10
         self._eoc_map = None
         self._trig_map = None
         #: the internal temperature sensor's reading
@@ -223,6 +225,7 @@ class Adc(C28xPeripheral):
                 bit = 1 << (n - 1)
                 if self.intflg & bit:
                     self.intovf |= bit
+                    self.overruns[n] += 1
                     if not cont:   # no pulse until the flag is cleared
                         continue
                 self.intflg |= bit
