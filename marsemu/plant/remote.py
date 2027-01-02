@@ -26,12 +26,26 @@ from .canbus import Frame, Node
 
 log = logging.getLogger(__name__)
 
+#: s, the slice of a device with boards on UARTs.  Their bytes are at least that late from the start: a lag
+#: that grew with the first whole slice after shorter ones would tear a frame apart
+UART_SLICE_S = 0.002
+
 
 def _advance(machine, target: float) -> Optional[tuple]:
     """Run ``machine`` up to ``target`` seconds; (reason, time) if it halted."""
     cyc = int(round(target * machine.clock.hz)) - machine.clock.cycles
     reason = machine.run(cycles=cyc) if cyc > 0 else None
     return (reason, machine.clock.cycles / machine.clock.hz) if is_halt(reason) else None
+
+
+def over_the_wire(clock, uart, t: float, lag: float, data: bytes) -> None:
+    """Bytes sent at ``t`` seconds reach ``uart`` ``lag`` seconds later.  A slice's bytes are known at its end only; with the
+    same lag for all, a slice, they stay as far apart as they were.  A gap would be an idle line in the middle of a frame."""
+    when = int(t * clock.hz) + int(round(lag * clock.hz))
+    if when <= clock.cycles:
+        uart.inject(data)
+    else:
+        clock.at(when, lambda: uart.inject(data), "uart-rx")
 
 
 def _child(conn, build: Callable, args: tuple, can_periph: str, parent_end=None, keep_spacing: bool = False) -> None:
@@ -163,6 +177,7 @@ class McuHost:
         self.emu, self.sync = build(*args)
         self.uarts = {n: self.emu.machine.bus.get(n) for n in uarts}
         self.out: List[tuple] = []
+        self.lag = UART_SLICE_S             # or the longest slice
         for name, u in self.uarts.items():
             self.emu.taps.pop(name, None)
             u.device = None
@@ -173,13 +188,9 @@ class McuHost:
         if state is not None:
             self.sync.apply(state)
         m = self.emu.machine
+        self.lag = max(self.lag, target - m.clock.cycles / m.clock.hz)
         for name, t, data in received:
-            when = int(t * m.clock.hz)
-            u = self.uarts[name]
-            if when <= m.clock.cycles:
-                u.inject(data)
-            else:
-                m.clock.at(when, lambda u=u, d=data: u.inject(d), "uart-rx")
+            over_the_wire(m.clock, self.uarts[name], t, self.lag, data)
         halted = _advance(m, target)
         out, self.out = self.out, []
         return out, self.sync.report(), halted
@@ -222,6 +233,9 @@ class RemoteUartMcu:
         self.violations: List[dict] = []
         self._pending: List[tuple] = []
         self._busy = False
+        #: how late what it sends arrives (see :func:`over_the_wire`): a whole slice, or the longest
+        self.lag = UART_SLICE_S
+        self._at: Optional[float] = None
         self.host = self.proc = None
         if not parallel:
             self.host = McuHost(build, args, tuple(links))
@@ -248,6 +262,9 @@ class RemoteUartMcu:
         self._pending.append((uart, t, data))
 
     def start(self, target: float) -> None:
+        if self._at is not None:
+            self.lag = max(self.lag, target - self._at)
+        self._at = target
         job = (target, self._pending, self.state() if self.state else None)
         self._pending = []
         if self.host is not None:

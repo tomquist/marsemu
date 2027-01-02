@@ -31,6 +31,7 @@ def chip(soc="g4", code=SPIN, r0=0, r1=0, seed=0, strict=True):
     m.load_flash(bytes(image))
     if strict:
         enable(m, seed)
+        m.pins = None                # wired without a set-up: the pins have tests of their own (test_pins.py)
     m.reset()
     return m
 
@@ -732,7 +733,7 @@ def test_the_bootloader_excuses_only_the_port_it_leaves_on():
 
 def test_a_power_board_is_as_strict_as_the_control_board():
     from marsemu.emulator import board_kwargs
-    assert board_kwargs({"strict": False, "strict_seed": 3, "state_dir": "x"}, {"cpi": 2}, "aux-g4") == {
-        "profile": "aux-g4", "strict": False, "strict_seed": 3, "cpi": 2}
+    assert board_kwargs({"strict": False, "strict_seed": 3, "state_dir": "x"}, {"cpu_speed": 90}, "aux-g4") == {
+        "profile": "aux-g4", "strict": False, "strict_seed": 3, "cpu_speed": 90}
     assert board_kwargs({"strict": False}, {"strict": True}, "aux-g4")["strict"]
     assert board_kwargs(None, None, "aux-g4") == {"profile": "aux-g4"}

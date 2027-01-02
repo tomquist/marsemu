@@ -26,7 +26,7 @@ import math
 import struct
 from typing import Dict, List, Optional, Tuple
 
-from .cla import PROG_BASE, FLT_MAX_BITS, b2f
+from .cla import AHEAD, PRIVATE, PROG_BASE, FLT_MAX_BITS, b2f
 
 log = logging.getLogger("emu.cla")
 
@@ -245,6 +245,11 @@ def wanted_kind(insns, start: int, reg: int) -> str:
     return "f"
 
 
+#: operations with a memory operand, (mode, lsw) at their end
+MEM_OPS = ("par", "ld32", "movd32", "i32tof_m", "ui32tof_m", "st32", "i16tof_m", "ui16tof_m", "movz16", "st16",
+           "ld_mar", "st_mar", "ld_mstf", "st_mstf")
+
+
 # ------------------------------------------------------------------ compiler
 class _Block:
     def __init__(self, start):
@@ -361,7 +366,8 @@ class Compiler:
                  "    n, z, t, lu, lv = c.nf, c.zf, c.tf, c.luf, c.lvf",
                  "    mrpc = c.mrpc",
                  "    H = ((n, z, t, lu, lv),) * 4",
-                 "    cyc = 0",
+                 "    cyc = 0; ahead = AHEAD",
+                 "    if False: yield 0",
                  f"    pc = {entry}",
                  "    while True:"]
         starts = sorted(blocks)
@@ -435,7 +441,7 @@ class Compiler:
         lines = self._dce(lines)
         src = "\n".join(lines)
         env = {"b2f_": b2f, "tofloat": tofloat, "tobits": tobits, "sat_int": sat_int, "frac": frac, "einv": einv,
-               "eisqrt": eisqrt, "math": math, "PROG_BASE": PROG_BASE}
+               "eisqrt": eisqrt, "math": math, "PROG_BASE": PROG_BASE, "AHEAD": AHEAD}
         env.update(self.io_env)
         code = compile(src, f"<cla task @0x{entry:04x}>", "exec")
         exec(code, env)
@@ -643,6 +649,14 @@ class Compiler:
                 flags_hist.append(cur)
                 continue
             self._want = lambda r, i=idx: wanted_kind(b.insns, i + 1, r)
+            if op in MEM_OPS:       # an access others see waits for its time
+                mode, lsw = ir[-2:]
+                if mode in (1, 2):
+                    out.append(f"if mar{mode - 1} < {PRIVATE}: yield cyc + {idx}")
+                elif mode in (5, 6):
+                    out.append(f"if (mar{mode - 5} + {lsw}) & 0xFFFF < {PRIVATE}: yield cyc + {idx}")
+                elif lsw < PRIVATE:
+                    out.append(f"yield cyc + {idx}")
             self._emit(op, ir, out, F, B, setf, seti, newflags, fl_zn_f, fl_zn_i, cond_expr, ld32f, ld32i, st32,
                        ld16, st16, kind, lambda: cur, mar_pending)
             flags_hist.append(cur)
@@ -656,6 +670,8 @@ class Compiler:
         out.append("H = (" + ", ".join("(" + ", ".join(h) + ")" for h in hist) + ",)")
         out.append(f"n, z, t, lu, lv = {', '.join(cur)}")
         out.append(f"cyc += {n_insn}")
+        if b.exit[0] != "stop":
+            out.append("if cyc > ahead: yield cyc; ahead = cyc + AHEAD")
         ex = b.exit
         if ex[0] == "fall":
             out.append(f"pc = {ex[1]}")

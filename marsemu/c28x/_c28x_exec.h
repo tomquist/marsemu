@@ -60,7 +60,7 @@ static int exec1(Core *c, Entry *e, uint32_t at) {
     case K_MOVL_XT_LOC: c->xt = rdl32(c, L); break;
     case K_MOVL_LOC_XT: st32(c, L, c->xt); break;
     case K_MOVL_ACC_P: v = PSHIFT(c); c->acc = v; nz32(c, v); break;
-    case K_MOVDL: a = ea(c, L, 32); if (a < 0) return run_py(c, at); v = rd32(c, (uint32_t)a); c->xt = v; wr32(c, ((uint32_t)a & ~1u) + 2, v); break;
+    case K_MOVDL: a = ea(c, L, 32); if (a < 0) return run_py(c, at); v = xrd32(c, (uint32_t)a); c->xt = v; xwr32(c, ((uint32_t)a & ~1u) + 2, v); break;
     case K_MOVW_DP: case K_MOV_DP_IMM: case K_MOVZ_DP: c->dp = C; break;
     case K_MOVZ_ARN: c->xar[e->n] = rdl16(c, L); break;
     case K_MOVZ_AR6: c->xar[6] = rdl16(c, L); break;
@@ -85,8 +85,8 @@ static int exec1(Core *c, Entry *e, uint32_t at) {
     case K_MOV_IER_LOC: c->ier = rdl16(c, L); break;
     case K_MOV_LOC_OVC: case K_MOVU_LOC_OVC: st16(c, L, (uint32_t)(c->ovc & 63) << 10); break;
     case K_MOV_PM_AX: c->pm = ax_get(c, A) & 7; break;
-    case K_MOV_ABS_LOC: wr16(c, C, rdl16(c, L)); break;
-    case K_MOV_LOC_ABS: st16(c, L, rd16(c, C)); break;
+    case K_MOV_ABS_LOC: xwr16(c, C, rdl16(c, L)); break;
+    case K_MOV_LOC_ABS: st16(c, L, xrd16(c, C)); break;
     case K_MOVB_LOC_IMM_COND: if (cond(c, e->K)) st16(c, L, C); else ea(c, L, 16); break;
     /* ---------------------------------------------- AX arithmetic and logic */
     case K_ADD_AX_LOC: b = rdl16(c, L); ax_set(c, A, add16(c, ax_get(c, A), b)); break;
@@ -96,8 +96,8 @@ static int exec1(Core *c, Entry *e, uint32_t at) {
     case K_XOR_AX_LOC: b = rdl16(c, L); r = ax_get(c, A) ^ b; ax_set(c, A, r); nz16(c, r); break;
     case K_AND_AX_LOC_IMM: r = rdl16(c, L) & C; ax_set(c, A, r); nz16(c, r); break;
 #define RMW16(expr) \
-        a = ea(c, L, 16); v = a < 0 ? reg16_get(c, L) : rd16(c, (uint32_t)a); r = (expr); \
-        if (a < 0) reg16_set(c, L, r); else wr16(c, (uint32_t)a, r);
+        a = ea(c, L, 16); v = a < 0 ? reg16_get(c, L) : xrd16(c, (uint32_t)a); r = (expr); \
+        if (a < 0) reg16_set(c, L, r); else xwr16(c, (uint32_t)a, r);
     case K_ADD_LOC_AX: { uint32_t ax = ax_get(c, A); RMW16(add16(c, v, ax)); break; }
     case K_SUB_LOC_AX: { uint32_t ax = ax_get(c, A); RMW16(sub16(c, v, ax)); break; }
     case K_SUBR_LOC_AX: { uint32_t ax = ax_get(c, A); RMW16(sub16(c, ax, v)); break; }
@@ -172,7 +172,7 @@ static int exec1(Core *c, Entry *e, uint32_t at) {
         c->p = (uint32_t)s; nz32(c, c->p); break; }
     case K_ADDL_LOC_ACC: case K_SUBL_LOC_ACC: case K_SUBRL: {
         a = ea(c, L, 32);
-        uint32_t m = a < 0 ? reg32_get(c, L) : rd32(c, (uint32_t)a), x, y, res;
+        uint32_t m = a < 0 ? reg32_get(c, L) : xrd32(c, (uint32_t)a), x, y, res;
         if (e->key == K_ADDL_LOC_ACC) {
             x = m; y = c->acc; uint64_t s = (uint64_t)x + y; c->c = (int)(s >> 32); res = (uint32_t)s;
             if ((~(x ^ y) & (x ^ res)) & 0x80000000u) { c->v = 1;
@@ -184,7 +184,7 @@ static int exec1(Core *c, Entry *e, uint32_t at) {
                 if (c->ovm) res = (x & 0x80000000u) ? 0x80000000u : 0x7FFFFFFFu; else ovc_count(c, (x & 0x80000000u) ? -1 : 1); }
         }
         nz32(c, res);
-        if (a < 0) reg32_set(c, L, res); else wr32(c, (uint32_t)a, res);
+        if (a < 0) reg32_set(c, L, res); else xwr32(c, (uint32_t)a, res);
         break; }
     case K_CMPL_ACC_LOC: case K_CMPL_ACC_P: {
         uint32_t x = c->acc, y = e->key == K_CMPL_ACC_LOC ? rdl32(c, L) : PSHIFT(c);
@@ -328,9 +328,9 @@ static int exec1(Core *c, Entry *e, uint32_t at) {
     case K_POP_P: c->p = pop32(c); break;
     case K_PUSH_RPC: push16(c, c->rpc & M16); push16(c, c->rpc >> 16); break;
     case K_POP_RPC: { uint32_t h = pop16(c); c->rpc = ((h << 16) | pop16(c)) & M22; break; }
-    case K_PREAD: st16(c, L, rd16(c, (c->xar[7] + (uint32_t)c->rpt_i) & M22)); break;
+    case K_PREAD: st16(c, L, prd16(c, (c->xar[7] + (uint32_t)c->rpt_i) & M22)); break;
     case K_PWRITE: wr16(c, (c->xar[7] + (uint32_t)c->rpt_i) & M22, rdl16(c, L)); break;
-    case K_XPREAD_PMA: st16(c, L, rd16(c, (0x3F0000u | C) + (uint32_t)c->rpt_i)); break;
+    case K_XPREAD_PMA: st16(c, L, prd16(c, (0x3F0000u | C) + (uint32_t)c->rpt_i)); break;
     /* ------------------------------------------------------- status */
     case K_SETC: case K_CLRC: {
         int val = e->key == K_SETC;

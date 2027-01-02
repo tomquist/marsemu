@@ -1,12 +1,15 @@
 """STM32G4 comparators (COMP1-7) and the DACs that set their thresholds.
 
 A comparator compares a pin with a DAC channel; its output goes to an EXTI
-line and to the HRTIM's fault inputs (RM0440, 24.3 and table 84).  Board models
+line and to the HRTIM's fault inputs and external events (RM0440, 24.3, tables 84 and
+223).  Board models
 say what is on a pin with :meth:`Comp.drive`, in 12-bit counts of VREF+, the
 unit of the DACs and of the ADC channels.
 
-Not modelled: hysteresis and blanking, inverting inputs other than a DAC, the
-lines to timers and to the HRTIM's external events.
+The hysteresis is below the threshold: the output goes high above it and low once the
+pin is that much lower (24.3.5).
+
+Not modelled: blanking, inverting inputs other than a DAC, the lines to other timers.
 """
 from __future__ import annotations
 
@@ -23,6 +26,8 @@ INM_DAC = ((("DAC3", 1), ("DAC1", 1)), (("DAC3", 2), ("DAC1", 2)), (("DAC3", 1),
            (("DAC4", 1), ("DAC2", 1)))
 #: EXTI line of each output (RM0440, table 101); COMP6 and 7 are in the second bank, which marsemu's EXTI lacks
 EXTI_LINE = (21, 22, 29, 30, 31, None, None)
+#: hysteresis per step of CxCSR.HYST, mV (datasheet, table 79, typical)
+HYST_MV = 9
 LOCK, VALUE, POL = 1 << 31, 1 << 30, 1 << 15
 
 
@@ -89,7 +94,9 @@ class Comp(Base):
         self.inputs: Dict[str, int] = {}
         #: comparators whose effect the board model works out itself (a zero-crossing detector)
         self.elsewhere: set = set()
-        #: pin -> [(index, threshold)] of the comparators that are on
+        #: VREF+ of the board, V: the boards' firmware converts with 3.0 and has the VREFBUF off
+        self.vref = 3.0
+        #: pin -> [(index, threshold, where it goes low again)] of the comparators that are on
         self._on: Dict[str, list] = {}
         self._high = [False] * 7            # above the threshold
         self._out = [False] * 7             # after the polarity
@@ -117,7 +124,9 @@ class Comp(Base):
         if k in {n - 1 for n in self.elsewhere}:
             return
         pin = INP[k][v >> 8 & 1]
-        why = "its inverting input" if v >> 4 & 7 not in (4, 5) else "its hysteresis or blanking" if v & 0x3F0000 else \
+        if self.m.pins is not None:
+            self.m.pins.check_analog(pin, f"COMP{k + 1}_INP")
+        why = "its inverting input" if v >> 4 & 7 not in (4, 5) else "its blanking" if v & 0x380000 else \
             f"what is on {pin}" if pin not in self.inputs else None
         if why:
             self.m.violation("unmodelled", f"COMP{k + 1}", f"COMP{k + 1} is on, but marsemu does not model {why}",
@@ -135,21 +144,26 @@ class Comp(Base):
                 p = self.m.bus.peripherals.get(dac)
                 level = p.output(ch) if p is not None else None
             if level is not None:
-                self._on.setdefault(INP[k][csr >> 8 & 1], []).append((k, level))
+                low = level - int((csr >> 16 & 7) * HYST_MV * 4.096 / self.vref)
+                self._on.setdefault(INP[k][csr >> 8 & 1], []).append((k, level, low))
             else:
                 self._set(k, False, csr)
         for pin, comps in self._on.items():
             v = self.inputs.get(pin, 0)
-            for k, level in comps:
-                self._set(k, v > level, self.regs.get(4 * k, 0))
+            for k, level, low in comps:
+                self._set(k, v > (low if self._high[k] else level), self.regs.get(4 * k, 0))
 
     def drive(self, pin: str, counts: int) -> None:
         """The voltage on ``pin`` (``"PC1"``), in 12-bit counts of VREF+."""
         self.inputs[pin] = counts
         high = self._high                   # up to once per switching period: keep it short
-        for k, level in self._on.get(pin, ()):
-            if (counts > level) != high[k]:
+        for k, level, low in self._on.get(pin, ()):
+            if (counts > (low if high[k] else level)) != high[k]:
                 self._set(k, not high[k], self.regs[4 * k])
+
+    def thresholds(self, pin: str) -> list:
+        """The thresholds of the comparators on ``pin`` that are on, counts."""
+        return [level for _, level, _ in self._on.get(pin, ())]
 
     def _set(self, k: int, high: bool, csr: int) -> None:
         self._high[k] = high

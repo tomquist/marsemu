@@ -93,13 +93,15 @@ class Epwm(C28xPeripheral):
     def mode(self) -> int:
         return FREEZE if self.stopped else self.r(0x00) & 3
 
-    def counter(self) -> int:
-        """TBCTR now."""
-        self._catch_up()
+    def counter(self, now: Optional[int] = None) -> int:
+        """TBCTR (at cycle ``now``)."""
+        if now is None:
+            now = self.m.clock.cycles
+        self._catch_up(now)
         mode = self.mode()
         if mode == FREEZE:
             return self.anchor_ctr
-        ticks = (self.m.clock.cycles - self.anchor_t) // self._tbclk_div()
+        ticks = (now - self.anchor_t) // self._tbclk_div()
         prd = self.prd
         c = self.anchor_ctr
         if mode == UP:
@@ -140,8 +142,8 @@ class Epwm(C28xPeripheral):
         pc = self.period_cycles()
         return self.m.clock.hz / pc if pc and self.mode() != FREEZE else 0.0
 
-    def _restart(self, ctr: int, direction: int) -> None:
-        self.anchor_t = self.m.clock.cycles
+    def _restart(self, ctr: int, direction: int, now: Optional[int] = None) -> None:
+        self.anchor_t = self.m.clock.cycles if now is None else now
         self.anchor_ctr = ctr
         self.dir = direction
         self._schedule()
@@ -199,12 +201,13 @@ class Epwm(C28xPeripheral):
             kind = "zero" if kind == "prd" else "prd"
         return self.anchor_t + dt * self._tbclk_div(), kind
 
-    def _catch_up(self) -> None:
+    def _catch_up(self, now: Optional[int] = None) -> None:
         """Apply the shadow loads of the turning points that went by while
         no events ran."""
         if self._ev is not None or not (self.cmpa_pend or self.cmpb_pend or self.prd_pend):
             return
-        now = self.m.clock.cycles
+        if now is None:
+            now = self.m.clock.cycles
         for _ in range(8):
             t, kind = self._next_turn()
             if t is None or t > now:
@@ -276,58 +279,56 @@ class Epwm(C28xPeripheral):
             dt = 1 if mode != UPDOWN else 2 * prd
             kind = "zero" if kind == "prd" else "prd"
         self._ev_kind = kind
-        self._ev = self.m.clock.at(self.anchor_t + dt * div, lambda k=kind: self._boundary(k),
-                                   f"{self.name}-{kind}")
+        self._ev_t = self.anchor_t + dt * div
+        self._ev = self.m.clock.at(self._ev_t, lambda k=kind, t=self._ev_t: self._boundary(k, t),
+                                   f"{self.name}-{kind}", late=True)
 
-    def _boundary(self, kind: str) -> None:
+    def _boundary(self, kind: str, t: int) -> None:
+        """The counter turned at ``t``.  The CPU may have been inside an
+        instruction then: the next turn is counted from ``t``, not from now."""
         self._ev = None
-        self._turn(self.m.clock.cycles, kind)
+        self._turn(t, kind)
         zero = kind == "zero"
         self._event_trigger(kind)
         if zero:
             sel = (self.r(0x00) >> 4) & 3
             if sel == 1:
-                self._sync_out()
+                self._sync_out(t)
         for fn in self.boundary_listeners:
             fn(self, kind)
         self._schedule()
 
-    def _sync_out(self) -> None:
+    def _sync_out(self, now: int) -> None:
         nxt = self.next_in_chain
         while nxt is not None:
-            nxt.sync_in()
+            nxt.sync_in(now)
             if (nxt.r(0x00) >> 4) & 3 != 0:   # not pass-through: the chain stops here
                 break
             nxt = nxt.next_in_chain
 
-    def sync_in(self) -> None:
+    def sync_in(self, now: Optional[int] = None) -> None:
+        if now is None:
+            now = self.m.clock.cycles
         t = self.r(0x00)
         if not t & 0x4 or self.stopped:   # PHSEN
             return
-        if self._ev is not None and self._ev.when <= self.m.clock.cycles:
-            self._ev.cancel()       # its own turning point at the same time comes first
-            self._boundary(self._ev_kind)
-        self._catch_up()
+        while self._ev is not None and self._ev_t <= now:
+            self._ev.cancel()       # its own turning points until then come first
+            self._boundary(self._ev_kind, self._ev_t)
+        self._catch_up(now)
         phs = self.r(0x03)
         direction = 1
         if self.mode() == UPDOWN:
             direction = 1 if t & 0x2000 else -1   # PHSDIR: 1 = count up after sync
-        ctr, was, moving = min(phs, self.prd) if self.prd else phs, self.counter(), self.direction()
-        self._restart(ctr, direction)
-        if self.prd and self.mode() != FREEZE and ctr in (0, self.prd) and ctr not in (
-                was, self._tick_before(was, moving)):
+        ctr, was = min(phs, self.prd) if self.prd else phs, self.counter(now)
+        self._restart(ctr, direction, now)
+        if self.prd and self.mode() != FREEZE and ctr in (0, self.prd) and ctr != was:
             # the counter is at zero (or TBPRD), however it got there: shadow loads, interrupt, SOC
             if self._ev is not None:
                 self._ev.cancel()
-            self._boundary("zero" if ctr == 0 else "prd")
+            self._boundary("zero" if ctr == 0 else "prd", now)
         master = self._master()
         self._sync_state = (master.period_cycles() if master else 0, self._sync_key())
-
-    def _tick_before(self, ctr: int, direction: int) -> int:
-        """The counter's value one TBCLK before it was ``ctr``, counting in ``direction``."""
-        if self.mode() == UPDOWN:
-            return abs(ctr - direction) if ctr < self.prd or direction > 0 else self.prd - 1
-        return (ctr - direction) % (self.prd + 1)
 
     def _master(self) -> Optional["Epwm"]:
         for e in self.m.epwm[1:]:
@@ -389,8 +390,14 @@ class Epwm(C28xPeripheral):
 
     # ---------------------------------------------------------- outputs
     def duty(self, ch: str = "A") -> float:
-        """Fraction of the period output ``ch`` ("A"/"B") is high, from the
-        action qualifier and the compare values (ignoring dead band)."""
+        """Fraction of the period that the pin of output ``ch`` ("A"/"B") is high; 0
+        while the pin is set to something else."""
+        d, pins = self.block_duty(ch), self.m.pins
+        return d if not d or pins is None or pins.pwm(f"EPWM{self.index}{ch}") else 0.0
+
+    def block_duty(self, ch: str) -> float:
+        """What the block makes of it, whatever the pins: from the action
+        qualifier and the compare values (ignoring dead band)."""
         self._catch_up()
         if self.tz_forced:
             tzctl = self.r(0x14)
@@ -520,6 +527,12 @@ class Epwm(C28xPeripheral):
             up = up._master()
 
     def write(self, off, v):
+        # turning points inside this instruction, before the write (they waited), must not be lost, nor overtake
+        # what else happened meanwhile; a CLA task itself is not past the later events
+        if not self.m.cpu.in_cla:
+            self.m.peripherals_due()
+        while self._ev is not None and self._ev_t <= self.m.clock.cycles:
+            self.m.peripherals_due(self._ev_t)
         self._catch_up()
         if off in (0x05, 0x07, 0x09, 0x0A):
             self._anchor_now()      # shadow loads wait for a turning point still to come
@@ -567,7 +580,7 @@ class Epwm(C28xPeripheral):
             self._restart(ctr, d)
             if v & 0x40 and not v & 0x30:   # SWFSYNC: only with SYNCOSEL 0, and passed on
                 self.sync_in()
-                self._sync_out()
+                self._sync_out(self.m.clock.cycles)
             return
         if off == 0x1C:   # ETCLR
             self.etflg &= ~v
@@ -631,6 +644,8 @@ class Ecap(C28xPeripheral):
         polarity the current capture stage waits for (CAPxPOL: 0 = rising)."""
         ctl2 = self.r(0x15)
         if self.stopped or not ctl2 & 0x10 or ctl2 & 0x200:   # no clock, counter stopped, or APWM mode
+            return
+        if self.m.pins is not None and not self.m.pins.into("ECAP1"):
             return
         ctl1 = self.r(0x14)
         evt = self.ptr + 1

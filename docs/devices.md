@@ -247,7 +247,8 @@ firmware on a model of their hardware: grid, relays, bridge, DC bus, resonant
 converter, sensors, the lines and the UART between them. They go together, as
 they share the DC bus. The DC/DC starts the bus from the battery; the
 inverter tests its relays and is on the grid after about 25 s. This runs at
-0.1 to 0.2× real time. `v.power.set_grid(present=False, load_w=200)` is a power
+0.1 to 0.2× real time. The boards run side by side in slices of 2 ms, so what one sends to the control over its UART, or the
+control to it, arrives a slice later than on the device, with the distances between the bytes kept. `v.power.set_grid(present=False, load_w=200)` is a power
 cut with 200 W on the backup socket. Where the board models come from and what
 is estimated: [`venusmini-boards.md`](venusmini-boards.md). Comparators in both MCUs
 watch the bus voltage, one in the inverter the bridge current, too, and can be made to trip ([faults](interfaces.md#faults-venus)).
@@ -298,7 +299,10 @@ The C Plus control broadcasts `0x1801FFAA` and the BMS answers with its own
 the Pylontech-style set, which the C Plus also accepts. In `cd=14`,
 `mppt:b_vol,b_cur` (0.1 V, 0.1 A: what the MPPT delivers into the battery) and
 `bms:b_vol,b_cur` (0.01 V, 0.1 A signed: the net battery current) are copied
-unchanged from the MPPT's status block and the BMS's frames. The C Plus BMS
+unchanged from the MPPT's status block and the BMS's frames. For about half a
+second after it reads the reply to an HTTP request, the C Plus control (V143)
+takes an MQTT message for a part of that reply and does not answer it: ask
+again. The C Plus BMS
 converts its front end's current reading with fixed constants (180 mV/32768
 per count over a 0.25 mΩ shunt, the same as the Venus D BMS); there is no
 per-unit calibration.
@@ -422,6 +426,13 @@ than the reference allows; how a given real inverter behaves there is not known.
 `--temp` sets the pack, the ambient and both heatsinks. `B2500(...,
 heatsink_c=70)` or `(70, 25)` sets the heatsinks alone, `plant.heatsink_c`
 changes them while it runs. They do not warm up with the load.
+
+HMA V119 can stay offline after its first start: if the module's `GOT_IP` comes
+in the 0.13 s or so before `AT+QBLEINIT`, or right after it, the firmware reads it
+together with the reply to that command and acts on the reply only. It then asks for
+the Wi-Fi state every 15 s and never opens MQTT. On an emulated module without
+certificates, the default times hit this. `Fc41dConfig(dhcp_ms=1400)` avoids it
+([library](library.md)). Nobody has looked for it on a device.
 
 The front end's charge and discharge FETs gate the main pack: with one open,
 current still flows the other way (its body diode; assumed). With no pack to

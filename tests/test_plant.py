@@ -96,8 +96,9 @@ def test_g4_adc_keeps_aden_when_adstart_is_set_with_modify_reg():
     adc.write32(0x08, 0x10000001)             # ADVREGEN | ADEN
     adc.write32(0x08, 0x10000004)             # ADVREGEN | ADSTART (ADEN written as 0)
     assert adc.read32(0x08) & 1, "ADEN cleared by a write of 0"
+    m.advance(5e-6)
     assert adc.read32(0x40) == 1234
-    assert adc.ev is not None, "continuous mode stopped after one sequence"
+    assert adc._conv[0] is not None, "continuous mode stopped after one sequence"
     adc.write32(0x08, 0x10000002)             # ADDIS does disable it
     assert not adc.read32(0x08) & 1
 

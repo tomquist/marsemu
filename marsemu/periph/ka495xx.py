@@ -44,6 +44,7 @@ class Ka495xx(SpiDevice):
         self.reset()
         if cs is not None:
             gpio, pin = cs
+            gpio.board(pin, low=cs_active_high)
             gpio.watchers.append(lambda p, lvl: self._cs(bool(lvl) == cs_active_high) if p == pin else None)
 
     # -- framing

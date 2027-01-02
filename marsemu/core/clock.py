@@ -1,7 +1,8 @@
 """Virtual time.
 
-The emulated CPU executes one instruction per cycle.  Virtual time is the
-number of executed cycles divided by the core clock, so it is deterministic
+Virtual time is the number of the core clock's cycles so far, asleep or not,
+divided by its frequency.  How many an instruction takes is counted
+(:mod:`marsemu.core.guard`, :mod:`marsemu.c28x`) and not measured, so the time is deterministic
 and independent of how fast the host is.  Peripherals schedule callbacks on
 this timeline (timer overflows, UART byte times, SysTick, ...).
 """
@@ -57,8 +58,9 @@ class Clock:
         return max(1, int(ms * self.hz / 1000))
 
     # -- scheduling ------------------------------------------------------
-    def at(self, when: int, fn: Callable[[], None], name: str = "") -> Event:
-        ev = Event(max(when, self.cycles), next(self._seq), fn, name)
+    def at(self, when: int, fn: Callable[[], None], name: str = "", late: bool = False) -> Event:
+        """``late``: one that is overdue already keeps its place among the others that are."""
+        ev = Event(when if late else max(when, self.cycles), next(self._seq), fn, name)
         heapq.heappush(self._q, ev)
         if self.on_earlier is not None and ev.when < self.horizon:
             self.horizon = ev.when

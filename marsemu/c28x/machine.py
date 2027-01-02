@@ -16,6 +16,7 @@ from typing import Callable, Dict, List, Optional
 from ..core.clock import Clock
 from ..core.machine import Machine
 from .cpu import C28x, CpuFault
+from .timing import CYCLES, TAKEN
 
 log = logging.getLogger("emu.c28x")
 
@@ -153,6 +154,10 @@ class _PageSplitter:
         return p.peek16(a) if p is not None else 0
 
 
+#: the events of the ePWMs, the ADC and the CLA
+TIMED = frozenset(("adc", "adc-eoc", "cla", *(f"EPWM{k}-{kind}" for k in range(1, 8) for kind in ("zero", "prd"))))
+
+
 class VirtualClockTime:
     """Calendar time on the virtual timeline (the board has no RTC; the
     cloud and network models ask for ``now()``)."""
@@ -179,6 +184,8 @@ class C28xMachine:
     #: strict mode (see :mod:`.strict`) and its rules
     strict = False
     guard = None
+    #: which pins carry which signals (see core.pins)
+    pins = None
     violation = Machine.violation
     violations = Machine.violations
 
@@ -205,6 +212,7 @@ class C28xMachine:
         self.idle_loops: Dict[int, list] = {}
         self.idle_sleeps = 0
         self.exc_count = 0
+        self._load_was = {"t": self.clock.cycles, "n": [0] * 9, "c": [0] * 9, "o": [0] * 9, "a": [0] * 10, "p": {}}
         #: interrupts taken per CPU line (1..14 INT1..INT14, 15 DLOGINT, 16 RTOSINT)
         self.int_count = [0] * 32
         self.cpu.ack_hook = self._on_ack
@@ -340,8 +348,9 @@ class C28xMachine:
 
             L: RPT #k || NOP ; INC loc ; CMP loc,#N ; SB L,LO
 
-        Arriving at ``L`` the remaining iterations become a wait (during
-        which interrupts run as usual) and the counter is set to ``N``."""
+        Once one turn of the loop was timed (with no interrupt in it) the
+        remaining ones become a wait, during which interrupts run as usual,
+        and the counter is set to ``N``."""
         mem = self.cpu.mem
         found = []
         for a in range(start, end - 6):
@@ -361,20 +370,73 @@ class C28xMachine:
         return found
 
     def _hook_delay(self, a: int, k: int, L: int, n: int) -> None:
-        per = (k + 1) + 1 + 1 + 1 + 4     # RPT, the NOPs, INC, CMP, taken SB
+        # a turn that began with the SB back to here: its counter, when, the interrupts taken until then
+        last = [None, 0, -1]
+        sb = TAKEN["SB"] - CYCLES["SB"]
+        m = self
 
         def hit(cpu):
             addr = ((cpu.dp << 6) | (L & 63)) if L >> 6 == 0 else (cpu.sp - (L & 63)) & 0xFFFF
             v = cpu.rd16(addr)
             if v >= n:
+                last[0] = None
                 return True
+            now, came, exc = m.clock.cycles, last[:], m.exc_count
+            last[:] = (addr, v), now, exc
+            if came[0] != (addr, v - 1) or came[2] != exc or v < 2:
+                return True
+            last[0] = None
+            per = now - came[1]
             cpu.wr16(addr, n)
             cpu.z, cpu.n, cpu.c = 1, 0, 1
             cpu.pc = a + 6
             cpu.wait_pc = a + 6
-            cpu.wait_left = (n - v) * per
+            # (less the last branch, not taken, and the cycles the core counts for going to a + 6)
+            cpu.wait_left = max(1, (n - v) * per - sb - 4)
             return False
         self.cpu.add_code_hook(a, hit)
+
+    # ------------------------------------------------------------------ load
+    def load_clear(self) -> None:
+        """Start the load measure (:meth:`load`) anew."""
+        self.load(True)
+
+    def load(self, clear: bool = False) -> dict:
+        """How busy the interrupts and the CLA were since the last clear, all
+        times in cycles: ``cycles``; ``handlers``: per handler its name (the
+        PIE interrupts that go there), ``count``, ``own`` (without handlers
+        that interrupted it), ``longest`` (entry to return); ``tasks``: the
+        same per CLA task (``own`` its instructions); ``busy``/``cla_busy``:
+        their shares of the time; ``overruns``: interrupts raised while the
+        one before still waited in the PIE, conversions that ended while their
+        ADCINT flag was still set (no interrupt then: "ADCINTn flag"), and
+        CLA tasks triggered while still pending (MIOVF)."""
+        cpu, pie, cla = self.cpu, self.pie, self.get("CLA1")
+        rows = cpu.load_rows(clear)
+        names: Dict[tuple, List[str]] = {}
+        for (g, y), name in pie.names.items():
+            a = 0xD40 + ((g - 1) * 8 + y - 1) * 2
+            names.setdefault((g, (cpu.mem[a] | cpu.mem[a + 1] << 16) & 0x3FFFFF), []).append(name)
+        was = self._load_was
+        now = {"t": self.clock.cycles, "n": list(cla.task_counts), "c": list(cla.task_cycles), "o": list(cla.overruns),
+               "a": list(self.adc.overruns),
+               "p": dict(pie.overruns)}
+        handlers = []
+        for vec, k, count, own, longest in rows:
+            on = names.get((k, vec)) or [f"INT{k}" if k <= 14 else f"vector {k}"]
+            handlers.append({"handler": vec, "name": "/".join(on), "count": count, "own": own, "longest": longest})
+        tasks = [{"name": f"CLA task {i}", "count": now["n"][i] - was["n"][i], "own": now["c"][i] - was["c"][i],
+                  "longest": cla.task_longest[i]} for i in range(1, 9) if now["n"][i] > was["n"][i]]
+        over = {pie.names.get(k, f"INT{k[0]}.{k[1]}"): v - was["p"].get(k, 0) for k, v in now["p"].items()
+                if v > was["p"].get(k, 0)}
+        over.update({f"CLA task {i}": now["o"][i] - was["o"][i] for i in range(1, 9) if now["o"][i] > was["o"][i]})
+        over.update({f"ADCINT{i} flag": now["a"][i] - was["a"][i] for i in range(1, 10) if now["a"][i] > was["a"][i]})
+        dt = max(1, now["t"] - was["t"])
+        if clear:
+            self._load_was = now
+            cla.clear_longest()
+        return {"cycles": now["t"] - was["t"], "handlers": handlers, "tasks": tasks, "overruns": over,
+                "busy": sum(h["own"] for h in handlers) / dt, "cla_busy": sum(t["own"] for t in tasks) / dt}
 
     def feeding_watchdog(self) -> bool:
         return False
@@ -387,6 +449,22 @@ class C28xMachine:
             if nn < (1 << 63) - 1:
                 nd = nn if nd is None else min(nd, nn)
         return nd
+
+    def peripherals_due(self, until: Optional[int] = None) -> None:
+        """Run the ePWMs', the ADC's and the CLA's events that are due (up to ``until``), the earliest first:
+        before a write, those that came inside the instruction that writes."""
+        clock = self.clock
+        if until is None:
+            until = clock.cycles
+        while True:
+            nd = clock.next_deadline()
+            if nd is None or nd > until:
+                return
+            ev = min((e for e in clock._q if e.when <= until and not e.cancelled and e.name in TIMED), default=None)
+            if ev is None:
+                return
+            ev.cancel()
+            ev.fn()
 
     def advance(self, seconds: float) -> None:
         end = self.clock.cycles + int(seconds * self.clock.hz)

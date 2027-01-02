@@ -13,6 +13,7 @@ from typing import Callable, Dict, List, Optional
 
 from .isa import M16, M22, M32, REPEATABLE, Insn, Unimplemented, disasm, match, render
 from .semantics import build
+from .timing import CYCLES, ILLEGAL, INTERRUPT, INTERRUPT_PIE, PLAIN, Load, Pipeline, timing
 
 log = logging.getLogger("emu.c28x")
 
@@ -39,6 +40,8 @@ class C28x:
         self.rom_write: Optional[Callable[[int, int], None]] = None
         #: vector fetch for interrupt k: fn(k) -> handler address (the PIE); None = vector table at 0xD00
         self.vector_hook: Optional[Callable[[int], int]] = None
+        #: whether the vectors come from the PIE now
+        self.pie_on: Optional[Callable[[], int]] = None
         #: called when the CPU acknowledges interrupt k (the PIE clears and re-raises lines)
         self.ack_hook: Optional[Callable[[int], None]] = None
         self.code_hooks: Dict[int, Callable] = {}
@@ -53,6 +56,9 @@ class C28x:
         self.insn_count = 0
         self._io_list: Optional[list] = None
         self._core = None
+        #: what holds up the instructions, and how long the interrupt handlers take
+        self.pipe = Pipeline(self)
+        self.handler_load = Load(clock)
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -95,6 +101,15 @@ class C28x:
         #: ``wait_left`` cycles (interrupts still run meanwhile)
         self.wait_pc = -1
         self.wait_left = 0
+        self._pipe_reset()
+
+    def _pipe_reset(self) -> None:
+        self.pipe.reset()
+        self.handler_load.stack.clear()
+
+    def set_flash(self, page: int, random: int, otp: int, pipe: int) -> None:
+        """The flash's wait states and FOPT.ENPIPE."""
+        self.pipe.set_flash(page, random, otp, pipe)
 
     @property
     def st0(self) -> int:
@@ -196,6 +211,41 @@ class C28x:
             self.wr16(a, v & M16)
             self.wr16(a + 1, (v >> 16) & M16)
 
+    # the same by an executing instruction: with the cycles it waits for the access
+    def _t_read(self, a: int, n: int, program: bool) -> None:
+        self.pipe.read(a, n, self.ptype[a >> 6] == IO, program)
+
+    def _t_write(self, a: int, n: int) -> None:
+        self.pipe.write(a, n, self.ptype[a >> 6] == IO)
+
+    def xrd16(self, a: int) -> int:
+        self._t_read(a, 1, False)
+        return self.rd16(a)
+
+    def xrd32(self, a: int) -> int:
+        self._t_read(a & 0x3FFFFE, 2, False)
+        return self.rd32(a)
+
+    def xwr16(self, a: int, v: int) -> None:
+        self._t_write(a, 1)
+        self.wr16(a, v)
+
+    def xwr32(self, a: int, v: int) -> None:
+        self._t_write(a & 0x3FFFFE, 2)
+        self.wr32(a, v)
+
+    # program space: no pipeline protection (SPRU430F 4.5.1)
+    def prd16(self, a: int) -> int:
+        self._t_read(a, 1, True)
+        return self.rd16(a)
+
+    def prd32(self, a: int) -> int:
+        self._t_read(a & 0x3FFFFE, 2, True)
+        return self.rd32(a)
+
+    def pwr16(self, a: int, v: int) -> None:
+        self.wr16(a, v)
+
     def peek(self, a: int) -> int:
         """Read without side effects (debugger, disassembly)."""
         if self.ptype[a >> 6] == IO:
@@ -231,6 +281,7 @@ class C28x:
         m = match(w1, w2)
         if m is None or (w1 in (0x0000, 0xFFFF)):
             ins = Insn(pc, 1, self._illegal_fn(pc, w1), f".word 0x{w1:04x}", flow="trap")
+            ins.timing = ILLEGAL
         else:
             k, f, size, syn = m
             text = render(k, f, syn, pc, size)
@@ -240,6 +291,7 @@ class C28x:
             except Unimplemented as e:
                 fn, flow = self._unimpl_fn(pc, text, str(e)), "unimpl"
             ins = Insn(pc, size, fn, text, flow, repeatable=k in REPEATABLE, key=k)
+            ins.timing = timing(k, f, syn) if flow is None else PLAIN
         hook = self.code_hooks.get(pc)
         if hook is not None:
             inner = ins.fn
@@ -318,6 +370,17 @@ class C28x:
         self.idlestat = 0
         self.idle_wait = False
         self.pc = vec & M22
+        self._entered(k, self.pc)
+
+    def _entered(self, k: int, vec: int) -> None:
+        self.handler_load.enter(k, vec)
+
+    def load_rows(self, clear: bool = False) -> list:
+        """(handler, CPU interrupt, count, own cycles, longest) since the last clear."""
+        rows = [(vec, *h) for vec, h in self.handler_load.handlers.items()]
+        if clear:
+            self.handler_load.clear()
+        return rows
 
     def iret(self) -> None:
         self.pc = self._pop32() & M22
@@ -339,6 +402,7 @@ class C28x:
         self.st0 = v & M16
         self.xt = (self.xt & M16) | (v & 0xFFFF0000)
         self.sp = (self.sp - 1) & M16
+        self.handler_load.leave(CYCLES["IRET"])
 
     def trap(self, k: int, ret: int, as_intr: bool) -> None:
         if k == V_ILLEGAL:
@@ -362,18 +426,26 @@ class C28x:
         self.ifr &= ~(1 << (k - 1)) & M16
         if self.ack_hook is not None:
             self.ack_hook(k)
-        self.enter(k, self.pc)
+        ret = self.pc
+        self.enter(k, ret)
+        if self.pc != ret:
+            self.pipe.next = -1
+        self.clock.cycles += self._entry_cycles()
+
+    def _entry_cycles(self) -> int:
+        return INTERRUPT_PIE if self.pie_on is not None and self.pie_on() else INTERRUPT
 
     # ---------------------------------------------------------------- running
     def run(self, cycles: int) -> int:
-        """Execute about ``cycles`` cycles (one per instruction, N+1 per
-        repeated instruction); returns the cycles used.  Stops early on IDLE
-        or when :attr:`halted` is set."""
+        """Execute about ``cycles`` cycles (see :mod:`.timing` for what an
+        instruction takes); returns the cycles used.  Stops early on IDLE or
+        when :attr:`halted` is set."""
         clock = self.clock
         start = clock.cycles
         self.limit = start + cycles
         cache = self.icache
         decode = self.decode
+        pipe = self.pipe
         n = 0
         while clock.cycles < self.limit:
             if self.ifr and not self.intm:
@@ -388,36 +460,48 @@ class C28x:
             ins = cache.get(pc)
             if ins is None:
                 ins = decode(pc)
-            nxt = (pc + ins.size) & M22
-            self.pc = nxt
-            ins.fn(self)
+            self._one(pc, ins)
             n += 1
-            if self.pc != nxt:
-                clock.cycles += 3   # a taken branch refills the pipeline
             if self.rpt_pending:
                 self.rpt_pending = False
                 pc = self.pc
-                ins2 = cache.get(pc) or decode(pc)
-                self.pc = (pc + ins2.size) & M22
+                ins = cache.get(pc) or decode(pc)
                 cnt = self.rptc
-                if ins2.key == "NOP" and ins2.size == 1 and (self.mem[self.where(pc)] & 0xFF) == 0:
-                    clock.cycles += cnt + 1
-                elif ins2.repeatable and cnt:
-                    for i in range(cnt + 1):
-                        self.rpt_i = i
-                        self.rpt_last = i == cnt
-                        ins2.fn(self)
-                    self.rpt_i = 0
-                    self.rpt_last = True
-                    clock.cycles += cnt + 1
-                else:
-                    ins2.fn(self)
-                    clock.cycles += 1
                 n += 1
-                continue
-            clock.cycles += 1
+                if not ins.repeatable or not cnt:
+                    self._one(pc, ins)
+                    continue
+                t = ins.timing
+                pipe.issue(pc, ins.size, t.use)
+                self.pc = (pc + ins.size) & M22
+                if ins.key == "NOP" and ins.size == 1 and (self.mem[self.where(pc)] & 0xFF) == 0:
+                    clock.cycles += cnt + 1
+                    continue
+                for i in range(cnt + 1):
+                    self.rpt_i = i
+                    self.rpt_last = i == cnt
+                    ins.fn(self)
+                    clock.cycles += 1
+                self.rpt_i = 0
+                self.rpt_last = True
+                clock.cycles += t.cycles - 1
+                if t.wr:
+                    pipe.wrote(t.wr, 0)
         self.insn_count += n
         return clock.cycles - start
+
+    def _one(self, pc: int, ins: Insn) -> None:
+        t = ins.timing
+        self.pipe.issue(pc, ins.size, t.use)
+        self.pc = nxt = (pc + ins.size) & M22
+        ins.fn(self)
+        if t.wr:
+            self.pipe.wrote(t.wr, t.cycles)
+        if self.pc == nxt:
+            self.clock.cycles += t.cycles
+        else:
+            self.clock.cycles += t.taken
+            self.pipe.next = -1         # (another interrupt may lead to nxt: the queue is empty all the same)
 
 
 # ------------------------------------------------------------------ accelerator
@@ -506,6 +590,25 @@ class AcceleratedC28x(C28x):
     def iret(self) -> None:
         self._core.iret()
 
+    def _pipe_reset(self) -> None:
+        self._core.t_reset()
+
+    def set_flash(self, page: int, random: int, otp: int, pipe: int) -> None:
+        self._core.t_flash(page, random, otp, pipe)
+
+    # (an instruction that runs in Python: the core holds the clock)
+    def _t_read(self, a: int, n: int, program: bool) -> None:
+        self._core.t_read(a, n, program)
+
+    def _t_write(self, a: int, n: int) -> None:
+        self._core.t_write(a, n)
+
+    def _entered(self, k: int, vec: int) -> None:
+        self._core.load_enter(k, vec)
+
+    def load_rows(self, clear: bool = False) -> list:
+        return self._core.load_state(clear)
+
     def run(self, cycles: int) -> int:
         return self._core.run(cycles)
 
@@ -519,30 +622,30 @@ class AcceleratedC28x(C28x):
 
     def _c_decode(self, pc: int):
         """What the core needs of the instruction at ``pc``: (key, size, L, A,
-        C, S, n, m, B, K, flags)."""
+        C, S, n, m, B, K, flags, cycles, taken, address registers used, written)."""
         ins = self.decode(pc)       # (the core may have written there since the last time)
         w1 = self.mem[self.where(pc)]
         w2 = self.mem[self.where((pc + 1) & M22)]
         m = match(w1, w2)
         flags = 0
         if ins.flow == "unimpl":
-            return (-1, ins.size, 0, 0, 0, 0, 0, 0, 0, 0, 8)
+            return (-1, ins.size, 0, 0, 0, 0, 0, 0, 0, 0, 8, *ins.timing)
         if ins.flow == "trap" or m is None:
-            return (-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4)
+            return (-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, *ins.timing)
         k, f, size, _ = m
         if ins.repeatable:
             flags |= 1
         if pc in self.code_hooks:
             flags |= 2
         return (_KEY_INDEX[k], size, f.get("L", 0), f.get("A", 0), f.get("C", 0), f.get("S", 0), f.get("n", 0),
-                f.get("m", 0), f.get("B", 0), f.get("K", 0), flags)
+                f.get("m", 0), f.get("B", 0), f.get("K", 0), flags, *ins.timing)
 
     def _c_take(self, k: int) -> int:
         """Interrupt k is taken (the core saves the context): acknowledge it
-        and return its vector."""
+        and return its vector and the cycles of the entry."""
         if self.ack_hook is not None:
             self.ack_hook(k)
-        return self._vector(k)
+        return self._vector(k) & M22 | self._entry_cycles() << 24
 
     def _c_py(self, pc: int) -> None:
         ins = self.icache.get(pc) or self.decode(pc)
@@ -588,4 +691,6 @@ def accelerate(cpu: C28x) -> bool:
         core.set_xar(i, v)
     cpu._halted = halted
     core.halted = 1 if halted else 0
+    p = cpu.pipe
+    core.t_flash(p.page, p.random, p.otp, p.pipe)
     return True

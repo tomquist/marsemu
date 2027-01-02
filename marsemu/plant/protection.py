@@ -17,6 +17,9 @@ The thresholds are set by parts of the board and not known.  Therefore no trip
 comes from the models' currents and voltages here, only from :meth:`TripFaults.override`.
 The Venus E Mini compares inside its MCUs instead, against thresholds its
 firmware sets (see :mod:`~marsemu.plant.miniboards`).
+
+The bridge current of the first three has a limit inside the MCU too
+(:class:`BridgeLimit`): it cuts a switching period short and trips nothing.
 """
 from __future__ import annotations
 
@@ -147,4 +150,51 @@ class TripLatch:
         return {"tripped": list(self.latched), "trips": self.trips, "resets": self.resets}
 
 
-__all__ = ["TripFaults", "TripLatch", "fault_target"]
+class BridgeLimit:
+    """The cycle-by-cycle limit of the bridge current.
+
+    The firmware sets comparator 1 (PA1, above DAC3 channel 1) and comparator 4 (PB0, below
+    DAC1 channel 1) as external events of the HRTIM that reset the outputs of the bridge until the
+    next period.  What is on the two pins is read from those thresholds: on the Venus E 3.0 they are
+    +-25.0 A and on the Venus D +-21.5 A around mid-rail with the scale of the bridge current's ADC
+    channel, which the C/E's (two round numbers, 300 or 311 and 3500) are taken to have too.
+
+    The plant knows the mean current of a period, not its ripple, so the mean is what is limited
+    here: real peaks reach the thresholds earlier.  No threshold is made up: without the firmware's DACs,
+    comparators and ``RSTxyR`` there is no limit."""
+
+    HIGH, LOW = "PA1", "PB0"
+
+    def __init__(self, machine, outputs: int, ref: int = 2048):
+        """``outputs``: those that have to be reset for the limit to act, :attr:`Hrtim.outputs` bits."""
+        self.comp = machine.bus.get("COMP")
+        self.hrtim = machine.hrtim
+        self.outputs, self.ref = outputs, ref
+        #: switching periods it cut short
+        self.cuts = 0
+        self.comp.drive(self.HIGH, ref)
+        self.comp.drive(self.LOW, ref)
+
+    def apply(self, i: float, a_per_count: float) -> Optional[float]:
+        """``i``: the current the period would end with.  The one it is limited to, None if it is not."""
+        counts = self._drive(i, a_per_count)
+        if not self.hrtim.take_cut() & self.outputs:
+            return None
+        self.cuts += 1
+        high, low = self.comp.thresholds(self.HIGH), self.comp.thresholds(self.LOW)
+        limit = min([counts, *high]) if counts > self.ref else max([counts, *low])
+        return (limit - self.ref) * a_per_count
+
+    def idle(self, i: float, a_per_count: float) -> None:
+        """The same with the bridge off: there is nothing to cut, now or later."""
+        self._drive(i, a_per_count)
+        self.hrtim.take_cut()
+
+    def _drive(self, i: float, a_per_count: float) -> float:
+        counts = self.ref + i / a_per_count
+        self.comp.drive(self.HIGH, counts)
+        self.comp.drive(self.LOW, counts)
+        return counts
+
+
+__all__ = ["BridgeLimit", "TripFaults", "TripLatch", "fault_target"]
